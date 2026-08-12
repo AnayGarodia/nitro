@@ -57,7 +57,15 @@ async fn handle_client(stream: UnixStream, state: ProjectState) -> Result<()> {
     Ok(())
 }
 
+/// Production entry point -- always uses the real `WORKER_RUN_TIMEOUT`.
+/// Delegates to `handle_run_with_timeout`, which takes the timeout as a
+/// parameter so tests can override it with something far shorter than 120s
+/// to exercise the timeout-eviction path without actually waiting 120s.
 async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectState) -> ClientResponse {
+    handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
+}
+
+async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, state: ProjectState, worker_timeout: Duration) -> ClientResponse {
     let path = PathBuf::from(project_path);
 
     let files = match changed_files(&path, base_ref) {
@@ -109,12 +117,25 @@ async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectSt
 
     // Bind the timeout's result before matching on it (rather than matching on
     // the awaited expression directly) so the `worker`/`graph` borrows end
-    // here, before the timeout arm below needs to mutate `state` again.
-    let timeout_result = tokio::time::timeout(WORKER_RUN_TIMEOUT, worker.run_tests(test_ids)).await;
+    // here, before the error arms below need to mutate `state` again.
+    let timeout_result = tokio::time::timeout(worker_timeout, worker.run_tests(test_ids)).await;
 
     let worker_response = match timeout_result {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return ClientResponse::Error(format!("worker run failed: {e}")),
+        Ok(Err(e)) => {
+            // The worker call completed (no timeout) but returned an error --
+            // e.g. the process died and `run_tests`'s `read_line` hit EOF.
+            // That process is gone or in an unknown state either way, so
+            // leaving it in `state` would make every subsequent request for
+            // this project fail the same way forever, with no way to recover
+            // short of restarting the whole daemon. Evict it so the next
+            // request spawns a fresh worker instead -- same reasoning as the
+            // timeout arm below: losing this project's accumulated graph
+            // coverage here is safe, since the safety invariant just makes
+            // the next request over-select rather than under-select.
+            state.remove(&path);
+            return ClientResponse::Error(format!("worker run failed: {e}"));
+        }
         Err(_) => {
             // The call was cancelled mid-flight, but the underlying process is
             // still running and may write its response later. Leaving this
@@ -134,7 +155,7 @@ async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectSt
             state.remove(&path);
             return ClientResponse::Error(format!(
                 "worker run timed out after {}s -- the nitro_worker process may be wedged",
-                WORKER_RUN_TIMEOUT.as_secs()
+                worker_timeout.as_secs()
             ));
         }
     };
@@ -211,5 +232,96 @@ mod tests {
             }
             ClientResponse::Error(e) => panic!("expected RunResult, got error: {e}"),
         }
+    }
+
+    /// Sets up a git repo with one committed file plus one *uncommitted*
+    /// modification, so `changed_files` reports a real diff. On a fresh
+    /// `ProjectState`, that unknown-to-the-graph changed file trips the
+    /// safety-invariant fallback (`test_ids: None`), which is what actually
+    /// gets `handle_run_with_timeout` to call `worker.run_tests` at all --
+    /// without a real diff, the empty-selection early return in
+    /// `handle_run_with_timeout` would return before ever touching the
+    /// worker, and these tests wouldn't exercise anything.
+    fn write_fixture_project_with_a_pending_change(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+    }
+
+    /// Shadows the real, installed `nitro_worker` package with a fake,
+    /// single-file one for the duration of the test. `python -m <name>` puts
+    /// the current working directory first on `sys.path`, so a top-level
+    /// `nitro_worker.py` inside the fixture project is found before the real
+    /// installed package -- verified directly against this machine's python3
+    /// before relying on it here. `body` is the Python source executed in
+    /// place of the real worker's whole program.
+    fn write_fake_worker(dir: &std::path::Path, body: &str) {
+        fs::write(dir.join("nitro_worker.py"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wedged_worker_is_evicted_from_state_after_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-timeout-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_a_pending_change(&dir);
+        // Reads exactly one command line (the RunTests command sent by
+        // WarmWorker::run_tests) and then goes silent forever without ever
+        // writing a response -- this is what a wedged worker process looks
+        // like from the daemon's side.
+        write_fake_worker(&dir, "import sys\nimport time\nsys.stdin.readline()\ntime.sleep(30)\n");
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        let response =
+            handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_millis(300)).await;
+
+        match response {
+            ClientResponse::Error(e) => assert!(e.contains("timed out"), "expected a timeout error, got: {e}"),
+            ClientResponse::RunResult(r) => panic!("expected a timeout Error response, got a RunResult: {r:?}"),
+        }
+
+        let locked = state.lock().await;
+        assert!(
+            !locked.contains_key(&PathBuf::from(&project_path)),
+            "a timed-out worker must be evicted from state, not left poisoned for the next request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_worker_is_evicted_from_state_after_a_failed_run() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-dead-worker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_a_pending_change(&dir);
+        // Reads exactly one command line and then exits immediately, closing
+        // its stdout -- WarmWorker::run_tests's read_line sees EOF and
+        // returns Err (via `bail!`), which is the "worker process died"
+        // path, not a timeout.
+        write_fake_worker(&dir, "import sys\nsys.stdin.readline()\nsys.exit(0)\n");
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        // Generous timeout here: this test is about a fast process death, not
+        // slowness, so it must not race with or depend on the timeout path.
+        let response =
+            handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(10)).await;
+
+        match response {
+            ClientResponse::Error(e) => assert!(e.contains("worker run failed"), "expected a worker-run-failed error, got: {e}"),
+            ClientResponse::RunResult(r) => panic!("expected an Error response, got a RunResult: {r:?}"),
+        }
+
+        let locked = state.lock().await;
+        assert!(
+            !locked.contains_key(&PathBuf::from(&project_path)),
+            "a dead worker must be evicted from state, not left poisoned for the next request"
+        );
     }
 }
