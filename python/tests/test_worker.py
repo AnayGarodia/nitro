@@ -777,6 +777,123 @@ def test_worker_prunes_only_the_stale_id_when_a_broken_conftest_affects_a_differ
     )
 
 
+def test_worker_does_not_prune_a_valid_id_in_a_file_skipped_by_importorskip(tmp_path: Path):
+    """`pytest.importorskip("optional_dep")` at module level is one of the most
+    common idioms in the Python ecosystem -- it is how a test file that needs an
+    optional dependency opts itself out when that dependency isn't installed. It
+    raises a module-level `Skipped`, so pytest builds the file's `Module` collector
+    (satisfying "pytest reached the file") but the resulting `CollectReport` comes
+    back `failed=False, skipped=True`, and no items are collected.
+
+    A classification that only asks "did a collectreport FAIL?" sees no failure, sees
+    that the file yielded a collector, and confirms the test stale -- so a real,
+    valid test gets pruned out of the dependency graph permanently just because the
+    machine running it happens to lack an optional dependency. Nothing about the test
+    is gone; only the environment differs. That is inconclusive, and must hard-error.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_optional.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            dep = pytest.importorskip("definitely_not_a_real_module_xyz")
+
+            def test_uses_optional_dep():
+                assert dep is not None
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_optional.py::test_uses_optional_dep"]})
+
+    assert response["missing_test_ids"] == [], (
+        f"a real test in a file skipped for a missing optional dependency must never be "
+        f"confirmed stale and pruned: {response}"
+    )
+    assert response["error"] is not None, (
+        f"a module-level skip leaves it genuinely unknown whether the ID exists, so this must "
+        f"stay a hard error: {response}"
+    )
+
+
+def test_worker_does_not_prune_a_valid_id_in_a_file_skipped_at_module_level(tmp_path: Path):
+    """The explicit form of the same mechanism as the `importorskip` case above:
+    `pytest.skip(..., allow_module_level=True)` at the top of a test file. Same
+    observable signal shape (Module collector built, `CollectReport.skipped=True`,
+    `failed=False`, zero items collected), so it is covered explicitly rather than
+    assumed equivalent -- a genuinely stale ID and a module-level-skipped one differ
+    ONLY in `report.skipped`.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_skipped.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            pytest.skip("not supported on this platform", allow_module_level=True)
+
+            def test_real_and_valid():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_skipped.py::test_real_and_valid"]})
+
+    assert response["missing_test_ids"] == [], (
+        f"a real test in a module-level-skipped file must never be confirmed stale: {response}"
+    )
+    assert response["error"] is not None
+
+
+def test_worker_still_self_heals_around_an_ordinary_per_test_skip_marker(tmp_path: Path):
+    """The other side of the module-level-skip fix, and the reason it is scoped to
+    COLLECTION reports rather than to skipping in general: an ordinary
+    `@pytest.mark.skip` on a single test is a completely different mechanism. That
+    test is still collected normally -- it resolves, `pytest_itemcollected` fires for
+    it, and it is classified valid long before any skip signal is consulted; the skip
+    only takes effect later, at run time, in its own result.
+
+    So a per-test skip marker must NOT be treated as inconclusive: a genuinely stale
+    sibling ID in the same file must still self-heal and prune exactly as it would
+    with no skip marker anywhere. Without this test, tightening the skip handling
+    could silently disable self-healing for every file that contains a single
+    `@pytest.mark.skip`, which is an enormous fraction of real suites.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_mark.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.mark.skip(reason="deliberately skipped, but still a real, collected test")
+            def test_marked_skip():
+                assert True
+
+            def test_normal():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["test_mark.py::test_marked_skip", "test_mark.py::test_gone"]},
+    )
+
+    assert response["error"] is None, (
+        f"an ordinary per-test skip marker must not block self-healing: {response}"
+    )
+    assert response["missing_test_ids"] == ["test_mark.py::test_gone"], (
+        f"only the genuinely stale sibling may be pruned; the skip-marked test is real: {response}"
+    )
+    assert [r["id"] for r in response["results"]] == ["test_mark.py::test_marked_skip"]
+
+
 def test_worker_self_heals_even_with_an_unrelated_syntax_error_elsewhere_in_the_project(tmp_path: Path):
     """A real improvement over the earlier whole-suite-pass design, confirmed
     empirically and worth locking in with its own test: a genuine SyntaxError in a

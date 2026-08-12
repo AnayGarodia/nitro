@@ -165,15 +165,37 @@ class _SingleIdCollectPlugin:
        `modifyitems` (and which therefore never fired `itemcollected`) still
        counts as resolved -- the union only ever widens `_VALID`, which is the
        safe direction.
-    2. `pytest_collectreport` -- did any collection genuinely FAIL (as opposed to
-       simply "no node matched this ID")? Load-bearing, not redundant: pytest
-       gives BOTH "this ID doesn't exist" and "this ID exists but its own module
-       has a real collection error (e.g. a genuine SyntaxError)" the *same* exit
-       code -- a UsageError, exit 4 -- confirmed empirically (see the fix
-       report). `pytest_collectreport` fires for every collection attempt,
-       including failed ones, and only fires with `report.failed = True` when
-       something genuinely broke during collection -- never for "this specific ID
-       just doesn't resolve to anything."
+    2. `pytest_collectreport` -- did any collection genuinely FAIL, or get
+       SKIPPED, as opposed to simply "no node matched this ID"? Load-bearing,
+       not redundant: pytest gives BOTH "this ID doesn't exist" and "this ID
+       exists but its own module has a real collection error (e.g. a genuine
+       SyntaxError)" the *same* exit code -- a UsageError, exit 4 -- confirmed
+       empirically (see the fix report). `pytest_collectreport` fires for every
+       collection attempt, including failed and skipped ones, and only fires
+       with `report.failed = True` when something genuinely broke during
+       collection -- never for "this specific ID just doesn't resolve to
+       anything."
+
+       `report.skipped` is tracked separately and treated identically, because a
+       `CollectReport` has THREE outcomes, not two. A module skipped at import
+       time -- `pytest.skip(..., allow_module_level=True)`, and therefore also
+       the extremely common `pytest.importorskip("optional_dep")` idiom -- comes
+       back `failed=False, skipped=True` with zero items collected, while pytest
+       still builds the file's `Module` collector. Reading only `failed` sees no
+       failure, sees the file was reached, and concludes the ID is gone: a real,
+       valid test pruned from the graph permanently just because the machine
+       running it lacks an optional dependency. Nothing about the test changed;
+       only the environment did. Confirmed empirically -- a genuinely stale ID
+       and a module-level-skipped one differ in NOTHING else, not exit code, not
+       collected items, not collector nodeids.
+
+       This is scoped to COLLECTION reports specifically, never to skipping in
+       general: an ordinary `@pytest.mark.skip` on a single test is a different
+       mechanism entirely -- that test is collected normally, fires
+       `pytest_itemcollected`, and is classified valid before any skip signal is
+       consulted; its skip only takes effect later, at run time. Treating
+       per-test skips as inconclusive would disable self-healing for the very
+       large fraction of real test files that contain one.
     3. `pytest_sessionstart` + `pytest_collection_finish` -- did pytest actually
        reach and complete a collection phase at all? Also load-bearing, and also
        not inferable from the exit code: a broken `conftest.py` (an `ImportError`
@@ -195,6 +217,7 @@ class _SingleIdCollectPlugin:
         self.ids = set()
         self.collector_ids = set()
         self.collection_error = False
+        self.collection_skipped = False
         self.session_started = False
         self.collection_finished = False
 
@@ -216,6 +239,8 @@ class _SingleIdCollectPlugin:
     def pytest_collectreport(self, report):
         if report.failed:
             self.collection_error = True
+        if report.skipped:
+            self.collection_skipped = True
 
     def pytest_collection_finish(self, session):
         self.collection_finished = True
@@ -264,9 +289,14 @@ def _check_single_id(test_id):
       `pytest_collection_finish` both fired). A broken `conftest.py`, a bad
       plugin, or any other setup-level failure aborts before this, and is
       otherwise indistinguishable from a genuinely deleted test.
-    - no collection genuinely failed (`pytest_collectreport` never fired with
-      `report.failed`), i.e. the ID isn't merely unreachable because its own
-      module (or something that module imports) is broken.
+    - no collection genuinely failed OR was skipped (`pytest_collectreport`
+      never fired with `report.failed` or `report.skipped`), i.e. the ID isn't
+      merely unreachable because its own module (or something that module
+      imports) is broken, or because that module opted itself out at import
+      time via `pytest.skip(..., allow_module_level=True)` /
+      `pytest.importorskip(...)`. In both of those cases pytest never looked
+      inside the module for names at all, so its silence about this ID says
+      nothing about whether the ID exists.
     - AND one of:
       - pytest actually built a collector for the target's own containing file
         (so the file was reached, imported, and walked -- pytest looked inside it
@@ -297,7 +327,7 @@ def _check_single_id(test_id):
 
     if test_id in plugin.ids:
         return _VALID
-    if plugin.collection_error:
+    if plugin.collection_error or plugin.collection_skipped:
         return _INCONCLUSIVE
     if not (plugin.session_started and plugin.collection_finished):
         return _INCONCLUSIVE
