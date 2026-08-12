@@ -8,4 +8,19 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-blake3 = { version = "1.8.6", default-features = false, features = ["std"] }
+# `pure` keeps this a pure-Rust build. Without it blake3's build script compiles
+# SIMD assembly through `cc`, which makes a working C toolchain a hard build
+# requirement -- directly against the reason `diff.rs` shells out to git instead of
+# linking libgit2, namely that this project's pitch is being frictionless to build
+# and install. Verified empirically: with `CC` pointed at a nonexistent binary the
+# build fails outright without this feature ("error occurred in cc-rs: failed to
+# find tool") and succeeds with it. (`cc` stays in the dependency graph either way
+# -- blake3 declares it unconditionally -- but with `pure` no compiler is invoked,
+# and `cc` is itself pure Rust.)
+#
+# The digest is identical either way, so hashes recorded by a build without this
+# feature stay valid; only throughput differs, and hashing source files is nowhere
+# near hot enough for that to show. `hashes_match_the_published_blake3_test_vectors`
+# in diff.rs pins that equivalence so a future backend or feature change cannot
+# silently invalidate every project's recorded state.
+blake3 = { version = "1.8.6", default-features = false, features = ["std", "pure"] }

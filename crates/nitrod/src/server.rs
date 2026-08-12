@@ -924,6 +924,70 @@ mod tests {
         }
     }
 
+    /// The daemon-level half of the detection-parity fix: a monorepo whose nitro
+    /// project is `backend/`, with a sibling `shared/` its tests may well import.
+    ///
+    /// The old repository-wide `git diff` meant an edit anywhere in the repo showed
+    /// up as a changed file, and (being repo-root-relative) never matched a
+    /// `known_files` key, so it tripped the safety fallback. A scan anchored at the
+    /// project directory would see only `backend/`, so that edit would produce zero
+    /// changed files and the run would report a clean "nothing to do" -- a silent
+    /// skip where there used to be a fallback. This asserts the fallback survives,
+    /// end to end, through the real graph and a real worker.
+    #[tokio::test]
+    async fn an_edit_outside_the_project_directory_still_trips_the_safety_fallback() {
+        let root = std::env::temp_dir().join(format!("nitrod-server-monorepo-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("backend");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::write(project.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(project.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(root.join("shared").join("lib.py"), "SHARED = 1\n").unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&root).status().unwrap();
+
+        let project_path = project.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        // Run 1: first-ever run, everything unknown, fallback, hashes recorded.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 1, got error: {e}"),
+        }
+
+        // Run 2: nothing touched. Establishes a settled tree, so run 3's fallback is
+        // attributable only to the out-of-project edit.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.selected, 0, "nothing changed, so nothing may be selected: {r:?}");
+                assert_eq!(r.fallback_reason, None, "a settled tree must not fall back: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 2, got error: {e}"),
+        }
+
+        // The edit is entirely outside the project directory nitro was pointed at.
+        fs::write(root.join("shared").join("lib.py"), "SHARED = 2\n").unwrap();
+
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                let reason = r.fallback_reason.clone().unwrap_or_else(|| {
+                    panic!(
+                        "an edit elsewhere in the repository has no coverage data and MUST trip the safety \
+                         fallback, exactly as the repository-wide git diff used to make it: {r:?}"
+                    )
+                });
+                assert!(reason.contains("shared/lib.py"), "the fallback must name the file that caused it: {reason}");
+                assert_eq!(r.passed, 1, "the fallback must actually run the known test: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 3, got error: {e}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_dead_worker_is_evicted_from_state_after_a_failed_run() {
         let dir = std::env::temp_dir().join(format!("nitrod-server-dead-worker-test-{}", std::process::id()));

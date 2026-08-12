@@ -20,7 +20,7 @@
 
 use anyhow::{bail, Context};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Shells out to `git diff` rather than linking libgit2 -- git is already installed
@@ -81,35 +81,94 @@ fn is_never_scanned(rel_path: &str) -> bool {
     rel_path.split('/').any(|component| NEVER_SCANNED_COMPONENTS.contains(&component))
 }
 
-/// Content hash of every candidate file in the working tree, keyed by the same
-/// repo-relative path string the rest of nitro uses.
+/// Recursion limit for nested submodules. Nesting more than a level or two is
+/// vanishingly rare and nothing legitimate approaches ten, so this exists only so
+/// that a pathological or cyclic checkout cannot spin the scan forever. Hitting it
+/// records the unscannable marker rather than skipping the entry, so the gitlink
+/// still participates in change detection.
+const MAX_GITLINK_DEPTH: usize = 10;
+
+/// Recorded for a gitlink whose contents could not be scanned -- an uninitialized
+/// submodule (the directory exists but was never `git submodule update`d), or one
+/// nested past `MAX_GITLINK_DEPTH`. Recording a stable marker rather than skipping
+/// the entry means the transitions still register as changes: initializing a
+/// submodule replaces this marker with real per-file entries, and deinitializing one
+/// does the reverse, and both read as changed.
+const GITLINK_UNSCANNABLE_MARKER: &[u8] = b"nitro:gitlink:unscannable";
+
+/// The repository root, and the project directory's path relative to it (with a
+/// trailing slash, empty when the project directory IS the root).
 ///
-/// Candidates come from `git ls-files --cached --others --exclude-standard`, which
-/// is deliberately WIDER than what `changed_files(repo, None)` sees today:
+/// The scan is anchored at the ROOT rather than at the project directory because
+/// `git diff --name-only` -- the mechanism this replaces -- reported changes across
+/// the whole repository, and the brief requires the replacement to detect at least
+/// everything the old one did. A `git ls-files` run inside a subdirectory lists only
+/// that subdirectory, so anchoring there would make an edit anywhere else in the
+/// repository invisible. See `project_relative_key` for how the two path spaces are
+/// kept apart afterwards.
+fn repo_root_and_prefix(repo_path: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel", "--show-prefix"])
+        .current_dir(repo_path)
+        .output()
+        .context("failed to run git rev-parse -- is git installed and is this a git repository?")?;
+
+    if !output.status.success() {
+        bail!("git rev-parse exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    }
+
+    // Deliberately `split('\n')` rather than `lines()`: at the repository root the
+    // prefix is an EMPTY line, and anything that skips or collapses empty lines
+    // would hand back whatever came after it instead of the empty prefix.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut parts = stdout.split('\n');
+    let root = parts.next().unwrap_or("").trim_end_matches('\r').to_string();
+    let prefix = parts.next().unwrap_or("").trim_end_matches('\r').to_string();
+
+    if root.is_empty() {
+        bail!("git rev-parse reported no repository root for {}", repo_path.display());
+    }
+    Ok((PathBuf::from(root), prefix))
+}
+
+/// Re-keys a repository-root-relative path into the path space the rest of nitro
+/// uses -- which is "relative to the project directory", because that is what the
+/// Python worker's coverage data uses (it runs with the project directory as its
+/// CWD, and `_relativize` makes covered paths relative to that).
 ///
-/// - `--cached` gives every tracked file, so ordinary modifications are covered.
-/// - `--others --exclude-standard` gives untracked-but-not-ignored files, which
-///   `git diff --name-only` does NOT report at all. Verified empirically: a
-///   brand-new `.py` file that has never been `git add`ed is invisible to plain
-///   `git diff --name-only`, so today nitro does not notice a newly written test
-///   file until it is staged. Scanning it here closes that pre-existing gap.
-/// - `--exclude-standard` honours `.gitignore`, so virtualenvs, build output and
-///   caches stay out without nitro needing its own ignore rules.
+/// A file INSIDE the project directory therefore gets a key that lines up with
+/// `known_files`, so it can be selected against normally.
 ///
-/// Paths are relative to `repo_path` (git resolves `ls-files` relative to the
-/// process's working directory), which is the same base the Python worker's
-/// coverage data uses, since the worker runs with the project directory as its
-/// CWD. So these keys line up with the graph's `known_files` without translation.
-///
-/// A file that is listed but cannot be hashed -- deleted between `ls-files` and
-/// the read, a socket, a FIFO, a permissions error -- is simply left out of the
-/// map rather than aborting the scan. Leaving it out is the safe direction: if
-/// nitro had recorded a hash for it before, its absence reads as "changed" in
-/// `changed_files_since_hashes`.
-pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, String>> {
+/// A file elsewhere in the repository gets a `../`-prefixed key. That key is
+/// deliberately one that `known_files` can never contain: the worker's
+/// `_relativize` leaves any path outside its CWD ABSOLUTE, so a covered file
+/// outside the project directory appears in the graph as `/abs/path`, never as
+/// `../path`. So an out-of-project edit always reads as an unknown changed file and
+/// trips `impacted_tests`'s safety fallback -- which is exactly what the old
+/// repository-wide `git diff` did, and what would otherwise have been lost by
+/// scoping the scan to the project directory. The distinct key space also rules out
+/// the alternative hazard: a bare root-relative key could collide with a real
+/// project-relative one (repo-root `app.py` vs project `backend/app.py`), and one
+/// file would silently displace the other in the map.
+fn project_relative_key(root_relative: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return root_relative.to_string();
+    }
+    // The prefix carries a trailing slash, which is what stops `backend/` from
+    // matching a sibling directory named `backend2/`.
+    if let Some(inside) = root_relative.strip_prefix(prefix) {
+        return inside.to_string();
+    }
+    let depth = prefix.split('/').filter(|component| !component.is_empty()).count();
+    format!("{}{}", "../".repeat(depth), root_relative)
+}
+
+/// Hashes one git working tree into `out`, keyed by `path_prefix` + the path git
+/// reports. Recurses into submodules; see `scan_gitlink`.
+fn scan_git_tree(dir: &Path, path_prefix: &str, depth: usize, out: &mut HashMap<String, String>) -> anyhow::Result<()> {
     let output = Command::new("git")
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-        .current_dir(repo_path)
+        .current_dir(dir)
         .output()
         .context("failed to run git ls-files -- is git installed and is this a git repository?")?;
 
@@ -117,7 +176,6 @@ pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, Str
         bail!("git ls-files exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
     }
 
-    let mut hashes = HashMap::new();
     // `-z` means NUL-separated and, crucially, unquoted -- git's default output
     // would C-escape any path with unusual characters in it, which would produce
     // a path string that doesn't match anything on disk or in the graph.
@@ -125,11 +183,16 @@ pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, Str
         if raw.is_empty() {
             continue;
         }
-        let rel = String::from_utf8_lossy(raw).into_owned();
-        if is_never_scanned(&rel) {
+        let listed = String::from_utf8_lossy(raw);
+        let path = format!("{path_prefix}{listed}");
+        // Checked against the full repository-root-relative path, so that in a
+        // monorepo a SIBLING project's `.nitro` is excluded too -- its daemon
+        // rewrites `graph.json` after every run, and letting that through would
+        // trip this project's unknown-file fallback on every invocation.
+        if is_never_scanned(&path) {
             continue;
         }
-        let absolute = repo_path.join(&rel);
+        let absolute = dir.join(listed.as_ref());
         // `symlink_metadata`, not `metadata`: a symlink must not be followed here.
         // Following one would hash the target's contents, and a dangling or
         // directory-pointing link would either error or hang the scan.
@@ -142,16 +205,107 @@ pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, Str
             // whose change matters. Hashing it keeps parity with what `git diff`
             // would report for a retargeted link.
             if let Ok(target) = std::fs::read_link(&absolute) {
-                hashes.insert(rel, hash_bytes(target.to_string_lossy().as_bytes()));
+                out.insert(path, hash_bytes(target.to_string_lossy().as_bytes()));
             }
             continue;
         }
-        if !file_type.is_file() {
-            continue; // directories (submodules), sockets, FIFOs, devices
+        if file_type.is_file() {
+            if let Ok(bytes) = std::fs::read(&absolute) {
+                out.insert(path, hash_bytes(&bytes));
+            }
+            continue;
         }
-        if let Ok(bytes) = std::fs::read(&absolute) {
-            hashes.insert(rel, hash_bytes(&bytes));
+        if file_type.is_dir() {
+            // git lists a submodule as a single directory entry (a gitlink), never
+            // as its contents.
+            scan_gitlink(&absolute, &path, depth, out);
         }
+        // Anything else -- sockets, FIFOs, devices -- is skipped, so an untracked
+        // FIFO in the tree cannot hang the scan.
+    }
+    Ok(())
+}
+
+/// Hashes a submodule's contents, file by file, under `<gitlink path>/...` keys.
+///
+/// Recursing is what makes a submodule edit detectable AT ALL: `git ls-files` in the
+/// outer repository reports the submodule as one gitlink path and never lists what
+/// is inside it, and a gitlink is a directory on disk, so simply skipping
+/// non-regular files left submodule source completely unhashed. Coverage, meanwhile,
+/// records `vendor/lib.py` into `known_files` like any other file under the project
+/// directory -- so editing submodule source produced zero changed files and its
+/// covering tests were silently skipped.
+///
+/// The obvious cheaper fix -- hashing `git rev-parse HEAD` plus `git status
+/// --porcelain` for the submodule -- does NOT hold. Porcelain output names files and
+/// status codes, not contents: two successive edits to the same file inside the
+/// submodule both render as ` M lib.py`, so the first edit is detected, its hash
+/// recorded, and the SECOND edit reads as unchanged and is silently skipped. That is
+/// the precise failure this module exists to prevent. Per-file hashes have no such
+/// blind spot, and they additionally line up with the keys coverage records, so
+/// submodule files get real selective runs rather than only a fallback.
+fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut HashMap<String, String>) {
+    // An uninitialized submodule is an empty directory with no `.git` entry, and
+    // `git ls-files` run inside one does NOT fail -- git walks UP to the outer
+    // repository and exits 0 with unrelated output. Verified empirically. So the
+    // guard has to be the presence of `.git` (a file for a real submodule, a
+    // directory for an embedded repository -- existence is what matters, not type),
+    // not a command failure that never comes.
+    if depth >= MAX_GITLINK_DEPTH || !absolute.join(".git").exists() {
+        out.insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
+        return;
+    }
+    let mut nested = HashMap::new();
+    match scan_git_tree(absolute, &format!("{path}/"), depth + 1, &mut nested) {
+        Ok(()) => out.extend(nested),
+        // A failure here must not abort the whole scan -- the outer repository's
+        // files are still worth hashing. Recording the marker keeps the gitlink
+        // present in the map so a later transition to a scannable state reads as a
+        // change.
+        Err(_) => {
+            out.insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
+        }
+    }
+}
+
+/// Content hash of every candidate file in the repository, keyed relative to
+/// `repo_path` (the project directory), which is the path space the graph's
+/// `known_files` uses.
+///
+/// Candidates come from `git ls-files --cached --others --exclude-standard`, run at
+/// the repository ROOT and recursing into submodules. That set is deliberately
+/// WIDER than what `changed_files(repo, None)` sees:
+///
+/// - `--cached` gives every tracked file, so ordinary modifications are covered.
+/// - `--others --exclude-standard` gives untracked-but-not-ignored files, which
+///   `git diff --name-only` does NOT report at all. Verified empirically: a
+///   brand-new `.py` file that has never been `git add`ed is invisible to plain
+///   `git diff --name-only`, so before this nitro did not notice a newly written
+///   test file until it was staged. Scanning it here closes that pre-existing gap.
+/// - `--exclude-standard` honours `.gitignore`, so virtualenvs, build output and
+///   caches stay out without nitro needing its own ignore rules. It does NOT filter
+///   `--cached`, so a tracked file that happens to match an ignore rule is still
+///   scanned.
+/// - Anchoring at the repository root, not at `repo_path`, keeps the whole
+///   repository in view when the project directory is a subdirectory of a larger
+///   one -- `git diff` was repository-wide, and the replacement has to be too.
+/// - Recursing into submodules keeps their source in view, which a gitlink entry
+///   alone does not (see `scan_gitlink`).
+///
+/// A file that is listed but cannot be hashed -- deleted between `ls-files` and
+/// the read, a socket, a FIFO, a permissions error -- is simply left out of the
+/// map rather than aborting the scan. Leaving it out is the safe direction: if
+/// nitro had recorded a hash for it before, its absence reads as "changed" in
+/// `changed_files_since_hashes`.
+pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let (root, prefix) = repo_root_and_prefix(repo_path)?;
+
+    let mut root_relative = HashMap::new();
+    scan_git_tree(&root, "", 0, &mut root_relative)?;
+
+    let mut hashes = HashMap::with_capacity(root_relative.len());
+    for (path, hash) in root_relative {
+        hashes.insert(project_relative_key(&path, &prefix), hash);
     }
     Ok(hashes)
 }
@@ -168,6 +322,7 @@ pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, Str
 fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
+
 
 /// Files whose content differs from what nitro recorded at the end of its own last
 /// run. This is the no-`--base-ref` replacement for `changed_files(repo, None)`.
@@ -192,12 +347,48 @@ pub fn changed_files_since_hashes(previous: &HashMap<String, String>, current: &
             _ => changed.push(path.clone()),
         }
     }
+    // Only paths absent from `current`, so this cannot repeat anything the loop
+    // above pushed -- the result is duplicate-free by construction and needs no
+    // `dedup`. Sorted purely so the changed-file list (and any fallback message
+    // built from it) is deterministic.
     for path in previous.keys() {
         if !current.contains_key(path) {
             changed.push(path.clone());
         }
     }
     changed.sort();
-    changed.dedup();
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the digest to the published BLAKE3 test vectors.
+    ///
+    /// Recorded hashes are persisted state: every project's `.nitro/graph.json`
+    /// holds hashes produced by whatever build wrote them. If a dependency bump or
+    /// a feature change (the `pure` backend, say) ever altered the digest, every
+    /// stored hash would stop matching and every project would silently take a
+    /// full-suite fallback run on upgrade. This makes that a red test rather than a
+    /// mystery slowdown, and doubles as proof that the pure-Rust and SIMD backends
+    /// agree on output.
+    #[test]
+    fn hashes_match_the_published_blake3_test_vectors() {
+        assert_eq!(hash_bytes(b""), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        assert_eq!(hash_bytes(b"abc"), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+    }
+
+    /// The re-keying rules, isolated from git. The `../` form is what guarantees an
+    /// out-of-project path can never collide with a real coverage key.
+    #[test]
+    fn paths_are_rekeyed_relative_to_the_project_directory() {
+        assert_eq!(project_relative_key("app.py", ""), "app.py");
+        assert_eq!(project_relative_key("backend/app.py", "backend/"), "app.py");
+        assert_eq!(project_relative_key("shared/lib.py", "backend/"), "../shared/lib.py");
+        assert_eq!(project_relative_key("shared/lib.py", "a/b/"), "../../shared/lib.py");
+        // The trailing slash on the prefix is what stops a sibling whose name merely
+        // starts with the project's name from being mistaken for part of it.
+        assert_eq!(project_relative_key("backend2/app.py", "backend/"), "../backend2/app.py");
+    }
 }
