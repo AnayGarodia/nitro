@@ -1,0 +1,96 @@
+use anyhow::{bail, Context};
+use nitro_core::protocol::{WorkerCommand, WorkerResponse};
+use std::path::Path;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Keeps one `python -m nitro_worker` subprocess alive across many `run_tests`
+/// calls -- this is the entire point of the daemon: pay interpreter startup and
+/// import cost once, not on every invocation.
+pub struct WarmWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WarmWorker {
+    pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
+        let mut child = Command::new("python3")
+            .args(["-m", "nitro_worker"])
+            .current_dir(project_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("failed to spawn nitro_worker -- is it installed in this project's environment? (pip install nitro-worker)")?;
+
+        let stdin = child.stdin.take().context("worker stdin was not piped")?;
+        let stdout = BufReader::new(child.stdout.take().context("worker stdout was not piped")?);
+
+        Ok(Self { child, stdin, stdout })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub async fn run_tests(&mut self, test_ids: Option<Vec<String>>) -> anyhow::Result<WorkerResponse> {
+        let command = WorkerCommand::RunTests { test_ids };
+        let mut line = serde_json::to_string(&command)?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.flush().await?;
+
+        let mut response_line = String::new();
+        let bytes_read = self.stdout.read_line(&mut response_line).await?;
+        if bytes_read == 0 {
+            bail!("nitro_worker process closed its output unexpectedly");
+        }
+
+        Ok(serde_json::from_str(response_line.trim())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write_fixture_project(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawns_a_worker_and_runs_tests_against_it() {
+        let dir = std::env::temp_dir().join(format!("nitrod-worker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project(&dir);
+
+        let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
+        let response = worker.run_tests(None).await.expect("run_tests should succeed");
+
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results[0].passed);
+        assert!(response.coverage.contains_key("test_foo.py::test_add"));
+    }
+
+    #[tokio::test]
+    async fn reuses_the_same_process_across_multiple_run_tests_calls() {
+        let dir = std::env::temp_dir().join(format!("nitrod-worker-test2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project(&dir);
+
+        let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
+        let pid_first = worker.pid();
+        worker.run_tests(None).await.expect("first run should succeed");
+        let pid_second = worker.pid();
+
+        assert_eq!(pid_first, pid_second, "the same worker process must be reused, not respawned per call");
+    }
+}
