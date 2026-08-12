@@ -411,6 +411,132 @@ def test_worker_error_is_none_on_a_normal_run_with_failures(tmp_path: Path):
     assert response.get("error") is None
 
 
+def test_worker_self_heals_when_a_requested_id_no_longer_exists(tmp_path: Path):
+    """The real bug this covers: a test gets deleted or renamed in the codebase,
+    but the dependency graph on the Rust side still has a stale record of it and
+    hands it to the worker as an explicit node ID alongside still-valid IDs.
+    pytest treats one unresolvable node ID in a batch as a USAGE_ERROR for the
+    *entire* batch, not just the missing one -- so without recovery, a single
+    stale ID would permanently break every future selective run that includes
+    it. The worker must self-heal: detect that the failure is fully explained
+    by IDs that genuinely no longer exist (via a real whole-suite
+    `--collect-only` pass, not by parsing pytest's error text), retry with only
+    the still-valid IDs, and report back exactly which IDs were confirmed gone
+    so the caller can prune them durably.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            def test_add():
+                assert 1 + 2 == 3
+            """
+        )
+    )
+
+    # "test_foo.py::test_sub" was never written into the file at all -- from
+    # pytest's point of view this is indistinguishable from "used to exist,
+    # got deleted": either way, it's an explicit node ID pytest cannot
+    # currently resolve.
+    response = _run_worker(
+        project, {"cmd": "run_tests", "test_ids": ["test_foo.py::test_add", "test_foo.py::test_sub"]}
+    )
+
+    assert response["error"] is None, f"a self-healable stale ID must not surface as a hard error: {response}"
+    assert response["missing_test_ids"] == ["test_foo.py::test_sub"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "test_foo.py::test_add"
+    assert response["results"][0]["passed"] is True
+    assert "test_foo.py::test_add" in response["coverage"]
+
+
+def test_worker_reports_no_results_and_no_error_when_every_requested_id_is_stale(tmp_path: Path):
+    """If EVERY requested ID turns out to be stale, there's nothing left to run
+    -- this must behave like the explicit `test_ids: []` case (empty results, no
+    error), not like an error and not like "run everything" (an empty arg list
+    to pytest.main would do exactly that, which would be a silent, catastrophic
+    over-run of an unrelated full suite).
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            def test_real():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["test_foo.py::test_gone_one", "test_foo.py::test_gone_two"]},
+    )
+
+    assert response["error"] is None
+    assert response["results"] == []
+    assert response["coverage"] == {}
+    assert response["missing_test_ids"] == ["test_foo.py::test_gone_one", "test_foo.py::test_gone_two"]
+
+
+def test_worker_does_not_treat_a_syntax_error_as_stale_ids(tmp_path: Path):
+    """The adversarial case the stale-ID recovery path must get right: a
+    requested ID fails not because it's gone, but because a real SyntaxError in
+    a file under test blocks collection entirely. The whole-suite
+    `--collect-only` recovery pass must ALSO fail in this case (nothing can be
+    collected at all), which must be read as "this is not a stale-ID problem,
+    something else is genuinely broken" -- falling through to the unchanged
+    hard error, not silently swallowing a real bug in the project under test as
+    if it were just a deleted test.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    # `//` is not a Python comment -- a genuine SyntaxError.
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n// not a comment\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_foo.py::test_add"]})
+
+    assert response["results"] == []
+    assert response["error"] is not None, "a genuine SyntaxError must still surface as a hard error"
+    assert response["missing_test_ids"] == [], "a real SyntaxError must never be reported as a pruneable stale ID"
+
+
+def test_worker_reports_empty_missing_test_ids_on_a_normal_selective_run(tmp_path: Path):
+    """The common, fast path (a selective run whose IDs are all valid) must not
+    even attempt recovery, and must report `missing_test_ids` as an empty list
+    (not absent, not null) so the daemon side can treat it uniformly.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_two.py").write_text(
+        textwrap.dedent(
+            """
+            def test_a():
+                assert True
+
+            def test_b():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_two.py::test_a"]})
+
+    assert response["missing_test_ids"] == []
+    assert response["error"] is None
+
+
 def test_worker_survives_a_target_repos_strict_filterwarnings_and_coveragerc(tmp_path: Path):
     """Root-caused (see the fix report) against a real fixture shaped like
     `pytest-dev/pluggy`'s actual config: a target repo's own `.coveragerc`

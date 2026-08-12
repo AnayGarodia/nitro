@@ -132,6 +132,37 @@ class _CoverageCollectorPlugin:
         )
 
 
+class _CollectOnlyPlugin:
+    """A minimal pytest plugin used only for a whole-suite `--collect-only` pass
+    (no explicit test IDs) -- captures exactly which node IDs pytest actually
+    collected, via the same hook pytest itself uses to build its run list, so
+    the daemon never has to parse pytest's human-readable error text (not a
+    stable API across pytest versions) to find out which IDs are real.
+    """
+
+    def __init__(self):
+        self.ids = []
+
+    def pytest_collection_modifyitems(self, items):
+        self.ids = [item.nodeid for item in items]
+
+
+def _collect_all_node_ids():
+    """Runs a full, unfiltered collection pass (no explicit test IDs) and returns
+    `(exit_code, collected_ids)`. Used only on the stale-ID recovery path,
+    triggered by a *selective* run (`Some(ids)`) that failed -- collecting the
+    whole suite with no IDs requested can only fail from something like a
+    genuine SyntaxError in a file under test, never from "a specific ID
+    doesn't exist," since no specific ID is being requested here. That's what
+    makes this a reliable signal for "is the original failure explained by
+    stale IDs, or is it a real, different problem."
+    """
+    _purge_project_modules()
+    plugin = _CollectOnlyPlugin()
+    exit_code = pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter"], plugins=[plugin])
+    return int(exit_code), plugin.ids
+
+
 def _relativize(paths):
     cwd = os.getcwd()
     for p in paths:
@@ -186,7 +217,7 @@ def _run_tests(test_ids):
     # tests, it will send exactly Some(vec![]) for that case, so this has to be
     # handled correctly, not just for None/non-empty.
     if test_ids is not None and len(test_ids) == 0:
-        return {"results": [], "coverage": {}, "error": None}
+        return {"results": [], "coverage": {}, "error": None, "missing_test_ids": []}
 
     _purge_project_modules()
     plugin = _CoverageCollectorPlugin()
@@ -214,6 +245,71 @@ def _run_tests(test_ids):
     # "nothing needed to run." NO_TESTS_COLLECTED (5) is deliberately excluded: a
     # project with zero test files, or a selection that legitimately matches
     # nothing, is not an error.
+    if int(exit_code) in (2, 3, 4) and test_ids is not None:
+        # A *selective* run failed. Before surfacing a hard error, find out
+        # whether the failure is fully explained by requested IDs that no
+        # longer exist in the codebase (a test deleted or renamed since the
+        # dependency graph last recorded coverage for it -- entirely ordinary
+        # across real commit history) versus some other, unrelated problem
+        # (e.g. a genuine SyntaxError in a file under test) that must remain a
+        # hard error exactly as before.
+        #
+        # Deliberately does NOT parse pytest's human-readable error text (e.g.
+        # "not found: ..." / "found no collectors for ...") -- that's not a
+        # stable API and could silently break across pytest versions. Instead:
+        # run a full, unfiltered `--collect-only` pass (no explicit IDs) and
+        # see which of the originally-requested IDs are actually in the real,
+        # current collected set. See `_collect_all_node_ids`'s docstring for
+        # why that pass itself failing (2/3/4) means "not a stale-ID problem,
+        # something else is genuinely broken" and must fall through to the
+        # unchanged hard-error path below.
+        collect_exit_code, collected_ids = _collect_all_node_ids()
+        if collect_exit_code in (0, 5):
+            collected = set(collected_ids)
+            requested = list(test_ids)
+            missing = sorted(t for t in requested if t not in collected)
+            if missing:
+                valid_ids = [t for t in requested if t in collected]
+                if not valid_ids:
+                    # every requested ID was stale -- nothing left to run, and
+                    # that's not an error condition (mirrors the explicit
+                    # `Some([])` "run nothing" case above).
+                    return {"results": [], "coverage": {}, "error": None, "missing_test_ids": missing}
+
+                _purge_project_modules()
+                retry_plugin = _CoverageCollectorPlugin()
+                retry_args = ["-p", "no:terminalreporter"] + valid_ids
+                retry_exit_code = pytest.main(retry_args, plugins=[retry_plugin])
+                retry_error = None
+                if int(retry_exit_code) in (2, 3, 4):
+                    # The still-valid IDs hit a real, different problem on
+                    # retry (e.g. a SyntaxError elsewhere in the project that
+                    # the original batch's stale ID happened to mask). This is
+                    # NOT the self-healable case -- surface it as a hard error
+                    # same as always, but still report the confirmed-stale IDs
+                    # so the caller can prune those regardless; they were
+                    # genuinely confirmed absent from a real, successful
+                    # whole-suite collection above, independent of this retry
+                    # failing.
+                    retry_error = (
+                        f"pytest exited with code {int(retry_exit_code)} on retry "
+                        f"after pruning {len(missing)} stale test ID(s) that no "
+                        "longer exist -- a different problem remains"
+                    )
+                return {
+                    "results": retry_plugin.results,
+                    "coverage": retry_plugin.coverage_by_test,
+                    "error": retry_error,
+                    "missing_test_ids": missing,
+                }
+            # missing is empty: every requested ID does still exist in the real,
+            # current collected set, so the original failure is a real,
+            # different problem (e.g. a genuine SyntaxError) -- fall through to
+            # the unchanged hard-error path below rather than swallowing it.
+        # collect_exit_code in (2, 3, 4): the whole-suite collect-only pass
+        # itself failed, so the collected set can't be trusted at all -- fall
+        # through to the unchanged hard-error path below rather than guessing.
+
     error = None
     if int(exit_code) in (2, 3, 4):
         error = (
@@ -221,7 +317,7 @@ def _run_tests(test_ids):
             "run -- collection likely failed (e.g. a SyntaxError in a file under "
             "test, or a requested test ID that no longer exists)"
         )
-    return {"results": plugin.results, "coverage": plugin.coverage_by_test, "error": error}
+    return {"results": plugin.results, "coverage": plugin.coverage_by_test, "error": error, "missing_test_ids": []}
 
 
 def _clear_stale_bytecode_cache():

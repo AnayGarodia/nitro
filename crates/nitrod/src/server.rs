@@ -162,6 +162,27 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
         }
     };
 
+    // The worker empirically confirmed (via a real, successful whole-suite
+    // `pytest --collect-only` pass -- see nitro_worker's `_run_tests` and
+    // `_collect_all_node_ids`) that these specific requested IDs no longer
+    // exist in the codebase: a test deleted or renamed since the graph last
+    // recorded coverage for it. Prune them from the persisted graph and
+    // re-save immediately, matching Task 9's existing save-after-run wiring
+    // below, so this heals durably across daemon restarts, not just once in
+    // memory. This runs regardless of whether `worker_response.error` ends up
+    // set below (the worker may have successfully retried with only the
+    // still-valid IDs, in which case `error` is `None` and this is the whole
+    // fix -- or the retry itself may have hit a separate real problem, in
+    // which case `error` is still `Some` and a hard error still surfaces, but
+    // the confirmed-stale IDs are just as genuinely gone either way, so
+    // there's no reason to withhold pruning them).
+    if !worker_response.missing_test_ids.is_empty() {
+        for stale_id in &worker_response.missing_test_ids {
+            graph.prune_test(stale_id);
+        }
+        let _ = crate::persist::save(&path, graph);
+    }
+
     if let Some(err) = worker_response.error {
         // The worker process itself is healthy and answered normally -- this is
         // pytest reporting it could not complete a collect-and-run pass at all
@@ -471,6 +492,122 @@ mod tests {
             !locked.contains_key(&PathBuf::from(&project_path)),
             "a timed-out worker must be evicted from state, not left poisoned for the next request"
         );
+    }
+
+    /// Sets up a git repo with two real, committed tests (`test_add`, `test_sub`)
+    /// plus one *uncommitted* modification to `foo.py`, so the first call's diff
+    /// is non-empty and both files are unknown to a fresh graph -- tripping the
+    /// safety-invariant fallback (runs everything, which establishes real
+    /// coverage for both tests against both files).
+    fn write_fixture_project_with_two_tests(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_sub():\n    assert sub(3, 1) == 2\n",
+        )
+        .unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b + 0\n").unwrap();
+    }
+
+    /// Bug 1's real end-to-end proof: `more-itertools`'s real commit history hit
+    /// this exact shape (Task 11's smoke test) -- a test method the graph has
+    /// coverage for gets deleted from the codebase, a later change touches a
+    /// file that test used to cover, and the stale ID gets handed to pytest as
+    /// an explicit node ID it can no longer resolve. Before this fix, pytest's
+    /// USAGE_ERROR for that one unresolvable ID hard-failed the *entire* batch
+    /// (all IDs in the selective run, not just the missing one), permanently,
+    /// for every future run touching that file -- see `graph.rs`'s
+    /// `prune_test` doc comment and `nitro_worker`'s `_collect_all_node_ids` for
+    /// the mechanism this proves end-to-end here: a real fixture, a real
+    /// deleted test, a real `handle_run_with_timeout` call, no fake worker.
+    #[tokio::test]
+    async fn a_deleted_test_self_heals_instead_of_hard_erroring_and_the_prune_persists_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-stale-id-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_two_tests(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+
+        // First call: foo.py is unknown to a fresh graph, so the safety
+        // invariant falls back to running everything -- which establishes real
+        // coverage for BOTH test_add and test_sub against foo.py and
+        // test_foo.py (both tests import from foo.py and execute lines in
+        // test_foo.py itself).
+        let first_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let first = handle_run_with_timeout(&project_path, None, first_state.clone(), std::time::Duration::from_secs(30)).await;
+        match &first {
+            ClientResponse::RunResult(r) => {
+                assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}");
+                assert_eq!(r.passed, 2, "expected both real tests to pass on the first (fallback) run: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+        }
+
+        // Delete test_sub from the actual codebase, uncommitted. test_foo.py is
+        // now a changed file the graph already knows (both tests recorded
+        // coverage against it in the first call), so the next call takes the
+        // *selective* path with a batch that includes test_sub's now-nonexistent
+        // ID alongside test_add's still-valid one.
+        fs::write(dir.join("test_foo.py"), "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+
+        let second = handle_run_with_timeout(&project_path, None, first_state.clone(), std::time::Duration::from_secs(30)).await;
+        match &second {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "expected the selective path, not a fallback: {r:?}");
+                assert_eq!(r.selected, 1, "expected only the surviving test_add to be selected/run: {r:?}");
+                assert_eq!(r.passed, 1);
+                assert_eq!(r.failed, 0);
+            }
+            ClientResponse::Error { message: e } => {
+                panic!("a deleted test must self-heal into a clean RunResult, not surface as a hard error: {e}")
+            }
+        }
+
+        // Direct, load-bearing proof that the prune reached disk: reload
+        // `.nitro/graph.json` from scratch via the real `persist::load` (the
+        // exact function the daemon uses on startup), independent of
+        // `first_state`'s in-memory copy entirely, and confirm test_sub's ID
+        // is gone from it. This check matters because the client-visible
+        // `RunResult` from a THIRD call can't actually prove persistence on
+        // its own: nitro_worker's own stale-ID recovery (see `_run_tests`)
+        // means even a second call against an UNPRUNED persisted graph would
+        // still self-heal and return an equally clean `RunResult` -- it would
+        // just silently redo the failed-attempt-then-retry dance forever
+        // instead of ever fixing the graph. Only inspecting the persisted
+        // graph's actual contents distinguishes "healed once in memory" from
+        // "healed durably."
+        let reloaded = crate::persist::load(&dir);
+        let reloaded_selection = reloaded.impacted_tests(&["test_foo.py".to_string()]);
+        assert_eq!(
+            reloaded_selection.test_ids,
+            vec!["test_foo.py::test_add".to_string()],
+            "the persisted graph.json must have test_sub's stale ID pruned, not just the in-memory copy: {reloaded_selection:?}"
+        );
+        assert_eq!(reloaded_selection.fallback_reason, None);
+
+        // Third call: a brand-new, empty ProjectState -- simulates a daemon
+        // restart, reloading from the now-confirmed-pruned `.nitro/graph.json`.
+        // Sanity-checks that the client-visible behavior after a real restart
+        // is exactly what the direct persisted-graph check above predicts:
+        // the selective path, selecting only the one surviving test.
+        let second_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let third =
+            handle_run_with_timeout(&project_path, None, second_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        match third {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "expected the selective path after reload, not a fallback: {r:?}");
+                assert_eq!(r.selected, 1, "the pruned test_sub ID must not resurface after a simulated restart: {r:?}");
+                assert_eq!(r.passed, 1);
+            }
+            ClientResponse::Error { message: e } => panic!(
+                "the prune must persist across a restart -- a second occurrence must not need to self-heal again, got error: {e}"
+            ),
+        }
     }
 
     #[tokio::test]

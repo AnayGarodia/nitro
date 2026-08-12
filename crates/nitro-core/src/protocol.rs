@@ -30,6 +30,19 @@ pub struct WorkerResponse {
     /// parse.
     #[serde(default)]
     pub error: Option<String>,
+    /// Test IDs from the request that the worker empirically confirmed no
+    /// longer exist in the codebase (absent from a real, successful
+    /// whole-suite `pytest --collect-only` pass run as part of stale-ID
+    /// recovery -- see `nitro_worker`'s `_run_tests`), NOT a guess or a parse
+    /// of pytest's human-readable error text. Always empty unless that
+    /// recovery path actually ran and found some. The daemon uses this to
+    /// prune those IDs from the persisted `DependencyGraph` (see
+    /// `DependencyGraph::prune_test`) so a deleted/renamed test heals
+    /// durably instead of hard-erroring forever. Defaults to an empty `Vec`
+    /// on deserialize so older worker responses without this field still
+    /// parse.
+    #[serde(default)]
+    pub missing_test_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

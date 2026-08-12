@@ -89,6 +89,32 @@ impl DependencyGraph {
         SelectionResult { test_ids: ids, fallback_reason: None }
     }
 
+    /// Removes `test_id` from the graph entirely: it's forgotten from
+    /// `all_tests` (so it never again appears in a fallback "run everything"
+    /// selection) and from every `file_to_tests` entry's coverage set (so it
+    /// never again gets selected for a file it used to cover).
+    ///
+    /// Deliberately does NOT touch `known_files` -- a file stays "known" (keyed
+    /// on "have we ever recorded coverage for this file", not "does it
+    /// currently have any tests") even if every test that used to cover it gets
+    /// pruned. If that file changes again with zero tests currently covering
+    /// it, selecting zero tests for it with no fallback is correct: it
+    /// reflects real information (no currently-known test covers it), not a
+    /// bug -- see `a_file_with_all_its_tests_pruned_selects_nothing_but_does_not_fall_back`
+    /// below.
+    ///
+    /// Callers must only call this once a test ID has been empirically
+    /// confirmed gone (e.g. absent from a real, successful whole-suite `pytest
+    /// --collect-only` pass) -- never as a guess. A wrongly-pruned-but-still-real
+    /// test ID is exactly the class of silent under-selection this whole crate
+    /// exists to prevent.
+    pub fn prune_test(&mut self, test_id: &str) {
+        self.all_tests.remove(test_id);
+        for tests in self.file_to_tests.values_mut() {
+            tests.remove(test_id);
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("DependencyGraph serialization is infallible")
     }
@@ -243,5 +269,154 @@ mod tests {
         let mut known: Vec<String> = g.known_files().into_iter().collect();
         known.sort();
         assert_eq!(known, vec!["src/bar.py".to_string(), "src/foo.py".to_string(), "src/shared.py".to_string()]);
+    }
+
+    // --- prune_test: bug-1 fix (deleted/renamed tests must not live forever) ---
+
+    /// A pruned test must stop appearing in the fallback "run everything"
+    /// selection -- that fallback selects from `all_tests`, and a stale ID
+    /// there is exactly what let a genuinely-deleted test get handed to
+    /// pytest as an explicit node ID months after it stopped existing.
+    #[test]
+    fn a_pruned_test_no_longer_appears_in_the_fallback_selection() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_coverage("test_b", &["src/bar.py".to_string()]);
+        g.prune_test("test_a");
+
+        // An unrelated unknown file still trips the safety-invariant fallback,
+        // but the fallback set itself must no longer contain the pruned test.
+        let result = g.impacted_tests(&["src/never_seen.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_b".to_string()]);
+        assert!(result.fallback_reason.is_some());
+    }
+
+    /// A pruned test must also stop being selected for the specific files it
+    /// used to cover -- this is the direct fix for the real bug: a stale test
+    /// ID surviving in `file_to_tests` is exactly what got handed to pytest
+    /// as an explicit node ID for a file that changed again after the test
+    /// was deleted.
+    #[test]
+    fn a_pruned_test_is_no_longer_selected_for_the_file_it_used_to_cover() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.prune_test("test_a");
+
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert!(result.test_ids.is_empty(), "pruned test must not be selected: {result:?}");
+        assert_eq!(
+            result.fallback_reason, None,
+            "src/foo.py is still a known file (only its tests were pruned), so this must NOT fall back"
+        );
+    }
+
+    /// THE ADVERSARIAL CASE this fix exists to get right: `known_files` must
+    /// be untouched by pruning. A buggy implementation might also drop the
+    /// file from `known_files` once it has zero remaining tests, which would
+    /// silently flip a "confidently zero tests cover this file" result into a
+    /// spurious safety-invariant fallback (over-selection is safe; a change in
+    /// *meaning* of the result is still a regression the graph's callers rely
+    /// on not happening) -- or worse, in some other implementation shape,
+    /// accidentally suppress the fallback where it's actually needed. Proven
+    /// directly against `known_files()` rather than only inferring it from
+    /// `impacted_tests`.
+    #[test]
+    fn pruning_a_tests_only_coverage_for_a_file_does_not_remove_the_file_from_known_files() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        assert!(g.known_files().contains("src/foo.py"));
+
+        g.prune_test("test_a");
+
+        assert!(
+            g.known_files().contains("src/foo.py"),
+            "known_files must be untouched by pruning -- a file stays known even with zero remaining tests"
+        );
+    }
+
+    /// Explicit restatement of the doc comment's contract in test form: once a
+    /// file has had all its covering tests pruned, a future change to that
+    /// file selects zero tests with NO fallback -- that is correct behavior
+    /// (real information: no currently-known test covers it), not a new bug.
+    #[test]
+    fn a_file_with_all_its_tests_pruned_selects_nothing_but_does_not_fall_back() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_coverage("test_b", &["src/foo.py".to_string()]);
+        g.prune_test("test_a");
+        g.prune_test("test_b");
+
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, Vec::<String>::new());
+        assert_eq!(result.fallback_reason, None);
+    }
+
+    /// Pruning a test that covers multiple files must remove it from every one
+    /// of them, not just the first. A per-file-only removal would leave a
+    /// stale ID reachable through whichever file wasn't touched.
+    #[test]
+    fn pruning_removes_the_test_from_every_file_it_covered() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string(), "src/bar.py".to_string(), "src/baz.py".to_string()]);
+        g.prune_test("test_a");
+
+        for file in ["src/foo.py", "src/bar.py", "src/baz.py"] {
+            let result = g.impacted_tests(&[file.to_string()]);
+            assert!(result.test_ids.is_empty(), "test_a must be gone from {file}: {result:?}");
+            assert_eq!(result.fallback_reason, None);
+        }
+    }
+
+    /// Pruning one test must never disturb another test's coverage of the same
+    /// file -- this is the "loud crash, never silent under-selection" property
+    /// applied to the pruning path itself: a buggy `prune_test` that cleared
+    /// the whole file's entry instead of removing just one ID from its set
+    /// would silently drop a still-real test from future selection.
+    #[test]
+    fn pruning_one_test_does_not_affect_another_tests_coverage_of_the_same_file() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_coverage("test_b", &["src/foo.py".to_string()]);
+        g.prune_test("test_a");
+
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_b".to_string()]);
+        assert_eq!(result.fallback_reason, None);
+    }
+
+    /// Pruning a test ID the graph never recorded in the first place must be a
+    /// harmless no-op -- it must not panic and must not perturb any existing
+    /// state. Defensive: the daemon-side caller computes "missing" IDs from a
+    /// real collect-only pass, but there's no reason `prune_test` itself
+    /// should assume its caller always gets that right.
+    #[test]
+    fn pruning_an_unknown_test_id_is_a_harmless_no_op() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.prune_test("test_never_existed");
+
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+        assert_eq!(result.fallback_reason, None);
+    }
+
+    /// Adversarial hand-trace: a test ID gets pruned, then coverage is
+    /// recorded again for that exact same ID (e.g. a test with the same name
+    /// gets re-created, or the same nodeid is reported by a later run before
+    /// the daemon persists the prune -- either way, `record_coverage` must
+    /// win). Pruning must not act as a permanent blacklist; it only reflects
+    /// "not currently known to exist," and a later `record_coverage` for the
+    /// same ID is fresh, real evidence that overrides it.
+    #[test]
+    fn recording_coverage_again_after_pruning_makes_the_test_selectable_again() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.prune_test("test_a");
+        assert!(g.impacted_tests(&["src/foo.py".to_string()]).test_ids.is_empty());
+
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+        assert_eq!(result.fallback_reason, None);
     }
 }
