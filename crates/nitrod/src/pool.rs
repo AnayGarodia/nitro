@@ -1,0 +1,691 @@
+//! A small pool of warm `nitro_worker` processes, so a large selected test set
+//! is executed across several CPU cores instead of one.
+//!
+//! This is the shared seam for EXECUTION, exactly as `crate::run` is the shared
+//! seam for SELECTION. Both entry points go through it: the daemon
+//! (`server::handle_run_with_timeout`), which keeps one pool per project alive
+//! across requests under an async lock, and `nitro-cli`'s one-shot
+//! `nitro run --no-daemon`, which spawns a pool, runs one batch, and shuts it
+//! down. A CI job running a large impacted selection has exactly the same work
+//! to spread over exactly the same cores as a daemon request does -- more, if
+//! anything, since it never gets the warm-daemon advantage at all -- so the
+//! partitioning and sizing rules live here once rather than in the daemon only.
+//! What stays different between the two callers is only the process lifecycle
+//! around the pool (long-lived and evictable vs. spawn-run-shutdown), which is
+//! the same boundary `crate::run`'s module doc draws.
+//!
+//! This changes only HOW an already-selected set of tests is executed. It never
+//! touches WHAT gets selected: the selection still comes entirely from
+//! `DependencyGraph::impacted_tests`, and this module receives it as a finished
+//! list of node IDs. The safety invariant is therefore unaffected by anything in
+//! here -- the worst a bug in this file can do is run the right tests slowly or
+//! report a transport error, never silently drop a test from the selection.
+//!
+//! The one thing it must get exactly right is aggregation: every dispatched test
+//! ID must come back exactly once, with its own pass/fail outcome and its own
+//! coverage, so the merged response is indistinguishable from what one worker
+//! running the whole batch sequentially would have produced. `merge_responses`
+//! and `partition_test_ids` are pure functions for that reason -- they are the
+//! part worth testing directly rather than only end to end.
+
+use crate::worker::WarmWorker;
+use nitro_core::protocol::WorkerResponse;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Hard ceiling on pool size, independent of how many cores the machine has.
+///
+/// A dev machine with 64 cores has no business spawning 64 Python interpreters
+/// for a test selection: each one costs its own resident interpreter plus its own
+/// `pytest`/`coverage` import (tens of MB and a few hundred ms), the daemon keeps
+/// them alive for the whole session, and the wall-clock return on the 9th through
+/// 64th worker is close to nothing for the selection sizes an agent's edit/rerun
+/// loop actually produces (typically a handful to a few hundred tests). 8 also
+/// keeps the pool from monopolising the machine the agent is working on.
+const MAX_POOL_WORKERS: usize = 8;
+
+/// Below this many selected tests, run everything on the single primary worker.
+///
+/// Splitting a batch is not free even when every worker is already warm: each
+/// partition is its own `pytest.main()` invocation, and each invocation pays
+/// pytest's own per-run fixed cost (config/conftest loading, collection, plugin
+/// registration) plus this worker's coverage setup, measured at roughly 100-200ms
+/// on a small project. So a 2-worker split adds about one extra fixed cost and can
+/// only earn it back if the tests themselves take longer than that in aggregate.
+/// At 12 tests the batch has to be averaging more than ~15-30ms per test to break
+/// even, which is where a real (non-trivial) suite sits; below that the split is
+/// a wash or a small loss. See the timing evidence in this feature's report: a
+/// 12-test trivial fixture is measurably *slower* pooled, which is precisely why
+/// the floor is not lower.
+const MIN_TESTS_FOR_POOL: usize = 12;
+
+/// Never give a worker less than this many tests. Combined with the floor above,
+/// this is what stops a 13-test selection from being sprayed across 8 processes:
+/// the per-invocation fixed cost is paid per worker, so tiny partitions are pure
+/// overhead. 6 keeps each partition's own fixed cost comfortably below the work
+/// it is doing for a suite of any realistic per-test duration.
+const MIN_TESTS_PER_WORKER: usize = 6;
+
+/// How many workers a run may use, and when a run is big enough to be worth
+/// splitting at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolConfig {
+    pub max_workers: usize,
+    pub min_tests_for_pool: usize,
+    pub min_tests_per_worker: usize,
+}
+
+impl PoolConfig {
+    /// Production configuration: bounded by the machine's own parallelism and by
+    /// `MAX_POOL_WORKERS`, overridable with `NITRO_MAX_WORKERS`.
+    ///
+    /// `NITRO_MAX_WORKERS=1` (or 0, which clamps to 1) disables pooling entirely
+    /// and restores the exact single-worker path, so there is always a way to turn
+    /// this feature off in the field without downgrading.
+    pub fn from_env() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let default_max = cores.clamp(1, MAX_POOL_WORKERS);
+        let max_workers = match std::env::var("NITRO_MAX_WORKERS") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(default_max)
+                .clamp(1, MAX_POOL_WORKERS),
+            Err(_) => default_max,
+        };
+        Self {
+            max_workers,
+            min_tests_for_pool: MIN_TESTS_FOR_POOL,
+            min_tests_per_worker: MIN_TESTS_PER_WORKER,
+        }
+    }
+
+    /// The single-worker configuration -- exactly today's behaviour: one warm
+    /// process, one `pytest.main()`, no partitioning, no warm-up ping.
+    ///
+    /// Test-only because the production way to disable pooling in the field is
+    /// `NITRO_MAX_WORKERS=1`; this exists so a test can pin the single-worker
+    /// path explicitly without touching a process-wide environment variable that
+    /// concurrently-running tests would race on.
+    #[cfg(test)]
+    pub fn single() -> Self {
+        Self {
+            max_workers: 1,
+            min_tests_for_pool: MIN_TESTS_FOR_POOL,
+            min_tests_per_worker: MIN_TESTS_PER_WORKER,
+        }
+    }
+
+    /// How many workers this specific batch should be spread over.
+    ///
+    /// `file_groups` is the number of distinct test FILES in the batch, not the
+    /// number of tests: partitioning never splits a file across workers (see
+    /// `partition_test_ids`), so a batch of 200 tests that all live in one file
+    /// can only ever occupy one worker, and asking for more would leave workers
+    /// with empty partitions.
+    pub fn workers_for(&self, test_count: usize, file_groups: usize) -> usize {
+        if test_count < self.min_tests_for_pool || self.max_workers <= 1 || file_groups <= 1 {
+            return 1;
+        }
+        let by_size = test_count / self.min_tests_per_worker.max(1);
+        self.max_workers.min(by_size).min(file_groups).max(1)
+    }
+}
+
+/// Split `test_ids` into at most `workers` partitions.
+///
+/// Two properties are load-bearing, both pinned by tests below:
+///
+/// - **Disjoint and complete.** Every input ID appears in exactly one partition.
+///   That is what makes concatenating the partitions' results and extending their
+///   coverage maps a correct merge: no key can collide, so nothing can be
+///   overwritten, dropped, or double-counted.
+/// - **Never splits a test file.** All node IDs sharing a file part go to the same
+///   worker. Running a file's tests in one process keeps module-scoped and
+///   class-scoped fixtures behaving as they do today (one setup shared by the
+///   file's tests, in file order), and avoids paying that file's import cost in
+///   several processes at once. Splitting a file would be the one way this change
+///   could alter a test's *outcome* rather than just its speed, so it is
+///   structurally prevented rather than merely avoided.
+///
+/// Assignment is longest-group-first onto the least-loaded worker (the standard
+/// LPT bin-packing heuristic), which balances the partitions far better than
+/// round-robin when one file holds most of the tests -- and the run's wall clock
+/// is the slowest partition, so balance is the only thing that matters here.
+/// Ties break on the group's first-appearance index, so the output is fully
+/// deterministic for a given input.
+pub fn partition_test_ids(test_ids: &[String], workers: usize) -> Vec<Vec<String>> {
+    if workers <= 1 || test_ids.len() <= 1 {
+        return if test_ids.is_empty() {
+            vec![]
+        } else {
+            vec![test_ids.to_vec()]
+        };
+    }
+
+    // Group by file part, preserving first-appearance order of the groups and the
+    // original order of the IDs inside each group.
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for id in test_ids {
+        let file = id.split("::").next().unwrap_or(id.as_str()).to_string();
+        if !groups.contains_key(&file) {
+            group_order.push(file.clone());
+        }
+        groups.entry(file).or_default().push(id.clone());
+    }
+
+    let mut indices: Vec<usize> = (0..group_order.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let len_a = groups[&group_order[a]].len();
+        let len_b = groups[&group_order[b]].len();
+        len_b.cmp(&len_a).then(a.cmp(&b))
+    });
+
+    let bin_count = workers.min(group_order.len());
+    // (total tests assigned, group indices in first-appearance order)
+    let mut bins: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new()); bin_count];
+    for group_index in indices {
+        let size = groups[&group_order[group_index]].len();
+        let target = bins
+            .iter()
+            .enumerate()
+            .min_by(|(i, (load_i, _)), (j, (load_j, _))| load_i.cmp(load_j).then(i.cmp(j)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        bins[target].0 += size;
+        bins[target].1.push(group_index);
+    }
+
+    bins.into_iter()
+        .filter(|(load, _)| *load > 0)
+        .map(|(_, mut group_indices)| {
+            group_indices.sort_unstable();
+            group_indices
+                .iter()
+                .flat_map(|&g| groups[&group_order[g]].iter().cloned())
+                .collect()
+        })
+        .collect()
+}
+
+/// Fold several partitions' responses into the single response the daemon then
+/// treats exactly as it treats a one-worker response.
+///
+/// Because partitions are disjoint (see `partition_test_ids`), every test ID
+/// appears in exactly one response: concatenating `results` and extending
+/// `coverage` therefore cannot drop, duplicate, or reattribute anything. Results
+/// come out in partition order rather than the order one sequential run would
+/// have produced -- the daemon only ever counts them and folds coverage into the
+/// graph by ID, so order carries no meaning downstream.
+///
+/// `error` is the deliberate asymmetry: if ANY partition failed, the whole merged
+/// run is an error, and the daemon's existing error path then declines to record
+/// coverage or file hashes for it. Reporting a partial success would be worse
+/// than the sequential behaviour it replaces -- one worker running the same batch
+/// would have failed the entire invocation -- and recording coverage from the
+/// partitions that did succeed would let a run that never fully happened advance
+/// the hash baseline, silently swallowing the edit it failed to test.
+///
+/// `missing_test_ids` is a sorted, deduplicated union, and stays populated even
+/// when `error` is set: those IDs were each confirmed absent by their own
+/// isolated `--collect-only` pass inside whichever worker saw them, which is
+/// evidence independent of whatever else went wrong elsewhere in the batch. The
+/// daemon prunes them before it acts on `error`, exactly as it already does for a
+/// single worker.
+pub fn merge_responses(responses: Vec<WorkerResponse>) -> WorkerResponse {
+    let mut results = Vec::new();
+    let mut coverage = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for response in responses {
+        results.extend(response.results);
+        coverage.extend(response.coverage);
+        missing.extend(response.missing_test_ids);
+        if let Some(error) = response.error {
+            errors.push(error);
+        }
+    }
+
+    missing.sort();
+    missing.dedup();
+
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    WorkerResponse {
+        results,
+        coverage,
+        error,
+        missing_test_ids: missing,
+    }
+}
+
+/// One project's warm worker processes. `workers[0]` is the primary -- the exact
+/// worker the daemon has always had -- and is the only one used for a fallback
+/// ("run everything") run or a selection too small to be worth splitting.
+pub struct WorkerPool {
+    project_path: PathBuf,
+    workers: Vec<WarmWorker>,
+}
+
+impl WorkerPool {
+    /// Spawn a pool with just the primary worker, and do NOT warm it up.
+    ///
+    /// Not warming it is the point: this reproduces today's single-worker
+    /// behaviour byte for byte, where `spawn` returns immediately and the first
+    /// real `run_tests` absorbs the interpreter startup once. Warming it here
+    /// would move that cost into the daemon's first request for the project for
+    /// no benefit -- and in practice the primary is warm before any parallel run
+    /// ever happens, because a project's first run has no recorded coverage and
+    /// therefore always takes the "run everything" fallback path, which runs on
+    /// the primary alone.
+    ///
+    /// The same holds for the one-shot CI path, which spawns a pool per
+    /// invocation: a cold CI cache falls back and runs everything on the
+    /// primary, and a warm one runs a selection that only grows the pool if it
+    /// is large enough to pay for the extra interpreters.
+    pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
+        let primary = WarmWorker::spawn(project_path).await?;
+        Ok(Self {
+            project_path: project_path.to_path_buf(),
+            workers: vec![primary],
+        })
+    }
+
+    /// How many worker processes this pool currently holds. Used by tests to
+    /// assert that a small selection really did stay on one worker rather than
+    /// quietly spawning a pool it did not need.
+    #[cfg(test)]
+    pub fn size(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Grow the pool to `target` workers, warming every new one before returning.
+    ///
+    /// Best-effort by design: a worker that fails to spawn or fails its warm-up
+    /// round trip is simply not added, and the run proceeds with whatever the pool
+    /// does have (down to just the primary). A failure to *add parallelism* is not
+    /// a reason to fail a run that the single-worker path would have completed
+    /// fine -- this is a speed feature, and degrading to slower-but-correct is
+    /// always the right direction. Errors are reported on stderr so a persistently
+    /// unspawnable pool is visible rather than merely silent.
+    ///
+    /// Warming matters as much as spawning. `WarmWorker::spawn` returns as soon
+    /// as the OS has forked the process, with none of the startup cost paid yet.
+    /// For the daemon's original single worker that was invisible: the first
+    /// `run_tests` absorbed it once and every later run was warm. A pool cannot
+    /// rely on that -- an unwarmed worker handed a partition would spend its first
+    /// few hundred milliseconds importing while its siblings are already running
+    /// tests, and since the run waits for the SLOWEST partition, that cost lands
+    /// straight on the wall clock the pool exists to reduce.
+    ///
+    /// The warm-up uses the EXISTING protocol rather than a new ping command:
+    /// `RunTests { test_ids: Some(vec![]) }` is already defined, by
+    /// `nitro_worker`'s `_run_tests`, as "the diff affects zero tests, run
+    /// nothing", and returns an empty response immediately without touching
+    /// pytest collection or coverage. A reply to it proves the process reached its
+    /// stdin loop, which it can only do after the module-level `import pytest` /
+    /// `import coverage` and `main()`'s `_clear_stale_bytecode_cache()` have both
+    /// finished -- i.e. exactly the warm state the primary worker reaches on its
+    /// own first real run. So pool workers arrive at their first partition in the
+    /// same condition, with no change to the daemon<->worker message format.
+    ///
+    /// Spawning and warming are both done across all new workers at once (all
+    /// spawns, then all warm-up commands sent, then all replies read) so N
+    /// interpreters import concurrently instead of serially -- growing a pool to 8
+    /// costs about one interpreter startup, not eight.
+    async fn grow_to(&mut self, target: usize) {
+        if target <= self.workers.len() {
+            return;
+        }
+
+        let mut fresh = Vec::new();
+        for _ in self.workers.len()..target {
+            match WarmWorker::spawn(&self.project_path).await {
+                Ok(worker) => fresh.push(worker),
+                Err(e) => eprintln!("nitrod: could not spawn an additional pool worker, continuing with a smaller pool: {e}"),
+            }
+        }
+
+        // Send every warm-up ping before reading any reply, so the interpreters
+        // start up in parallel.
+        let mut pending = Vec::new();
+        for mut worker in fresh {
+            match worker.send_run_tests(Some(vec![])).await {
+                Ok(()) => pending.push(worker),
+                Err(e) => eprintln!("nitrod: a pool worker failed its warm-up, dropping it: {e}"),
+            }
+        }
+        for mut worker in pending {
+            match worker.recv_response().await {
+                Ok(response) if response.error.is_none() => self.workers.push(worker),
+                Ok(response) => {
+                    eprintln!(
+                        "nitrod: a pool worker reported an error during warm-up, dropping it: {:?}",
+                        response.error
+                    )
+                }
+                Err(e) => eprintln!("nitrod: a pool worker failed its warm-up, dropping it: {e}"),
+            }
+        }
+    }
+
+    /// Run `test_ids`, using the pool if this batch is big enough to earn it.
+    ///
+    /// An `Err` from here means the pool may be contaminated -- some worker was
+    /// sent a command whose reply was never read, and that reply would be picked
+    /// up as if it answered the NEXT command. The daemon's response is to evict
+    /// the whole pool from its state map, which (with `kill_on_drop`) kills every
+    /// process in it. That is deliberately all-or-nothing: partial recovery would
+    /// mean reasoning about which pipes are still in sync, and the cost of being
+    /// wrong is reporting one run's results as another's. The one-shot CI path
+    /// has the same rule for free: it drops the pool rather than shutting it
+    /// down gracefully, which kills every process in it.
+    pub async fn run_tests(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+        config: &PoolConfig,
+    ) -> anyhow::Result<WorkerResponse> {
+        let ids = match test_ids {
+            // A fallback run: the graph could not establish confident coverage, so
+            // the worker is told to run the whole suite and no explicit IDs exist
+            // to partition. Stays on the primary, exactly as before. (Splitting
+            // this would mean first collecting the suite's node IDs, which is a
+            // separate round trip and a separate feature.)
+            None => return self.workers[0].run_tests(None).await,
+            Some(ids) => ids,
+        };
+
+        let file_groups = distinct_file_count(&ids);
+        let desired = config.workers_for(ids.len(), file_groups);
+        if desired > self.workers.len() {
+            self.grow_to(desired).await;
+        }
+        let effective = desired.min(self.workers.len());
+        if effective <= 1 {
+            return self.workers[0].run_tests(Some(ids)).await;
+        }
+
+        let partitions = partition_test_ids(&ids, effective);
+        for (worker, partition) in self.workers.iter_mut().zip(partitions.iter()) {
+            worker.send_run_tests(Some(partition.clone())).await?;
+        }
+        let mut responses = Vec::with_capacity(partitions.len());
+        for worker in self.workers.iter_mut().take(partitions.len()) {
+            responses.push(worker.recv_response().await?);
+        }
+
+        Ok(merge_responses(responses))
+    }
+
+    /// Shut every worker in the pool down cleanly (see `WarmWorker::shutdown`),
+    /// so a one-shot caller leaves nothing running.
+    ///
+    /// For the CI path only. The daemon never calls this: it keeps its pools
+    /// alive on purpose, and the one case where it does get rid of one -- a
+    /// transport failure or a timeout -- is exactly the case where a graceful
+    /// shutdown is the wrong move, because a wedged worker may never reach EOF
+    /// on its stdin loop and `child.wait()` would then hang the very request
+    /// that just timed out. Dropping the pool covers that case instead
+    /// (`kill_on_drop`), which is what both callers' error paths do.
+    ///
+    /// Best-effort per worker: a worker that fails to shut down is skipped
+    /// rather than failing the run, since dropping it kills the process anyway
+    /// and the run's results are already in hand by the time this is called.
+    pub async fn shutdown(self) {
+        for worker in self.workers {
+            let _ = worker.shutdown().await;
+        }
+    }
+}
+
+fn distinct_file_count(test_ids: &[String]) -> usize {
+    let mut files: Vec<&str> = test_ids
+        .iter()
+        .map(|id| id.split("::").next().unwrap_or(id.as_str()))
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nitro_core::protocol::TestResult;
+    use std::collections::HashSet;
+
+    fn ids(specs: &[(&str, usize)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (file, count) in specs {
+            for i in 0..*count {
+                out.push(format!("{file}::test_{i}"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_test_id_lands_in_exactly_one_partition() {
+        let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 1)]);
+        let partitions = partition_test_ids(&input, 3);
+
+        let mut seen: Vec<String> = partitions.iter().flatten().cloned().collect();
+        let unique: HashSet<String> = seen.iter().cloned().collect();
+        assert_eq!(
+            seen.len(),
+            unique.len(),
+            "a test ID appeared in more than one partition: {partitions:?}"
+        );
+
+        seen.sort();
+        let mut expected = input.clone();
+        expected.sort();
+        assert_eq!(
+            seen, expected,
+            "the partitions must be exactly the input set, nothing dropped or added"
+        );
+    }
+
+    #[test]
+    fn a_test_file_is_never_split_across_workers() {
+        let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 3)]);
+        let partitions = partition_test_ids(&input, 4);
+
+        let mut file_home: HashMap<String, usize> = HashMap::new();
+        for (index, partition) in partitions.iter().enumerate() {
+            for id in partition {
+                let file = id.split("::").next().unwrap().to_string();
+                let home = file_home.entry(file.clone()).or_insert(index);
+                assert_eq!(
+                    *home, index,
+                    "{file} was split across workers {home} and {index} -- module-scoped fixtures and file import \
+                     cost both depend on a file's tests staying in one process: {partitions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partitioning_is_deterministic_and_balanced() {
+        let input = ids(&[("a.py", 10), ("b.py", 2), ("c.py", 3), ("d.py", 5)]);
+        let first = partition_test_ids(&input, 3);
+        let second = partition_test_ids(&input, 3);
+        assert_eq!(
+            first, second,
+            "the same input must always partition the same way"
+        );
+
+        // 20 tests over 3 workers, with the largest single file holding 10: the
+        // biggest partition cannot be better than that 10, and LPT must actually
+        // reach it rather than stacking groups onto one worker.
+        let largest = first.iter().map(|p| p.len()).max().unwrap();
+        assert_eq!(
+            largest, 10,
+            "expected the longest-first assignment to balance to the largest file: {first:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_lives_in_one_file_stays_on_one_worker() {
+        let input = ids(&[("a.py", 40)]);
+        let partitions = partition_test_ids(&input, 8);
+        assert_eq!(
+            partitions.len(),
+            1,
+            "a single file cannot be split, so it must produce exactly one partition"
+        );
+        assert_eq!(
+            partitions[0], input,
+            "and that partition must keep the file's tests in their original order"
+        );
+    }
+
+    #[test]
+    fn a_single_worker_partition_is_the_whole_batch_unchanged() {
+        let input = ids(&[("a.py", 4), ("b.py", 4)]);
+        assert_eq!(partition_test_ids(&input, 1), vec![input.clone()]);
+        assert_eq!(partition_test_ids(&[], 4), Vec::<Vec<String>>::new());
+    }
+
+    #[test]
+    fn pool_size_never_exceeds_the_work_available() {
+        let config = PoolConfig {
+            max_workers: 8,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        };
+
+        // Too few tests to be worth any split at all.
+        assert_eq!(config.workers_for(2, 2), 1);
+        assert_eq!(config.workers_for(11, 11), 1);
+
+        // At the floor: 12 tests / 6 per worker = 2.
+        assert_eq!(config.workers_for(12, 12), 2);
+
+        // Never more workers than there are test files, since a file is never split.
+        assert_eq!(config.workers_for(100, 3), 3);
+        assert_eq!(config.workers_for(100, 1), 1);
+
+        // Never more than the configured cap, however large the batch.
+        assert_eq!(config.workers_for(10_000, 10_000), 8);
+
+        // min_tests_per_worker keeps small-but-eligible batches off a wide pool.
+        assert_eq!(config.workers_for(13, 13), 2);
+        assert_eq!(config.workers_for(30, 30), 5);
+    }
+
+    #[test]
+    fn a_single_worker_config_never_pools() {
+        let config = PoolConfig::single();
+        assert_eq!(config.workers_for(10_000, 10_000), 1);
+    }
+
+    fn result(id: &str, passed: bool) -> TestResult {
+        TestResult {
+            id: id.to_string(),
+            passed,
+            duration_ms: 1,
+            failure_detail: None,
+        }
+    }
+
+    #[test]
+    fn merging_keeps_every_result_and_every_coverage_entry() {
+        let a = WorkerResponse {
+            results: vec![result("a.py::test_0", true), result("a.py::test_1", false)],
+            coverage: HashMap::from([
+                ("a.py::test_0".to_string(), vec!["a.py".to_string()]),
+                (
+                    "a.py::test_1".to_string(),
+                    vec!["a.py".to_string(), "shared.py".to_string()],
+                ),
+            ]),
+            error: None,
+            missing_test_ids: vec![],
+        };
+        let b = WorkerResponse {
+            results: vec![result("b.py::test_0", true)],
+            coverage: HashMap::from([(
+                "b.py::test_0".to_string(),
+                vec!["b.py".to_string(), "shared.py".to_string()],
+            )]),
+            error: None,
+            missing_test_ids: vec![],
+        };
+
+        let merged = merge_responses(vec![a, b]);
+        assert_eq!(merged.results.len(), 3);
+        assert_eq!(merged.coverage.len(), 3);
+        assert_eq!(merged.error, None);
+        assert_eq!(
+            merged.coverage["a.py::test_1"],
+            vec!["a.py".to_string(), "shared.py".to_string()]
+        );
+        assert_eq!(
+            merged.coverage["b.py::test_0"],
+            vec!["b.py".to_string(), "shared.py".to_string()]
+        );
+        assert_eq!(merged.results.iter().filter(|r| r.passed).count(), 2);
+        assert_eq!(merged.results.iter().filter(|r| !r.passed).count(), 1);
+    }
+
+    #[test]
+    fn one_failed_partition_fails_the_whole_merged_run() {
+        let ok = WorkerResponse {
+            results: vec![result("a.py::test_0", true)],
+            coverage: HashMap::from([("a.py::test_0".to_string(), vec!["a.py".to_string()])]),
+            error: None,
+            missing_test_ids: vec![],
+        };
+        let broken = WorkerResponse {
+            results: vec![],
+            coverage: HashMap::new(),
+            error: Some("pytest exited with code 4".to_string()),
+            missing_test_ids: vec![],
+        };
+
+        let merged = merge_responses(vec![ok, broken]);
+        assert!(
+            merged.error.is_some(),
+            "a partition that could not complete must fail the whole run -- one worker running this batch \
+             sequentially would have failed the whole invocation"
+        );
+    }
+
+    #[test]
+    fn missing_test_ids_are_unioned_deduplicated_and_sorted() {
+        let a = WorkerResponse {
+            results: vec![],
+            coverage: HashMap::new(),
+            error: None,
+            missing_test_ids: vec!["b.py::gone".to_string(), "a.py::gone".to_string()],
+        };
+        let b = WorkerResponse {
+            results: vec![],
+            coverage: HashMap::new(),
+            error: Some("something else broke".to_string()),
+            missing_test_ids: vec!["a.py::gone".to_string(), "c.py::gone".to_string()],
+        };
+
+        let merged = merge_responses(vec![a, b]);
+        assert_eq!(
+            merged.missing_test_ids,
+            vec![
+                "a.py::gone".to_string(),
+                "b.py::gone".to_string(),
+                "c.py::gone".to_string()
+            ]
+        );
+        assert!(
+            merged.error.is_some(),
+            "confirmed-stale IDs survive alongside an error -- each was established by its own isolated check"
+        );
+    }
+}

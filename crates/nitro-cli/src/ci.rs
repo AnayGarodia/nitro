@@ -58,21 +58,34 @@
 //! ## Why this can't just reuse `handle_run_with_timeout`
 //!
 //! That function is written against `nitrod::server`'s `ProjectState` (an
-//! async-locked map of long-lived `WarmWorker`s indexed by project path) and
+//! async-locked map of long-lived `WorkerPool`s indexed by project path) and
 //! the socket-based `ClientRequest`/`ClientResponse` protocol -- neither of
 //! which exists here. What IS reused, and reused directly rather than
 //! reimplemented, is everything safety-relevant: `nitrod::persist` for
-//! loading/saving `.nitro/graph.json`, and every function in `nitrod::run`
-//! for turning a diff into a selection and a `WorkerResponse` into an updated
-//! graph. The only genuinely new code below is the one-shot worker
-//! orchestration itself (spawn once, run once, shut down) -- there is no
-//! warm-reuse, no eviction-on-timeout state machine, and no lock to hold,
-//! because there is exactly one caller and it runs exactly once.
+//! loading/saving `.nitro/graph.json`, every function in `nitrod::run` for
+//! turning a diff into a selection and a `WorkerResponse` into an updated
+//! graph, and `nitrod::pool` for actually executing the selection. The only
+//! genuinely new code below is the one-shot process lifecycle itself (spawn
+//! once, run once, shut down) -- there is no warm-reuse, no
+//! eviction-on-timeout state machine, and no lock to hold, because there is
+//! exactly one caller and it runs exactly once.
+//!
+//! ## Parallelism here too
+//!
+//! A large selection is spread over several worker processes by the same
+//! `nitrod::pool::WorkerPool` the daemon uses, under the same sizing rules
+//! (see that module for the thresholds and for `NITRO_MAX_WORKERS`). This
+//! path benefits from it at least as much as the daemon path does: a CI job
+//! gets no warm-process advantage at all, so wall clock here is entirely test
+//! execution, which is the part a pool actually shortens. Sharing the pool
+//! rather than pooling only in the daemon is the same argument that put
+//! selection in `nitrod::run`: one implementation, one set of guarantees,
+//! for both entry points.
 
 use anyhow::{Context, Result};
 use nitro_core::protocol::ClientResponse;
+use nitrod::pool::{PoolConfig, WorkerPool};
 use nitrod::run::{self, RunPlan};
-use nitrod::worker::WarmWorker;
 use std::path::Path;
 
 pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientResponse> {
@@ -98,43 +111,47 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
         RunPlan::Selective(ids) => (Some(ids), None),
     };
 
-    // A fresh, one-shot worker -- no daemon, no `ProjectState`, no reuse
-    // across calls. `nitro_worker` exits on its own once stdin closes (see
-    // `WarmWorker::shutdown`), so there's nothing left running once this
-    // function returns.
-    let mut worker = WarmWorker::spawn(project_path)
+    // A fresh, one-shot pool -- no daemon, no `ProjectState`, no reuse across
+    // calls. It starts as a single worker and only grows if this selection is
+    // large enough to be worth splitting (see `nitrod::pool`), so a small CI
+    // diff costs exactly what it did before: one interpreter. `nitro_worker`
+    // exits on its own once stdin closes (see `WarmWorker::shutdown`), so
+    // there's nothing left running once this function returns.
+    let mut pool = WorkerPool::spawn(project_path)
         .await
         .context("failed to start worker")?;
 
     // Same ceiling the daemon applies to its own worker calls (see
     // `nitrod::server::WORKER_RUN_TIMEOUT`'s doc for why a wedged
-    // `nitro_worker` needs one at all).
+    // `nitro_worker` needs one at all). As in the daemon, it bounds the whole
+    // batch whether that batch ran on one worker or several.
     let timeout_result = tokio::time::timeout(
         nitrod::server::WORKER_RUN_TIMEOUT,
-        worker.run_tests(test_ids),
+        pool.run_tests(test_ids, &PoolConfig::from_env()),
     )
     .await;
 
     let worker_response = match timeout_result {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            // The process died mid-call (e.g. `read_line` hit EOF). It's
-            // already gone, so shutting it down is a harmless, fast no-op
-            // (`child.wait()` on an already-exited child returns immediately)
-            // -- worth doing anyway so nothing is left for the CI job's shell
-            // to notice on exit.
-            let _ = worker.shutdown().await;
+            // A worker died mid-call (e.g. `read_line` hit EOF). With a pool,
+            // its siblings may each still be holding an unread reply, so this
+            // drops the whole pool rather than shutting it down gracefully --
+            // dropping kills every process in it (`kill_on_drop`), which is
+            // both faster and safer here than waiting on stdin EOF from
+            // processes whose state is unknown.
+            drop(pool);
             return Ok(ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
             });
         }
         Err(_) => {
-            // Wedged. Same call as the daemon path makes for the same reason
-            // (see `server.rs`'s timeout arm): there is no way to safely kill
-            // it from here (`WarmWorker` has no `kill_on_drop`), so it is left
-            // alone rather than risking corrupting a response that might
-            // still land. A CI job hitting this is about to exit anyway, so
-            // the leaked process does not outlive the job.
+            // Wedged. Dropping the pool kills its processes
+            // (`WarmWorker::spawn` sets `kill_on_drop`), which is the one
+            // thing that must NOT be done gracefully: a wedged worker may
+            // never reach EOF on its stdin loop, so `shutdown`'s
+            // `child.wait()` would hang the very run that just timed out.
+            drop(pool);
             return Ok(ClientResponse::Error {
                 message: format!(
                     "worker run timed out after {}s -- the nitro_worker process may be wedged",
@@ -144,12 +161,12 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
         }
     };
 
-    // The worker answered normally (whether or not it reports a run-level
-    // `error`) -- one command, one response, nothing more to send. Shut it
-    // down before folding the result into the graph, so a CI job that got
-    // this far never leaves the subprocess running regardless of what
-    // `apply_run_result` decides below.
-    let _ = worker.shutdown().await;
+    // The workers answered normally (whether or not the run reports a
+    // run-level `error`) -- one command each, one response each, nothing more
+    // to send. Shut them down before folding the result into the graph, so a
+    // CI job that got this far never leaves a subprocess running regardless of
+    // what `apply_run_result` decides below.
+    pool.shutdown().await;
 
     Ok(run::apply_run_result(
         project_path,

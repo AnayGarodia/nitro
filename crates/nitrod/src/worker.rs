@@ -9,10 +9,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 /// calls -- this is the entire point of the daemon: pay interpreter startup and
 /// import cost once, not on every invocation.
 pub struct WarmWorker {
-    // Kept alive (not read outside of `pid`, which only non-test callers
-    // currently skip) so the child process isn't dropped early. See the
-    // `kill_on_drop` follow-up note in `server.rs` for why this isn't wired
-    // up further yet.
+    // Held, not read (outside `pid`, which only tests call): dropping the `Child`
+    // is what tears the subprocess down, and with `kill_on_drop(true)` set in
+    // `spawn` that drop is also what stops an evicted worker from being orphaned.
     #[allow(dead_code)]
     child: Child,
     stdin: ChildStdin,
@@ -26,6 +25,18 @@ impl WarmWorker {
             .current_dir(project_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // The daemon evicts a worker from its state map on any transport
+            // failure or timeout, which drops this struct. Before pooling, that
+            // leaked one wedged `python -m nitro_worker` process per eviction
+            // (flagged as a known follow-up in `server.rs`'s timeout arm); with a
+            // pool the same eviction drops every worker at once, multiplying the
+            // leak by the pool size. `kill_on_drop` closes it for both: dropping a
+            // `WarmWorker` now kills its process instead of orphaning it. Nothing
+            // depends on a dropped worker outliving the drop -- eviction only ever
+            // happens when the daemon has already decided that process is
+            // unusable, and the graceful path (`shutdown`) waits for the child
+            // explicitly rather than relying on the drop.
+            .kill_on_drop(true)
             .spawn()
             .context("failed to spawn nitro_worker -- is it installed in this project's environment? (pip install nitro-worker)")?;
 
@@ -50,12 +61,44 @@ impl WarmWorker {
         &mut self,
         test_ids: Option<Vec<String>>,
     ) -> anyhow::Result<WorkerResponse> {
+        self.send_run_tests(test_ids).await?;
+        self.recv_response().await
+    }
+
+    /// Write one `run_tests` command and return WITHOUT waiting for the answer.
+    ///
+    /// Split out of `run_tests` so a pool can hand every one of its workers a
+    /// command before reading any reply. That ordering is the whole mechanism by
+    /// which pool workers run concurrently: each `send_run_tests` only writes to
+    /// its own worker's stdin pipe and returns, so by the time the last command
+    /// is written every earlier worker is already executing pytest. Reading the
+    /// replies afterwards (one `recv_response` per worker, in order) then costs
+    /// roughly the slowest partition, not the sum of all of them.
+    ///
+    /// `pub(crate)`, not `pub`: send and recv must stay paired one-for-one per
+    /// worker, and `crate::pool` is the only thing that pairs them by hand.
+    /// (`nitrod` is a library crate as well as a binary now, so a plain `pub`
+    /// here would hand this footgun to `nitro-cli` too -- which has no need for
+    /// it, since it drives the pool rather than individual workers.) Two sends
+    /// without an intervening recv would leave a response queued in the pipe,
+    /// and the next recv would return the PREVIOUS command's answer -- results
+    /// for a run that isn't the one being reported, which is exactly the
+    /// contamination the daemon's eviction logic exists to prevent.
+    pub(crate) async fn send_run_tests(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+    ) -> anyhow::Result<()> {
         let command = WorkerCommand::RunTests { test_ids };
         let mut line = serde_json::to_string(&command)?;
         line.push('\n');
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await?;
+        Ok(())
+    }
 
+    /// Read exactly one response line written in reply to a previous
+    /// `send_run_tests`.
+    pub(crate) async fn recv_response(&mut self) -> anyhow::Result<WorkerResponse> {
         let mut response_line = String::new();
         let bytes_read = self.stdout.read_line(&mut response_line).await?;
         if bytes_read == 0 {
@@ -71,11 +114,16 @@ impl WarmWorker {
     /// exits normally, no signal needed) and waits for it to actually exit.
     ///
     /// Intended for one-shot (non-daemon) callers -- `nitro-cli`'s
-    /// `nitro run --no-daemon` spawns exactly one `WarmWorker`, sends exactly
-    /// one `run_tests` command, and calls this instead of keeping the process
-    /// alive for further calls the way the daemon does. Consumes `self`
-    /// because a worker that has been shut down cannot be sent another
-    /// command.
+    /// `nitro run --no-daemon` runs exactly one batch and then calls
+    /// `WorkerPool::shutdown`, which calls this for every worker it holds,
+    /// instead of keeping the processes alive for further calls the way the
+    /// daemon does. Consumes `self` because a worker that has been shut down
+    /// cannot be sent another command.
+    ///
+    /// Only for a worker known to be healthy and idle. A wedged worker may
+    /// never reach EOF on its stdin loop, so `child.wait()` here would hang;
+    /// callers in that situation drop the worker instead, which kills it via
+    /// `kill_on_drop`.
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         drop(self.stdin);
         self.child.wait().await?;

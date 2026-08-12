@@ -65,9 +65,18 @@ fn write_two_module_fixture(dir: &Path) {
 }
 
 fn run_no_daemon(dir: &Path, base_ref: &str) -> Output {
-    Command::new(nitro_bin())
+    run_no_daemon_with_env(dir, base_ref, &[])
+}
+
+fn run_no_daemon_with_env(dir: &Path, base_ref: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(nitro_bin());
+    command
         .args(["run", "--no-daemon", "--base-ref", base_ref, "--verbose"])
-        .current_dir(dir)
+        .current_dir(dir);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
         .output()
         .expect("nitro run --no-daemon should execute")
 }
@@ -303,6 +312,281 @@ async fn the_ci_path_and_the_daemon_path_produce_interchangeable_graphs() {
         out.contains("1 selected, 1 passed, 0 failed"),
         "only bar.py changed: {out}"
     );
+}
+
+/// A wide fixture: `files` test files of `per_file` tests each, all importing
+/// one `shared.py`, so editing `shared.py` selects every test in the project --
+/// a large, multi-file selection, which is the shape `nitrod::pool` splits.
+fn write_wide_fixture(dir: &Path, files: usize, per_file: usize) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("shared.py"), "def step(n):\n    return n + 1\n").unwrap();
+    for file in 0..files {
+        let mut src = String::from("from shared import step\n\n");
+        for test in 0..per_file {
+            src.push_str(&format!(
+                "def test_m{file}_{test}():\n    assert step(1) == 2\n\n"
+            ));
+        }
+        std::fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
+    }
+}
+
+/// A stand-in for the real `nitro_worker`, used to make worker PROCESSES
+/// observable from outside the `nitro` binary.
+///
+/// `python -m nitro_worker` puts the worker's working directory (the project
+/// directory) first on `sys.path`, so a top-level `nitro_worker.py` there is
+/// imported instead of the real installed package -- the same shadowing trick
+/// `nitrod`'s own server tests use. This one appends its OS process id to the
+/// file named by `NITRO_TEST_PID_LOG`, which is the only way to count worker
+/// processes from a test that (correctly, per this file's header) only ever
+/// execs the real built binary and never calls into `ci::run` in-process.
+///
+/// The log deliberately lives OUTSIDE the fixture repository. A file inside it
+/// would be picked up by `git diff --name-only <base>` once committed, turning
+/// the run under test into a fallback over an unknown file instead of the
+/// selective run it is supposed to be measuring.
+///
+/// It must loop rather than answer once: a pooled run hands each newly grown
+/// worker a warm-up command (`test_ids: []`, defined by the real worker as
+/// "run nothing", answered instantly) before its actual partition, and a
+/// worker that fails or exits on that warm-up is dropped from the pool -- so a
+/// one-shot fake would silently produce a one-worker run and quietly make this
+/// test vacuous. It also must NOT record a pid for the warm-up, so the log
+/// counts processes that really ran a batch of tests.
+fn write_pid_recording_worker(dir: &Path, files: usize, per_file: usize) {
+    let source = format!(
+        r#"import json
+import os
+import sys
+
+TESTS = [
+    "test_mod%d.py::test_m%d_%d" % (f, f, t)
+    for f in range({files})
+    for t in range({per_file})
+]
+
+
+def response_for(ids):
+    return {{
+        "results": [
+            {{"id": i, "passed": True, "duration_ms": 1, "failure_detail": None}}
+            for i in ids
+        ],
+        "coverage": {{i: ["shared.py", i.split("::")[0]] for i in ids}},
+        "error": None,
+        "missing_test_ids": [],
+    }}
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        command = json.loads(line)
+        if command.get("cmd") != "run_tests":
+            continue
+        ids = command.get("test_ids")
+        if ids is not None and len(ids) == 0:
+            # The pool's warm-up ping: answer immediately, record nothing.
+            sys.stdout.write(
+                json.dumps(
+                    {{"results": [], "coverage": {{}}, "error": None, "missing_test_ids": []}}
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
+            continue
+        if ids is None:
+            ids = list(TESTS)
+        with open(os.environ["NITRO_TEST_PID_LOG"], "a") as log:
+            log.write("%d\n" % os.getpid())
+        sys.stdout.write(json.dumps(response_for(ids)) + "\n")
+        sys.stdout.flush()
+
+
+main()
+"#
+    );
+    std::fs::write(dir.join("nitro_worker.py"), source).unwrap();
+}
+
+/// Where a fixture's worker pid log lives: next to the project directory, not
+/// inside it (see `write_pid_recording_worker`).
+fn pid_log_path(dir: &Path) -> std::path::PathBuf {
+    let mut path = dir.to_path_buf();
+    path.set_extension("worker-pids.log");
+    path
+}
+
+/// Distinct worker process ids recorded since the log was last cleared.
+fn recorded_worker_pids(dir: &Path) -> Vec<String> {
+    let raw = std::fs::read_to_string(pid_log_path(dir)).unwrap_or_default();
+    let mut pids: Vec<String> = raw
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    pids.sort();
+    pids.dedup();
+    pids
+}
+
+/// The CI half of feature #123: `nitro run --no-daemon` must spread a large
+/// selection across several worker PROCESSES, not just the daemon path.
+///
+/// This is the one property that a shared `nitrod::pool` buys and a
+/// daemon-only pool would not, so it is asserted the same way the daemon's own
+/// pool tests assert it -- on real process count, not on timing. A CI job gets
+/// no warm-daemon advantage at all, so its wall clock is almost entirely test
+/// execution: exactly the part a pool shortens.
+///
+/// `NITRO_MAX_WORKERS=4` is set on the child so the result does not depend on
+/// how many cores the machine running this test happens to have (the variable
+/// is clamped to the 1..=8 range, not to the core count). The assertion is
+/// "more than one process", not "exactly four": growing the pool is
+/// best-effort by design, and one worker that fails to spawn must degrade the
+/// run to slower-but-correct rather than fail it.
+#[test]
+fn no_daemon_mode_runs_a_large_selection_across_several_worker_processes() {
+    init_and_run_scenario(|dir| {
+        let files = 6;
+        let per_file = 3; // 18 tests over 6 files -- above the pool's floor of 12
+        write_wide_fixture(dir, files, per_file);
+        write_pid_recording_worker(dir, files, per_file);
+        init_repo(dir);
+        commit_all(dir, "initial commit");
+        let sha0 = head_sha(dir);
+
+        let log_path = pid_log_path(dir);
+        let _ = std::fs::remove_file(&log_path);
+        let log = log_path.to_string_lossy().to_string();
+        let env = [("NITRO_MAX_WORKERS", "4"), ("NITRO_TEST_PID_LOG", &log[..])];
+
+        // Cold cache: falls back, runs everything on the primary worker alone
+        // (a fallback run has no explicit test IDs to partition), and seeds the
+        // graph with coverage for all 18 tests.
+        std::fs::write(
+            dir.join("shared.py"),
+            "def step(n):\n    return n + 1 + 0\n",
+        )
+        .unwrap();
+        let seed = run_no_daemon_with_env(dir, &sha0, &env);
+        let seed_out = stdout(&seed);
+        assert!(
+            seed.status.success(),
+            "seeding run should exit 0: {seed_out}"
+        );
+        assert!(
+            seed_out.contains(&format!("{} selected", files * per_file)),
+            "the cold-cache run must fall back and run every test: {seed_out}"
+        );
+        assert_eq!(
+            recorded_worker_pids(dir).len(),
+            1,
+            "a fallback run has no explicit IDs to partition, so it must stay on one worker"
+        );
+        commit_all(dir, "shared.py edit");
+        let sha1 = head_sha(dir);
+
+        // Clear the log so the next run's processes are counted on their own.
+        std::fs::remove_file(&log_path).unwrap();
+
+        // Warm cache: editing shared.py selects all 18 tests across 6 files,
+        // which is what the pool exists for.
+        std::fs::write(
+            dir.join("shared.py"),
+            "def step(n):\n    return n + 1 + 0 + 0\n",
+        )
+        .unwrap();
+        let pooled = run_no_daemon_with_env(dir, &sha1, &env);
+        let pooled_out = stdout(&pooled);
+        assert!(
+            pooled.status.success(),
+            "pooled run should exit 0: {pooled_out}"
+        );
+        assert!(
+            !pooled_out.contains("nitro:"),
+            "shared.py is a known file, so this must be a selective run, not a fallback: {pooled_out}"
+        );
+        assert!(
+            pooled_out.contains(&format!(
+                "{} selected, {} passed, 0 failed",
+                files * per_file,
+                files * per_file
+            )),
+            "every test covers shared.py, so all of them must be selected -- and every one of them must \
+             come back exactly once from the merged pooled response: {pooled_out}"
+        );
+
+        let pids = recorded_worker_pids(dir);
+        assert!(
+            pids.len() > 1,
+            "a large CI selection must run across several worker processes, not one: recorded pids {pids:?} \
+             from output: {pooled_out}"
+        );
+        assert!(
+            !dir.join(".nitro").join("nitrod.sock").exists(),
+            "no daemon may ever be started by --no-daemon, pooled or not"
+        );
+    });
+}
+
+/// The other half of the same guarantee, on the CI path: a small selection
+/// must not pay for extra interpreters. `nitro run --no-daemon` is a one-shot,
+/// so every worker it spawns is spawned from cold -- making a needless pool
+/// even more expensive here than in the daemon, where the extra processes at
+/// least survive to the next request.
+#[test]
+fn no_daemon_mode_keeps_a_small_selection_on_a_single_worker_process() {
+    init_and_run_scenario(|dir| {
+        let files = 2;
+        let per_file = 2; // 4 tests -- well below the pool's floor of 12
+        write_wide_fixture(dir, files, per_file);
+        write_pid_recording_worker(dir, files, per_file);
+        init_repo(dir);
+        commit_all(dir, "initial commit");
+        let sha0 = head_sha(dir);
+
+        let log_path = pid_log_path(dir);
+        let _ = std::fs::remove_file(&log_path);
+        let log = log_path.to_string_lossy().to_string();
+        let env = [("NITRO_MAX_WORKERS", "4"), ("NITRO_TEST_PID_LOG", &log[..])];
+
+        std::fs::write(
+            dir.join("shared.py"),
+            "def step(n):\n    return n + 1 + 0\n",
+        )
+        .unwrap();
+        let seed = run_no_daemon_with_env(dir, &sha0, &env);
+        assert!(
+            seed.status.success(),
+            "seeding run should exit 0: {}",
+            stdout(&seed)
+        );
+        commit_all(dir, "shared.py edit");
+        let sha1 = head_sha(dir);
+
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::write(
+            dir.join("shared.py"),
+            "def step(n):\n    return n + 1 + 0 + 0\n",
+        )
+        .unwrap();
+        let output = run_no_daemon_with_env(dir, &sha1, &env);
+        let out = stdout(&output);
+        assert!(output.status.success(), "{out}");
+        assert!(
+            out.contains("4 selected, 4 passed, 0 failed"),
+            "expected a small selective run: {out}"
+        );
+        assert_eq!(
+            recorded_worker_pids(dir).len(),
+            1,
+            "a 4-test selection must stay on the single worker the CI path already spawns: {out}"
+        );
+    });
 }
 
 /// Runs `scenario` against a freshly created, unique temp directory, cleaning

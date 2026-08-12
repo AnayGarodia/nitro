@@ -1,5 +1,5 @@
+use crate::pool::{PoolConfig, WorkerPool};
 use crate::run::{self, RunPlan};
-use crate::worker::WarmWorker;
 use anyhow::Result;
 use nitro_core::graph::DependencyGraph;
 use nitro_core::protocol::{ClientRequest, ClientResponse};
@@ -11,9 +11,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
-/// One warm worker + one dependency graph per project the daemon has been asked
-/// about -- a single daemon process can serve multiple projects over its lifetime.
-type ProjectState = Arc<Mutex<HashMap<PathBuf, (WarmWorker, DependencyGraph)>>>;
+/// One warm worker pool + one dependency graph per project the daemon has been
+/// asked about -- a single daemon process can serve multiple projects over its
+/// lifetime.
+///
+/// The pool starts as exactly one warm worker (the process the daemon has always
+/// had) and grows on demand, only for selections large enough to earn the extra
+/// processes. See `crate::pool` for the sizing rules and for why a fallback
+/// "run everything" run always stays on the primary worker.
+type ProjectState = Arc<Mutex<HashMap<PathBuf, (WorkerPool, DependencyGraph)>>>;
 
 /// Ceiling on a single worker round trip. The worker's own `read_line` has no
 /// timeout of its own (see Task 6), so a wedged Python subprocess would
@@ -99,11 +105,33 @@ pub async fn run_once_for_interop_testing(
     handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
 }
 
+/// Kept at its original signature so every existing caller and test is unchanged;
+/// it now supplies the production pool configuration. Tests that need to pin
+/// single-worker versus pooled execution against each other call
+/// `handle_run_with_config` directly rather than reaching for an environment
+/// variable, which two tests running concurrently in one process would race on.
 async fn handle_run_with_timeout(
     project_path: &str,
     base_ref: Option<&str>,
     state: ProjectState,
     worker_timeout: Duration,
+) -> ClientResponse {
+    handle_run_with_config(
+        project_path,
+        base_ref,
+        state,
+        worker_timeout,
+        PoolConfig::from_env(),
+    )
+    .await
+}
+
+async fn handle_run_with_config(
+    project_path: &str,
+    base_ref: Option<&str>,
+    state: ProjectState,
+    worker_timeout: Duration,
+    pool_config: PoolConfig,
 ) -> ClientResponse {
     let path = PathBuf::from(project_path);
 
@@ -125,17 +153,17 @@ async fn handle_run_with_timeout(
 
     let mut state = state.lock().await;
     if !state.contains_key(&path) {
-        let worker = match WarmWorker::spawn(&path).await {
-            Ok(w) => w,
+        let pool = match WorkerPool::spawn(&path).await {
+            Ok(p) => p,
             Err(e) => {
                 return ClientResponse::Error {
                     message: format!("failed to start worker: {e}"),
                 }
             }
         };
-        state.insert(path.clone(), (worker, crate::persist::load(&path)));
+        state.insert(path.clone(), (pool, crate::persist::load(&path)));
     }
-    let (worker, graph) = state.get_mut(&path).unwrap();
+    let (pool, graph) = state.get_mut(&path).unwrap();
 
     // NOTE: the brief's reference implementation here also forced test_ids to
     // None (i.e. "run everything") whenever `files.is_empty() &&
@@ -161,15 +189,23 @@ async fn handle_run_with_timeout(
     };
 
     // Bind the timeout's result before matching on it (rather than matching on
-    // the awaited expression directly) so the `worker`/`graph` borrows end
+    // the awaited expression directly) so the `pool`/`graph` borrows end
     // here, before the error arms below need to mutate `state` again.
-    let timeout_result = tokio::time::timeout(worker_timeout, worker.run_tests(test_ids)).await;
+    //
+    // The timeout still covers exactly one client-visible run, as it always has:
+    // a pooled run dispatches all its partitions and then collects all their
+    // replies inside this single future, so the whole parallel batch is bounded
+    // by the same ceiling a sequential batch was -- which is the right comparison,
+    // since the pool exists to make that batch finish sooner, not to be allowed
+    // longer.
+    let timeout_result =
+        tokio::time::timeout(worker_timeout, pool.run_tests(test_ids, &pool_config)).await;
 
     let worker_response = match timeout_result {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             // The worker call completed (no timeout) but returned an error --
-            // e.g. the process died and `run_tests`'s `read_line` hit EOF.
+            // e.g. the process died and `recv_response`'s `read_line` hit EOF.
             // That process is gone or in an unknown state either way, so
             // leaving it in `state` would make every subsequent request for
             // this project fail the same way forever, with no way to recover
@@ -178,27 +214,39 @@ async fn handle_run_with_timeout(
             // timeout arm below: losing this project's accumulated graph
             // coverage here is safe, since the safety invariant just makes
             // the next request over-select rather than under-select.
+            //
+            // Evicting removes the whole POOL, not just the worker that failed.
+            // A pooled run has already written a command to every worker before
+            // it reads any reply, so once one of them errors the others may each
+            // still be holding an unread response; keeping any of them would risk
+            // that stale reply being read as the answer to a later run. Whether a
+            // given sibling is really contaminated isn't worth reasoning about
+            // per-worker: respawning is cheap and being wrong means reporting one
+            // run's results as another's.
             state.remove(&path);
             return ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
             };
         }
         Err(_) => {
-            // The call was cancelled mid-flight, but the underlying process is
-            // still running and may write its response later. Leaving this
-            // WarmWorker in `state` would let the next request for this
+            // The call was cancelled mid-flight, but the underlying processes
+            // are still running and may write their responses later. Leaving
+            // this pool in `state` would let the next request for this
             // project send a new command and then read that stale response
             // instead -- silently reporting results for a run that never
-            // happened. Evict it so the next request spawns a fresh worker;
+            // happened. Evict it so the next request spawns a fresh pool;
             // losing this project's accumulated graph coverage is safe, since
             // the safety invariant just makes the next request over-select
-            // rather than under-select.
+            // rather than under-select. Every worker in a pooled run was given a
+            // command before any reply was read, so all of them are equally
+            // suspect and the whole pool goes.
             //
-            // This does NOT kill the wedged `python -m nitro_worker` process
-            // itself -- WarmWorker's `child` field is private with no
-            // `kill_on_drop`, so the process leaks until the OS reaps it or
-            // the daemon exits. Killing it needs a change to worker.rs, which
-            // is out of this file's scope; flagged as a follow-up concern.
+            // Dropping the pool now also kills the wedged `python -m nitro_worker`
+            // processes rather than orphaning them: `WarmWorker::spawn` sets
+            // `kill_on_drop(true)`. That was previously flagged here as a
+            // follow-up (the process leaked until the daemon exited), and pooling
+            // made it worth closing, since one eviction can now discard several
+            // processes at once.
             state.remove(&path);
             return ClientResponse::Error {
                 message: format!(
@@ -225,7 +273,7 @@ async fn handle_run_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nitro_core::protocol::{ClientRequest, ClientResponse};
+    use nitro_core::protocol::{ClientRequest, ClientResponse, RunSummary};
     use std::fs;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
@@ -1218,6 +1266,513 @@ mod tests {
                 panic!("expected a RunResult for run 3, got error: {e}")
             }
         }
+    }
+
+    /// A fixture with `files` test files of `per_file` tests each, half of them
+    /// deliberately failing, all sharing a helper module -- so the graph records
+    /// coverage for a shared file as well as per-file ones, and the merged result
+    /// has both passes and failures to get wrong.
+    ///
+    /// Every test asserts on `shared.step(...)`, whose value the fixture changes
+    /// between runs; that is what makes the second run a *selective* run over
+    /// every test in the project (they all cover `shared.py`), which is exactly
+    /// the shape a pool is meant to handle.
+    fn write_wide_fixture_project(dir: &std::path::Path, files: usize, per_file: usize) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("shared.py"), "def step(n):\n    return n + 1\n").unwrap();
+        for file in 0..files {
+            let mut src = String::from("from shared import step\n\n");
+            for test in 0..per_file {
+                // Half the tests fail, deterministically, so pass/fail attribution
+                // per test is actually being checked rather than "everything passed".
+                let expected = if test % 2 == 0 {
+                    "step(1)"
+                } else {
+                    "step(1) + 1"
+                };
+                src.push_str(&format!(
+                    "def test_m{file}_{test}():\n    assert step(1) == {expected}\n\n"
+                ));
+            }
+            fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
+        }
+        git_init_and_commit(dir);
+    }
+
+    fn git_init_and_commit(dir: &std::path::Path) {
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+    }
+
+    /// A comparable view of everything a run is allowed to be judged on: the
+    /// client-visible summary plus every pass/fail outcome, ORDER-INSENSITIVELY.
+    ///
+    /// Sorting is not a convenience here, it is the correct comparison. A pooled
+    /// run returns results in partition order and a sequential run in pytest's own
+    /// order; the daemon only ever counts them and folds coverage in by ID, so the
+    /// property that must hold is "the same set of outcomes", not "the same
+    /// sequence".
+    fn comparable(
+        summary: &RunSummary,
+    ) -> (usize, usize, usize, Option<String>, Vec<(String, bool)>) {
+        let mut failures: Vec<(String, bool)> = summary
+            .failures
+            .iter()
+            .map(|f| (f.id.clone(), f.passed))
+            .collect();
+        failures.sort();
+        (
+            summary.selected,
+            summary.passed,
+            summary.failed,
+            summary.fallback_reason.clone(),
+            failures,
+        )
+    }
+
+    /// Coverage as the graph actually persisted it: every test ID mapped to the
+    /// sorted set of files recorded for it, read back off disk through the real
+    /// `persist::load`, not from any in-memory copy.
+    ///
+    /// Read via `impacted_tests` per known file rather than by comparing the two
+    /// `graph.json` files as text: `DependencyGraph` is backed by hash maps, so the
+    /// serialized key order is not deterministic and two byte-different files can
+    /// hold identical data.
+    fn persisted_coverage(dir: &std::path::Path) -> Vec<(String, Vec<String>)> {
+        let graph = crate::persist::load(dir);
+        let mut by_test: HashMap<String, Vec<String>> = HashMap::new();
+        let mut files: Vec<String> = graph.known_files().into_iter().collect();
+        files.sort();
+        for file in files {
+            for test_id in graph.impacted_tests(std::slice::from_ref(&file)).test_ids {
+                by_test.entry(test_id).or_default().push(file.clone());
+            }
+        }
+        let mut out: Vec<(String, Vec<String>)> = by_test
+            .into_iter()
+            .map(|(test, mut covered)| {
+                covered.sort();
+                covered.dedup();
+                (test, covered)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// THE LOAD-BEARING PROOF for parallel execution.
+    ///
+    /// Two byte-identical fixture projects, the same selection driven through each
+    /// of them, one on a forced pool and one on the single-worker path -- then
+    /// every observable is compared: the client-visible summary, each test's
+    /// pass/fail outcome, and the per-test coverage as it landed in the persisted
+    /// `.nitro/graph.json`.
+    ///
+    /// This is the assertion that parallelising execution changed only how fast
+    /// the tests ran. Everything a pool could plausibly get wrong shows up here:
+    /// a dropped partition (fewer selected), a double-counted one (more selected,
+    /// or a duplicate coverage entry), an outcome attributed to the wrong test
+    /// (the failures list differs), or coverage merged under the wrong key (the
+    /// persisted graph differs). A wrong-partition merge is specifically why the
+    /// fixture's tests are a deterministic half-pass/half-fail mix rather than all
+    /// green: with all-green results, swapping two tests' outcomes would be
+    /// invisible.
+    ///
+    /// Both halves run the same three-step sequence -- first run falls back and
+    /// runs everything (establishing coverage), then `shared.py` changes, then the
+    /// selective run under test selects every test in the project.
+    #[tokio::test]
+    async fn a_pooled_run_produces_exactly_the_same_results_and_coverage_as_the_single_worker_path()
+    {
+        let files = 6;
+        let per_file = 6;
+        let expected_total = files * per_file;
+
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-pool-equivalence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let pooled_dir = root.join("pooled");
+        let single_dir = root.join("single");
+        write_wide_fixture_project(&pooled_dir, files, per_file);
+        write_wide_fixture_project(&single_dir, files, per_file);
+
+        // 36 tests over 6 files, forced onto 4 workers: above `min_tests_for_pool`
+        // and with enough files that partitioning genuinely has to split the batch.
+        let pooled_config = PoolConfig {
+            max_workers: 4,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        };
+        let timeout = std::time::Duration::from_secs(120);
+
+        let mut summaries = Vec::new();
+        for (dir, config) in [
+            (&pooled_dir, pooled_config),
+            (&single_dir, PoolConfig::single()),
+        ] {
+            let project_path = dir.to_string_lossy().to_string();
+            let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+            // Run 1: nothing is known yet, so this falls back and runs everything,
+            // recording coverage for every test. The fallback path is single-worker
+            // by construction in both arms (no explicit IDs exist to partition).
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
+            {
+                ClientResponse::RunResult(r) => {
+                    assert!(
+                        r.fallback_reason.is_some(),
+                        "the first run must fall back: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "the fallback run must have run every test: {r:?}"
+                    );
+                }
+                ClientResponse::Error { message: e } => {
+                    panic!("expected a RunResult for run 1, got error: {e}")
+                }
+            }
+
+            // Change the shared module every test depends on, so the selective run
+            // below selects all of them.
+            fs::write(
+                dir.join("shared.py"),
+                "def step(n):\n    return n + 1 + 0\n",
+            )
+            .unwrap();
+
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
+            {
+                ClientResponse::RunResult(r) => {
+                    assert_eq!(
+                        r.fallback_reason, None,
+                        "shared.py is a known file, so this must be a selective run: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "every test covers shared.py, so all of them must be selected: {r:?}"
+                    );
+                    summaries.push(r);
+                }
+                ClientResponse::Error { message: e } => {
+                    panic!("expected a RunResult for the selective run, got error: {e}")
+                }
+            }
+
+            // The pooled arm must genuinely have used several processes, otherwise
+            // this whole test would pass by comparing the sequential path to itself.
+            let locked = state.lock().await;
+            let (pool, _) = locked
+                .get(&PathBuf::from(&project_path))
+                .expect("the project must still be in state");
+            if config.max_workers > 1 {
+                assert!(
+                    pool.size() > 1,
+                    "the pooled arm must actually have grown a pool, got {} worker(s)",
+                    pool.size()
+                );
+            } else {
+                assert_eq!(
+                    pool.size(),
+                    1,
+                    "the single-worker arm must never spawn extra workers"
+                );
+            }
+        }
+
+        let pooled = &summaries[0];
+        let single = &summaries[1];
+        assert_eq!(
+            comparable(pooled),
+            comparable(single),
+            "a pooled run must report exactly what the single-worker run reports -- same selected count, same \
+             pass/fail per test, same failure set. pooled={pooled:?} single={single:?}"
+        );
+        assert_eq!(
+            pooled.failed,
+            expected_total / 2,
+            "sanity: the fixture is half failing, so the comparison has teeth"
+        );
+
+        assert_eq!(
+            persisted_coverage(&pooled_dir),
+            persisted_coverage(&single_dir),
+            "the coverage merged from several pool workers must land in the persisted graph exactly as one \
+             sequential worker's would -- same tests, same files per test, nothing dropped, duplicated, or \
+             attributed to the wrong test"
+        );
+        assert_eq!(
+            persisted_coverage(&pooled_dir).len(),
+            expected_total,
+            "sanity: every test must have persisted coverage, otherwise the comparison above is vacuous"
+        );
+    }
+
+    /// The explicit fallback proof required alongside the equivalence test: a
+    /// selection too small to be worth splitting must not spawn a pool at all,
+    /// even under the production config on a many-core machine. Asserted on the
+    /// pool's actual process count, not inferred from timing.
+    #[tokio::test]
+    async fn a_small_selection_stays_on_the_single_warm_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-small-selection-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_wide_fixture_project(&dir, 2, 2); // 4 tests -- below any sane pool floor
+        let project_path = dir.to_string_lossy().to_string();
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(60);
+        let config = PoolConfig::from_env();
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => {
+                assert!(
+                    r.fallback_reason.is_some(),
+                    "the first run must fall back: {r:?}"
+                )
+            }
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 1, got error: {e}")
+            }
+        }
+
+        fs::write(
+            dir.join("shared.py"),
+            "def step(n):\n    return n + 1 + 0\n",
+        )
+        .unwrap();
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "expected a selective run: {r:?}");
+                assert_eq!(
+                    r.selected, 4,
+                    "expected all four tests to be selected: {r:?}"
+                );
+            }
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the selective run, got error: {e}")
+            }
+        }
+
+        let locked = state.lock().await;
+        let (pool, _) = locked
+            .get(&PathBuf::from(&project_path))
+            .expect("the project must still be in state");
+        assert_eq!(
+            pool.size(),
+            1,
+            "a 4-test selection must not pay for extra interpreters -- pool startup and per-invocation pytest \
+             overhead would cost more than the split could save"
+        );
+    }
+
+    /// Same shape as `write_wide_fixture_project`, but every test burns real CPU
+    /// (`burn_iterations` of integer arithmetic) instead of returning instantly,
+    /// and all tests pass.
+    ///
+    /// A benchmark needs work that a second core can actually absorb. Trivial
+    /// assertions measure nothing but per-invocation pytest overhead, and
+    /// `time.sleep` would measure the OS scheduler rather than parallelism -- it
+    /// would show a "speedup" even from threads inside one process. Integer
+    /// arithmetic in separate interpreters is the honest version: it is exactly
+    /// the work the GIL would serialise inside one process and that separate
+    /// processes genuinely run at once.
+    fn write_cpu_bound_fixture(
+        dir: &std::path::Path,
+        files: usize,
+        per_file: usize,
+        burn_iterations: u64,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("shared.py"), "def step(n):\n    return n + 1\n").unwrap();
+        for file in 0..files {
+            let mut src = String::from("from shared import step\n\n");
+            for test in 0..per_file {
+                src.push_str(&format!(
+                    "def test_m{file}_{test}():\n    total = 0\n    for i in range({burn_iterations}):\n        total += i * i\n    assert step(total) == total + 1\n\n"
+                ));
+            }
+            fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
+        }
+        git_init_and_commit(dir);
+    }
+
+    /// Drives one project through a warm-up run plus `timed_runs` selective runs
+    /// over its whole test set, returning each selective run's wall clock.
+    ///
+    /// Run 1 is untimed on purpose: it is the fallback run that establishes the
+    /// graph's coverage, and it also leaves the primary worker warm, so the timed
+    /// runs compare like with like. The first timed run of a pooled arm still pays
+    /// the pool's own spawn + warm-up (that cost is real and is reported), and
+    /// later timed runs show the steady state an agent session actually spends its
+    /// time in.
+    async fn time_selective_runs(
+        dir: &std::path::Path,
+        config: PoolConfig,
+        timed_runs: usize,
+    ) -> Vec<Duration> {
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = Duration::from_secs(600);
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => {
+                assert!(
+                    r.fallback_reason.is_some(),
+                    "warm-up run must fall back: {r:?}"
+                )
+            }
+            ClientResponse::Error { message: e } => panic!("warm-up run failed: {e}"),
+        }
+
+        let mut timings = Vec::new();
+        for run in 0..timed_runs {
+            fs::write(
+                dir.join("shared.py"),
+                format!("def step(n):\n    return n + 1{}\n", " + 0".repeat(run + 1)),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let response =
+                handle_run_with_config(&project_path, None, state.clone(), timeout, config).await;
+            timings.push(started.elapsed());
+            match response {
+                ClientResponse::RunResult(r) => {
+                    assert_eq!(
+                        r.fallback_reason, None,
+                        "timed runs must be selective, not fallbacks: {r:?}"
+                    );
+                    assert_eq!(
+                        r.failed, 0,
+                        "the benchmark fixture must be all-green: {r:?}"
+                    );
+                }
+                ClientResponse::Error { message: e } => panic!("timed run failed: {e}"),
+            }
+        }
+        timings
+    }
+
+    /// The timing evidence for this feature, and the measurement behind the
+    /// `MIN_TESTS_FOR_POOL` / `MIN_TESTS_PER_WORKER` thresholds in `crate::pool`.
+    ///
+    /// Ignored by default: it deliberately burns several seconds of real CPU, which
+    /// does not belong in the normal test loop. Run it with
+    /// `cargo test -p nitrod -- --ignored --nocapture`.
+    ///
+    /// Two fixtures, because the honest answer is different for each:
+    ///
+    /// - 36 CPU-bound tests across 6 files -- the case a pool exists for.
+    /// - 12 near-instant tests across 6 files, sitting exactly on the pool floor --
+    ///   the case a pool cannot help, where splitting only multiplies pytest's
+    ///   per-invocation fixed cost. Measured, printed, and expected to be a small
+    ///   loss rather than asserted as a win.
+    #[tokio::test]
+    #[ignore = "timing benchmark: burns real CPU, run explicitly with --ignored --nocapture"]
+    async fn the_pool_is_measurably_faster_on_a_cpu_bound_selection() {
+        let root =
+            std::env::temp_dir().join(format!("nitrod-server-pool-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let pooled_config = PoolConfig {
+            max_workers: 6,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        };
+        let single_config = PoolConfig::single();
+
+        // ---- CPU-bound: 36 tests, ~100ms of real arithmetic each ----
+        let cpu_single = root.join("cpu-single");
+        let cpu_pooled = root.join("cpu-pooled");
+        write_cpu_bound_fixture(&cpu_single, 6, 6, 1_500_000);
+        write_cpu_bound_fixture(&cpu_pooled, 6, 6, 1_500_000);
+
+        let single_times = time_selective_runs(&cpu_single, single_config, 3).await;
+        let pooled_times = time_selective_runs(&cpu_pooled, pooled_config, 3).await;
+
+        println!("\n== 36 CPU-bound tests over 6 files (36 tests selected per run) ==");
+        for (run, (s, p)) in single_times.iter().zip(pooled_times.iter()).enumerate() {
+            println!(
+                "run {}: single-worker {:>7.0}ms   pooled {:>7.0}ms   speedup {:.2}x{}",
+                run + 1,
+                s.as_secs_f64() * 1000.0,
+                p.as_secs_f64() * 1000.0,
+                s.as_secs_f64() / p.as_secs_f64(),
+                if run == 0 {
+                    "   (pooled run also pays pool spawn + warm-up)"
+                } else {
+                    ""
+                }
+            );
+        }
+
+        // Compare the steady state (runs 2 and 3), which is what an agent session
+        // actually spends its time in -- run 1's pooled arm is carrying one-off
+        // interpreter startup for the whole pool.
+        let steady_single: f64 = single_times[1..].iter().map(|d| d.as_secs_f64()).sum();
+        let steady_pooled: f64 = pooled_times[1..].iter().map(|d| d.as_secs_f64()).sum();
+        println!(
+            "steady-state speedup: {:.2}x\n",
+            steady_single / steady_pooled
+        );
+        assert!(
+            steady_pooled < steady_single,
+            "the pool must actually be faster on CPU-bound work: single {steady_single:.3}s vs pooled {steady_pooled:.3}s"
+        );
+
+        // ---- Trivial: 12 instant tests, exactly at the pool floor ----
+        let trivial_single = root.join("trivial-single");
+        let trivial_pooled = root.join("trivial-pooled");
+        write_cpu_bound_fixture(&trivial_single, 6, 2, 1);
+        write_cpu_bound_fixture(&trivial_pooled, 6, 2, 1);
+
+        let trivial_single_times = time_selective_runs(&trivial_single, single_config, 3).await;
+        let trivial_pooled_times = time_selective_runs(&trivial_pooled, pooled_config, 3).await;
+
+        println!("== 12 near-instant tests over 6 files (at the pool floor) ==");
+        for (run, (s, p)) in trivial_single_times
+            .iter()
+            .zip(trivial_pooled_times.iter())
+            .enumerate()
+        {
+            println!(
+                "run {}: single-worker {:>7.0}ms   pooled {:>7.0}ms   ratio {:.2}x",
+                run + 1,
+                s.as_secs_f64() * 1000.0,
+                p.as_secs_f64() * 1000.0,
+                s.as_secs_f64() / p.as_secs_f64()
+            );
+        }
+        println!("(a ratio below 1.00 here is expected, not a bug: with no real per-test work there is nothing for a");
+        println!(" second process to absorb, so the extra pytest invocation is pure overhead. It is why the floor exists.)\n");
     }
 
     #[tokio::test]
