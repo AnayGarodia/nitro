@@ -22,6 +22,25 @@ pub struct DependencyGraph {
     /// every file the graph has ever seen coverage for -- a changed file NOT in
     /// this set is what triggers the safety-invariant fallback.
     known_files: HashSet<String>,
+    /// file path -> content hash as of the end of nitro's own last completed run.
+    ///
+    /// This is nitro's answer to "changed since I last ran", which is the question
+    /// a plain `nitro run` (no `--base-ref`) needs and which git cannot answer --
+    /// see the module comment on `crate::diff`. It is deliberately SEPARATE from
+    /// `known_files`: `known_files` means "coverage has been recorded for this
+    /// file", while this map means "this is what the file looked like last time",
+    /// and a file can legitimately be in one and not the other. Nothing in
+    /// `impacted_tests` reads this map; it only ever feeds the computation of the
+    /// changed-files list handed TO `impacted_tests`, so the safety invariant's
+    /// unknown-file fallback is untouched by it.
+    ///
+    /// `#[serde(default)]` so a `.nitro/graph.json` written before this field
+    /// existed still loads. Such a graph comes back with an empty map, which makes
+    /// every file read as changed on the next run -- one over-selecting fallback
+    /// run, then it settles. Over-selecting once on upgrade is the correct
+    /// direction to fail.
+    #[serde(default)]
+    file_hashes: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +68,29 @@ impl DependencyGraph {
 
     pub fn known_files(&self) -> HashSet<String> {
         self.known_files.clone()
+    }
+
+    /// The per-file content hashes recorded at the end of nitro's last completed
+    /// run. Empty on a fresh graph, which correctly makes every file read as
+    /// changed the first time (see `crate::diff::changed_files_since_hashes`).
+    pub fn file_hashes(&self) -> &HashMap<String, String> {
+        &self.file_hashes
+    }
+
+    /// Replaces the recorded per-file hashes wholesale with a fresh working-tree
+    /// scan. Replacement, not a merge: a file that has disappeared from the scan
+    /// must lose its recorded hash too, otherwise a deleted file would be reported
+    /// as changed on every subsequent run forever -- the same never-resetting
+    /// growth this mechanism replaces.
+    ///
+    /// Callers must only call this after a run has actually completed, never
+    /// before or during one. Recording a file's hash is nitro asserting "I have
+    /// already reacted to this file's current contents"; doing that for a run that
+    /// then failed, timed out, or never happened would mean the next run no longer
+    /// sees the file as changed and silently skips the tests that change should
+    /// have triggered.
+    pub fn record_file_hashes(&mut self, hashes: HashMap<String, String>) {
+        self.file_hashes = hashes;
     }
 
     /// Selects tests impacted by `changed_files`. If every changed file is one the
@@ -213,6 +255,75 @@ mod tests {
         let json = g.to_json();
         let g2 = DependencyGraph::from_json(&json).unwrap();
         let result = g2.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+    }
+
+    // --- per-file content hashes: "changed since nitro's own last run" ---
+
+    /// The hashes have to survive the same round trip `known_files`/`file_to_tests`
+    /// do, or the growth bug comes straight back on every daemon restart: an empty
+    /// hash map makes every file read as changed again.
+    #[test]
+    fn file_hashes_round_trip_through_json() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_file_hashes(HashMap::from([("src/foo.py".to_string(), "hash-of-foo".to_string())]));
+
+        let g2 = DependencyGraph::from_json(&g.to_json()).unwrap();
+        assert_eq!(g2.file_hashes().get("src/foo.py"), Some(&"hash-of-foo".to_string()));
+    }
+
+    /// A `.nitro/graph.json` written before `file_hashes` existed must still load.
+    /// It comes back with an empty map, which reads as "every file changed" on the
+    /// next run -- one over-selecting fallback run on upgrade, then it settles.
+    /// Failing to deserialize instead would be worse in a subtler way: `persist::load`
+    /// swallows a parse error into a brand-new empty graph, silently discarding
+    /// every file's accumulated coverage as well.
+    #[test]
+    fn a_graph_json_written_before_file_hashes_existed_still_loads() {
+        let legacy = r#"{"file_to_tests":{"src/foo.py":["test_a"]},"all_tests":["test_a"],"known_files":["src/foo.py"]}"#;
+        let g = DependencyGraph::from_json(legacy).expect("a pre-file_hashes graph.json must still deserialize");
+
+        assert!(g.file_hashes().is_empty());
+        // The coverage data it did carry must be intact, not silently dropped.
+        let result = g.impacted_tests(&["src/foo.py".to_string()]);
+        assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+        assert_eq!(result.fallback_reason, None);
+    }
+
+    /// Recording hashes must replace, not merge. A file that has been deleted drops
+    /// out of the fresh scan, and if its stale entry lingered it would be reported
+    /// as changed on every single subsequent run -- exactly the never-resetting
+    /// changed-files set this mechanism replaces.
+    #[test]
+    fn recording_file_hashes_replaces_the_previous_scan_rather_than_merging_into_it() {
+        let mut g = DependencyGraph::new();
+        g.record_file_hashes(HashMap::from([
+            ("src/foo.py".to_string(), "h1".to_string()),
+            ("src/deleted.py".to_string(), "h2".to_string()),
+        ]));
+        g.record_file_hashes(HashMap::from([("src/foo.py".to_string(), "h1".to_string())]));
+
+        assert_eq!(g.file_hashes().len(), 1);
+        assert!(!g.file_hashes().contains_key("src/deleted.py"));
+    }
+
+    /// The hash map must be inert with respect to selection. `impacted_tests` keys
+    /// its fallback on `known_files` alone, and recording a hash for a file must
+    /// never be mistaken for having coverage for it -- otherwise the new mechanism
+    /// would suppress the very fallback the brief protects.
+    #[test]
+    fn recording_a_file_hash_does_not_make_the_file_known_to_the_selection_logic() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_file_hashes(HashMap::from([("src/never_covered.py".to_string(), "h".to_string())]));
+
+        assert!(!g.known_files().contains("src/never_covered.py"));
+        let result = g.impacted_tests(&["src/never_covered.py".to_string()]);
+        assert!(
+            result.fallback_reason.is_some(),
+            "a file with a recorded hash but no coverage must still trip the unknown-file fallback: {result:?}"
+        );
         assert_eq!(result.test_ids, vec!["test_a".to_string()]);
     }
 

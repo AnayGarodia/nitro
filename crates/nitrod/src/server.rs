@@ -68,9 +68,44 @@ async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectSt
 async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, state: ProjectState, worker_timeout: Duration) -> ClientResponse {
     let path = PathBuf::from(project_path);
 
-    let files = match changed_files(&path, base_ref) {
-        Ok(f) => f,
-        Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
+    // Two different questions, depending on whether the caller named a base ref.
+    //
+    // `--base-ref <ref>` means "what changed since that commit?" -- git's
+    // question, answered by git, unchanged. This is what the correctness
+    // validation harness and CI-style usage ask.
+    //
+    // No `--base-ref` is the agent loop: many runs, no commits between them. Asking
+    // git there means asking "what changed since the index", and the index never
+    // advances without a commit, so the answer only ever grows across a session and
+    // nitro selects more and more tests the longer the agent works. Instead, compare
+    // the working tree against the per-file hashes nitro recorded at the end of its
+    // OWN last run (see `crate::diff`'s module comment).
+    //
+    // The scan happens here, before the state lock and before any worker is
+    // spawned, for two reasons. It needs no graph, so there's no reason to hold the
+    // lock across it; and it keeps the "not a git repository" failure landing in the
+    // same place, with the same message, as it did when `changed_files` was the only
+    // path -- git fails for `ls-files` outside a repo exactly as it does for `diff`.
+    //
+    // Capturing the hashes BEFORE the run (rather than re-scanning after it) is
+    // deliberate: these are the contents the run actually reacted to. A post-run
+    // re-scan would absorb any edit the agent made *while* the tests were running
+    // and record it as already-handled, silently skipping it next time.
+    let scanned_hashes = if base_ref.is_none() {
+        match nitro_core::diff::hash_working_tree(&path) {
+            Ok(h) => Some(h),
+            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
+        }
+    } else {
+        None
+    };
+    let base_ref_files = if base_ref.is_some() {
+        match changed_files(&path, base_ref) {
+            Ok(f) => Some(f),
+            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
+        }
+    } else {
+        None
     };
 
     let mut state = state.lock().await;
@@ -82,6 +117,22 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
         state.insert(path.clone(), (worker, crate::persist::load(&path)));
     }
     let (worker, graph) = state.get_mut(&path).unwrap();
+
+    let files = match (&scanned_hashes, base_ref_files) {
+        (Some(current), _) => nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), current),
+        (None, Some(git_files)) => git_files,
+        // Unreachable by construction: exactly one of the two is Some, selected
+        // above on `base_ref.is_none()`. Surfaced as a loud error rather than
+        // defaulted to an empty changed-files list, because an empty list here
+        // means "select nothing" -- if a future refactor ever did reach this arm,
+        // silently running zero tests is precisely the failure this crate must
+        // never produce.
+        (None, None) => {
+            return ClientResponse::Error {
+                message: "internal error: neither a hash scan nor a git diff was computed for this run".to_string(),
+            }
+        }
+    };
 
     // NOTE: the brief's reference implementation here also forced test_ids to
     // None (i.e. "run everything") whenever `files.is_empty() &&
@@ -103,6 +154,23 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     let test_ids = if selection.fallback_reason.is_some() {
         None // run everything: the safety invariant fired inside the graph
     } else if selection.test_ids.is_empty() {
+        // Nothing to run. Still record the scan: reaching this arm means every
+        // changed file was already in `known_files` (an unknown one would have set
+        // `fallback_reason` above and taken the branch before this), so nitro has
+        // confident coverage information for all of them and simply knows that no
+        // currently-known test covers them. Leaving their hashes stale would keep
+        // re-reporting those files as changed on every future run -- the same
+        // never-resetting set this fix exists to eliminate.
+        //
+        // Skip the disk write when nothing actually moved, which is the common
+        // case here (a run with no changes at all), so an idle agent loop isn't
+        // rewriting `.nitro/graph.json` on every invocation.
+        if let Some(current) = &scanned_hashes {
+            if graph.file_hashes() != current {
+                graph.record_file_hashes(current.clone());
+                let _ = crate::persist::save(&path, graph);
+            }
+        }
         return ClientResponse::RunResult(RunSummary {
             selected: 0,
             total: graph.known_files().len(),
@@ -207,6 +275,31 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             graph.record_coverage(&result.id, files);
         }
     }
+
+    // The run completed: pytest collected and ran, and every result is in hand.
+    // Only now is it true that nitro has reacted to these file contents, so only
+    // now may their hashes be recorded as the baseline the NEXT run measures
+    // against. Placement is load-bearing on three counts:
+    //
+    // - After the `worker_response.error` check above, and after every eviction /
+    //   timeout / dead-worker early return. Those all leave the hashes stale on
+    //   purpose, so the next run still sees those files as changed and re-selects
+    //   their tests. Recording on a failed run would silently drop the very edit
+    //   the failed run never got to test.
+    // - Not in the stale-ID prune block further up, which deliberately runs even
+    //   when the run itself went on to error.
+    // - Recording `scanned_hashes` -- the pre-run scan -- and never a fresh one,
+    //   so an edit landing while the tests were running stays unrecorded and gets
+    //   picked up by the next run.
+    //
+    // This is also why the hashes are stored separately from `known_files` rather
+    // than derived from it: a file can be recorded here (nitro has seen this
+    // content) without any test having coverage for it, and `impacted_tests`'s
+    // unknown-file fallback keys only on `known_files`, so it stays exactly as
+    // sensitive as it was.
+    if let Some(current) = &scanned_hashes {
+        graph.record_file_hashes(current.clone());
+    }
     let _ = crate::persist::save(&path, graph);
 
     let passed = worker_response.results.iter().filter(|r| r.passed).count();
@@ -238,11 +331,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
         fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
-        // No git repo here on purpose: no base ref means the diff module diffs
-        // against the working tree, which is empty of commits -- exercised for real
-        // git behavior in Task 4's own tests; here we only need the server plumbing,
-        // so a git repo with one commit and no further changes exercises the
-        // "no changed files -> nothing selected" path cleanly.
+        // A git repo with everything committed and nothing modified afterwards.
+        // Under the hash-based no-`--base-ref` path this is NOT "nothing changed":
+        // nitro has never run here, so there is no `.nitro/graph.json` and no
+        // recorded hash for any file, and a file with no recorded hash counts as
+        // changed by design (the brief's constraint 1 -- absence of a baseline is
+        // "unknown", which must reach `impacted_tests` and trip its fallback).
+        // So the FIRST request runs everything, and the "no changed files ->
+        // select nothing" property is asserted on the second request below, where
+        // it now lives: once nitro has run and recorded the tree, an untouched
+        // tree really does select nothing.
         std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
         std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(&dir).status().unwrap();
         std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&dir).status().unwrap();
@@ -256,25 +354,43 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-        let mut stream = UnixStream::connect(&socket_path).await.expect("should connect to daemon socket");
-        let request = ClientRequest::Run { project_path: dir.to_string_lossy().to_string(), base_ref: None, verbose: false };
+        // First request: nitro has never seen this project, so every file is
+        // unknown, the safety-invariant fallback fires and the whole suite runs.
+        match send_run_request(&socket_path, &dir).await {
+            ClientResponse::RunResult(summary) => {
+                assert!(
+                    summary.fallback_reason.is_some(),
+                    "nitro has no recorded hashes for this project yet, so every file is unknown and the first run must fall back: {summary:?}"
+                );
+                assert_eq!(summary.passed, 1, "the fallback run should have actually run the one real test: {summary:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
+        }
+
+        // Second request, with nothing touched in between: this is where "no
+        // changed files -> select nothing, and don't fall back" now lives. It is
+        // the steady state an agent loop spends most of its time in, and the
+        // property this test has always been about.
+        match send_run_request(&socket_path, &dir).await {
+            ClientResponse::RunResult(summary) => {
+                assert_eq!(summary.selected, 0, "nothing changed since the first run, so nothing may be selected: {summary:?}");
+                assert_eq!(summary.fallback_reason, None);
+            }
+            ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
+        }
+    }
+
+    async fn send_run_request(socket_path: &std::path::Path, project_dir: &std::path::Path) -> ClientResponse {
+        let mut stream = UnixStream::connect(socket_path).await.expect("should connect to daemon socket");
+        let request =
+            ClientRequest::Run { project_path: project_dir.to_string_lossy().to_string(), base_ref: None, verbose: false };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
         stream.write_all(line.as_bytes()).await.unwrap();
 
         let mut buf = vec![0u8; 8192];
         let n = stream.read(&mut buf).await.unwrap();
-        let response: ClientResponse = serde_json::from_slice(&buf[..n]).unwrap();
-
-        match response {
-            ClientResponse::RunResult(summary) => {
-                // No changed files relative to the working tree (nothing modified
-                // since the commit) -- nothing selected, no fallback triggered.
-                assert_eq!(summary.selected, 0);
-                assert_eq!(summary.fallback_reason, None);
-            }
-            ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
-        }
+        serde_json::from_slice(&buf[..n]).unwrap()
     }
 
     /// A real end-to-end socket round trip that actually produces
@@ -418,13 +534,20 @@ mod tests {
             ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
         }
 
+        // Edit foo.py again. Under the hash-based no-`--base-ref` path, run 1
+        // recorded the whole tree's hashes, so an untouched tree would now
+        // correctly select nothing and this test would prove nothing -- it needs a
+        // real, fresh change to a file the graph knows, which is exactly what this
+        // is. (Before the hash-based change, the fixture's original uncommitted
+        // edit kept re-appearing in every `git diff` forever, which is the growth
+        // bug itself; this test was relying on it.)
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0 + 0\n").unwrap();
+
         // "Daemon instance #2": a brand-new, empty `ProjectState` -- nothing carried
         // over in memory, simulating the daemon process having been killed and
-        // relaunched. The uncommitted change to foo.py from the fixture setup is
-        // still there (never committed, never reverted), so `changed_files` reports
-        // the same diff again. If the graph did NOT survive the restart, foo.py
-        // would be unknown to this fresh state's graph and this would fall back
-        // again, exactly like the first call did.
+        // relaunched. If the graph did NOT survive the restart, foo.py would be
+        // unknown to this fresh state's graph and this would fall back again,
+        // exactly like the first call did.
         let second_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
         let second =
             handle_run_with_timeout(&project_path, None, second_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
@@ -596,6 +719,15 @@ mod tests {
         );
         assert_eq!(reloaded_selection.fallback_reason, None);
 
+        // Touch test_foo.py again so the third call has a real change to react to.
+        // Run 2 recorded the tree's hashes, so without this the post-restart call
+        // would correctly select nothing and prove nothing about the prune.
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n\n# touched again\n",
+        )
+        .unwrap();
+
         // Third call: a brand-new, empty ProjectState -- simulates a daemon
         // restart, reloading from the now-confirmed-pruned `.nitro/graph.json`.
         // Sanity-checks that the client-visible behavior after a real restart
@@ -613,6 +745,182 @@ mod tests {
             ClientResponse::Error { message: e } => panic!(
                 "the prune must persist across a restart -- a second occurrence must not need to self-heal again, got error: {e}"
             ),
+        }
+    }
+
+    /// Two genuinely independent modules, each with its own test file, all
+    /// committed clean. Independent so that a change to one has no legitimate
+    /// reason to select the other's test -- which is what makes "did the second
+    /// invocation still select the first invocation's tests?" a meaningful
+    /// question.
+    fn write_fixture_project_with_two_independent_modules(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b\n").unwrap();
+        fs::write(dir.join("test_bar.py"), "from bar import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n").unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
+    }
+
+    /// THE REGRESSION TEST for the selection-scope growth bug.
+    ///
+    /// A realistic agent session: several `nitro run` invocations with NO commits
+    /// between them, each preceded by an edit to a different file. Before this fix
+    /// the changed-files list was `git diff --name-only` against the index, and the
+    /// index does not advance without a commit -- so invocation N's list was a
+    /// superset of invocation N-1's, and nitro selected strictly more tests the
+    /// longer the session ran. That is what made it benchmark slower than
+    /// pytest-testmon, which compares against its own fingerprints instead.
+    ///
+    /// The load-bearing assertion is on the THIRD invocation: after touching only
+    /// `bar.py`, `test_foo.py::test_add` -- selected by the second invocation for
+    /// the second invocation's own edit -- must be gone from the selection. The
+    /// test also asserts, in the same breath, that plain `git diff` at that exact
+    /// moment still reports BOTH files, so the contrast being fixed is pinned by
+    /// the test rather than merely described in a comment.
+    ///
+    /// Which test ran is established by making the third edit a *failing* one:
+    /// `RunSummary::failures` then carries the node ID, so "only one test ran" and
+    /// "the one that ran was bar's" are both proven, not inferred from a count.
+    #[tokio::test]
+    async fn selection_scope_does_not_grow_across_a_multi_invocation_session_with_no_commits() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-scope-growth-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_two_independent_modules(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+
+        // One long-lived daemon state for the whole session, as a real agent
+        // session has.
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        // Invocation 1: nitro has never run here, so every file is unknown, the
+        // safety fallback fires and both tests run. This is also what establishes
+        // the coverage the selective invocations below depend on.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}");
+                assert_eq!(r.passed, 2, "the fallback run must have actually run both tests: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 1, got error: {e}"),
+        }
+
+        // Invocation 2: edit foo.py only. No `git add`, no commit -- exactly what
+        // an agent does mid-task.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "foo.py is a known file, so this must take the selective path: {r:?}");
+                assert_eq!(r.selected, 1, "only foo.py changed, so only its test may run: {r:?}");
+                assert_eq!(r.passed, 1);
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 2, got error: {e}"),
+        }
+
+        // Invocation 3: edit bar.py only -- and break it, so the test that runs
+        // identifies itself in `failures`. foo.py is still modified relative to the
+        // index (never staged, never committed, never reverted), so the OLD
+        // mechanism would report both files here.
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b + 1\n").unwrap();
+
+        let git_diff = nitro_core::diff::changed_files(&dir, None).unwrap();
+        assert!(
+            git_diff.contains(&"foo.py".to_string()) && git_diff.contains(&"bar.py".to_string()),
+            "the growth this test exists to fix must still be visible in git's own answer at this point -- \
+             `git diff --name-only` should report BOTH invocation 2's and invocation 3's edits, got {git_diff:?}"
+        );
+
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "bar.py is a known file, so this must take the selective path: {r:?}");
+                assert_eq!(
+                    r.selected, 1,
+                    "THE BUG: the third invocation must select only what the third invocation changed. \
+                     Selecting 2 here means foo.py's edit from invocation 2 is still in the changed set, \
+                     i.e. the scope is still growing across the session: {r:?}"
+                );
+                assert_eq!(r.failed, 1, "the deliberately-broken bar test should be the one that ran and failed: {r:?}");
+                assert_eq!(r.failures.len(), 1);
+                assert_eq!(
+                    r.failures[0].id,
+                    "test_bar.py::test_mul",
+                    "the single selected test must be bar's, proving foo's test was NOT re-selected for an edit \
+                     that was already tested in invocation 2: {r:?}"
+                );
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 3, got error: {e}"),
+        }
+    }
+
+    /// THE SAFETY INVARIANT, under the new hash-based mechanism specifically.
+    ///
+    /// The danger in replacing "what does git say changed" with "what differs from
+    /// the hashes I recorded" is that a file with no recorded hash could be read as
+    /// "no baseline, therefore nothing to compare, therefore not changed" -- which
+    /// would silently suppress `impacted_tests`'s unknown-file fallback for exactly
+    /// the files that most need it. A brand-new file must instead count as changed
+    /// precisely BECAUSE nitro has never hashed it.
+    ///
+    /// This deliberately reaches steady state first (run once, hashes recorded,
+    /// then a no-op run proving the tree really is settled) so the fallback on the
+    /// third run can only be caused by the new file itself. And the new file is
+    /// never `git add`ed, which doubles this up as the empirical proof that the
+    /// new mechanism closes the untracked-file gap the old one had: the same
+    /// assertion checks that plain `git diff` does not see it at all.
+    #[tokio::test]
+    async fn a_file_nitro_has_never_hashed_before_still_trips_the_safety_fallback() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-new-file-fallback-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_two_independent_modules(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        // Run 1: first-ever run, everything unknown, fallback, hashes recorded.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 1, got error: {e}"),
+        }
+
+        // Run 2: nothing touched. Establishes that the tree is genuinely settled,
+        // so run 3's fallback can only be attributable to the new file.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.selected, 0, "nothing changed, so nothing may be selected: {r:?}");
+                assert_eq!(r.fallback_reason, None, "a settled tree must not fall back: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 2, got error: {e}"),
+        }
+
+        // A brand-new file, never `git add`ed -- an agent writing a new helper or a
+        // new test file and immediately re-running.
+        fs::write(dir.join("helpers.py"), "def helper():\n    return 42\n").unwrap();
+
+        let git_diff = nitro_core::diff::changed_files(&dir, None).unwrap();
+        assert!(
+            !git_diff.contains(&"helpers.py".to_string()),
+            "documents the gap the hash scan closes: plain `git diff --name-only` never reports an untracked \
+             file, so before this fix nitro was blind to a newly created file until it was staged, got {git_diff:?}"
+        );
+
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                let reason = r.fallback_reason.clone().unwrap_or_else(|| {
+                    panic!(
+                        "a file nitro has never hashed before has no coverage data and MUST trip the \
+                         safety-invariant fallback -- having no prior hash to compare against is what makes it \
+                         unknown, not a reason to skip it: {r:?}"
+                    )
+                });
+                assert!(reason.contains("helpers.py"), "the fallback must name the file that caused it: {reason}");
+                assert_eq!(r.passed, 2, "the fallback must actually run every known test: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 3, got error: {e}"),
         }
     }
 
