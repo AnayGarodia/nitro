@@ -1,7 +1,9 @@
+mod server;
 mod worker;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("nitrod placeholder -- worker manager ready, socket server is Task 7");
-    Ok(())
+    let socket_path = std::env::current_dir()?.join(".nitro").join("nitrod.sock");
+    println!("nitrod listening on {}", socket_path.display());
+    server::serve(&socket_path).await
 }
