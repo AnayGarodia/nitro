@@ -512,6 +512,39 @@ def test_worker_does_not_treat_a_syntax_error_as_stale_ids(tmp_path: Path):
     assert response["missing_test_ids"] == [], "a real SyntaxError must never be reported as a pruneable stale ID"
 
 
+def test_worker_does_not_prune_an_id_when_whole_suite_collection_finds_nothing_at_all(tmp_path: Path):
+    """The adversarial case found while hand-tracing the recovery path: a whole-suite
+    `--collect-only` pass returning NO_TESTS_COLLECTED (exit code 5, zero items found)
+    must NOT be trusted as "every requested ID is confirmed gone," even though a normal
+    run treats exit 5 as a legitimate non-error (see the `error` check below in
+    `_run_tests`). `mod.py` deliberately does not match pytest's default `python_files`
+    discovery glob (`test_*.py` / `*_test.py`), so a whole-suite, no-explicit-IDs
+    collection pass finds zero items -- even though `mod.py::test_ok` is a real,
+    directly-resolvable, currently-passing test (explicit node IDs bypass the discovery
+    glob; whole-suite discovery does not). Confirmed empirically: without this
+    exit-code-0-only guard, `test_ok` was reported as "missing" and would have been
+    pruned from the graph -- a genuine, real test silently dropped from future
+    selection, exactly the failure mode the safety invariant exists to prevent. An
+    empty collected set must be treated as "uncertain," not as "confirmed empty":
+    fail loud, don't guess.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "mod.py").write_text(
+        textwrap.dedent(
+            """
+            def test_ok():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["mod.py::test_ok", "mod.py::test_never_existed"]})
+
+    assert response["error"] is not None, "an empty (NO_TESTS_COLLECTED) whole-suite collection must not confirm anything is stale"
+    assert response["missing_test_ids"] == [], "a real, directly-resolvable test must never be pruned off an uncertain collection result"
+
+
 def test_worker_reports_empty_missing_test_ids_on_a_normal_selective_run(tmp_path: Path):
     """The common, fast path (a selective run whose IDs are all valid) must not
     even attempt recovery, and must report `missing_test_ids` as an empty list

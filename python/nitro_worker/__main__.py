@@ -263,8 +263,32 @@ def _run_tests(test_ids):
         # why that pass itself failing (2/3/4) means "not a stale-ID problem,
         # something else is genuinely broken" and must fall through to the
         # unchanged hard-error path below.
+        #
+        # Only a *successful, item-yielding* collection (exit code 0) is
+        # trusted. NO_TESTS_COLLECTED (exit 5) -- the whole-suite walk finding
+        # literally zero items -- is deliberately NOT treated as "confirmed
+        # empty" here, even though it's excluded from the *error* check
+        # elsewhere in this file for a normal run. Confirmed empirically why
+        # this distinction matters: a project file that doesn't match
+        # pytest's default `python_files` discovery glob (e.g. `mod.py`
+        # instead of `test_mod.py`) makes a whole-suite `--collect-only` find
+        # zero items (exit 5) even though an explicit node ID pointing at a
+        # real, currently-passing test in that same file (`mod.py::test_ok`)
+        # resolves and runs completely fine on its own -- explicit node IDs
+        # bypass the discovery glob, whole-suite discovery does not. Trusting
+        # exit 5 here would have reported that genuinely-real, still-running
+        # test as "missing" and pruned it -- exactly the silent
+        # under-selection this whole recovery path exists to prevent, not
+        # produce. The graph only ever learns an ID via pytest's own
+        # discovery in the first place (a full run or a prior successful
+        # selective run), so under a *stable* discovery config this can't
+        # happen -- but discovery config (`testpaths`/`python_files`/rootdir
+        # inference) can itself change between commits in a repo's real
+        # history, and an empty collected set gives no way to tell "config
+        # drift" apart from "everything really is gone." That is exactly the
+        # brief's "uncertain" case: fail loud, don't guess.
         collect_exit_code, collected_ids = _collect_all_node_ids()
-        if collect_exit_code in (0, 5):
+        if collect_exit_code == 0:
             collected = set(collected_ids)
             requested = list(test_ids)
             missing = sorted(t for t in requested if t not in collected)
@@ -306,9 +330,10 @@ def _run_tests(test_ids):
             # current collected set, so the original failure is a real,
             # different problem (e.g. a genuine SyntaxError) -- fall through to
             # the unchanged hard-error path below rather than swallowing it.
-        # collect_exit_code in (2, 3, 4): the whole-suite collect-only pass
-        # itself failed, so the collected set can't be trusted at all -- fall
-        # through to the unchanged hard-error path below rather than guessing.
+        # collect_exit_code != 0 (2/3/4 the collect-only pass itself failed, or
+        # 5 it found nothing at all): the collected set can't be trusted
+        # either way -- fall through to the unchanged hard-error path below
+        # rather than guessing.
 
     error = None
     if int(exit_code) in (2, 3, 4):
