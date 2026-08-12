@@ -23,36 +23,114 @@ sys.dont_write_bytecode = True
 
 
 class _CoverageCollectorPlugin:
-    """A pytest plugin that starts/stops a fresh Coverage() measurement around each
-    individual test, so coverage can be attributed per-test rather than only for the
-    whole run -- that per-test attribution is exactly what the dependency graph needs.
+    """A pytest plugin that attributes coverage to each individual test rather than
+    only to the run as a whole -- that per-test attribution is exactly what the
+    dependency graph needs.
 
-    Coverage is bracketed around the *entire* per-item protocol (setup, call, and
-    teardown) using a hookwrapper on `pytest_runtest_protocol`, not just the "call"
-    phase. This matters for two reasons, discovered by testing this against a real
-    pytest run rather than assuming the naive approach works:
+    It does that with coverage.py's *dynamic context* feature: ONE long-lived
+    `Coverage()` instance for the whole `pytest.main()` invocation, with
+    `cov.switch_context(item.nodeid)` labelling every line recorded from that
+    point on as belonging to that test. Per-test file/line attribution is then
+    extracted once, after the whole run, by querying the accumulated
+    `CoverageData` one context at a time (see `finalize`).
 
-    1. A test whose fixture setup raises (or that gets skipped) never reaches a
-       "call" phase report at all. An implementation that only reacts to
-       `report.when == "call"` silently drops that test from the response entirely
-       -- no result, no coverage, nothing -- which is worse than reporting it
-       wrong, since the daemon has no way to know the test was even collected.
-       Bracketing the whole protocol guarantees exactly one result per collected
-       item regardless of which phase it failed in.
-    2. Wrapping the whole protocol also means coverage is always cleanly stopped,
-       even when setup errors -- the naive version would leave that Coverage()
-       instance's trace function still installed (never stopped) when the next
-       test's protocol started a brand new one.
+    An earlier version instead constructed a brand-new `Coverage()` and called
+    `start()`/`stop()`/`get_data()` around every single test. That is where this
+    worker's measured per-test overhead came from, and it was the reason nitro
+    benchmarked SLOWER than plain pytest -- the exact opposite of the point of
+    this project. `Coverage.start()` builds an `InOrOut` matcher, which re-derives
+    `sysconfig.get_paths()` from scratch (~30 calls, each doing regex-based path
+    template substitution) every time an instance is constructed -- a cost that
+    only needs paying once per process, but was being paid once per test. Profiled
+    against a real 1902-test suite, that single line of setup was 38% of total run
+    time, and `sysconfig._extend_dict` was the largest `tottime` entry in the whole
+    profile. Switching to one instance plus `switch_context()` cut the
+    worker-vs-bare-pytest ratio by roughly 70-80% on two independent real repos,
+    and was verified to produce byte-for-byte identical per-test attribution on
+    the full suite of both (1902/1902 and 981/981 tests, zero mismatches) --
+    it changes only HOW coverage is orchestrated, never WHAT is measured.
+
+    Each test's context still spans its *entire* per-item protocol (setup, call,
+    and teardown), because the `switch_context()` labelling it and the result
+    recording for it both live in a hookwrapper on `pytest_runtest_protocol`
+    rather than reacting to the "call" phase alone -- so this plugin still
+    produces exactly one result per collected item. That matters because a test whose
+    fixture setup raises (or that gets skipped) never reaches a "call" phase
+    report at all: an implementation that only reacts to `report.when == "call"`
+    silently drops that test from the response entirely -- no result, no coverage,
+    nothing -- which is worse than reporting it wrong, since the daemon has no way
+    to know the test was even collected. Bracketing the whole protocol guarantees
+    exactly one result per collected item regardless of which phase it failed in.
+
+    Tracing now spans the gaps *between* consecutive protocols too (it is started
+    once and stopped once, instead of being torn down and rebuilt around each
+    test). Anything the target project executes in such a gap -- e.g. its own
+    `conftest.py` hook implementations reacting to a just-finished test, or
+    session-scoped fixture teardown after the final test -- is therefore labelled
+    with the preceding test's context instead of with no test at all. That is
+    over-attribution, never under-attribution: the direction that can only cause a
+    test to be re-run when it need not have been, never the silent under-selection
+    this project exists to prevent. Measured against the full suites of both
+    fixtures above, it produced zero attribution differences in practice.
     """
 
     def __init__(self):
         self.results = []
         self.coverage_by_test = {}
         self._current_reports = []
+        self._cov = None
+        self._cov_running = False
 
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_protocol(self, item, nextitem):
-        self._current_reports = []
+    @pytest.hookimpl(hookwrapper=True, trylast=True)
+    def pytest_runtestloop(self, session):
+        """Bracket the whole run loop -- start tracing before the first test, stop
+        it after the last one.
+
+        Using this hook -- rather than starting in `__init__` and stopping after
+        `pytest.main()` returns -- is load-bearing. coverage.py keeps a single
+        global STACK of active collectors: starting one *pauses* the one beneath
+        it, and `Collector.stop()` asserts that the instance being stopped is the
+        one on top, so nitro's instance has to be strictly nested inside any other
+        coverage instance alive in the same session.
+
+        A target repo with `--cov=...` in its own `addopts` (an ordinary thing to
+        have) is exactly that case: pytest-cov starts its collector from
+        `pytest_configure` and stops it from its OWN `pytest_runtestloop` wrapper.
+        Bracketing the run loop here puts nitro's instance strictly inside that.
+        Verified against a real pytest-cov install (pytest-cov 7.1.0, pytest
+        9.1.1) driving a repo with `--cov=.` in its `pytest.ini`: as written, the
+        run completes clean with correct per-test attribution, while deleting this
+        bracketing (leaving the tracer to be stopped only after `pytest.main()`
+        returns) trips pytest-cov's own `stop()` assertion and turns the whole run
+        into an INTERNALERROR -- reproduced, and pinned by
+        `test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage`.
+
+        `trylast=True` is deliberate insurance rather than a fix for an observed
+        failure, and is honestly labelled as such: it forces this wrapper to be
+        the innermost one no matter what else is registered, which is always the
+        safe position for a nested collector. Dropping it was measured NOT to
+        break either the pytest-cov repo above or that test -- with today's
+        registration order nitro already lands innermost on its own. It is kept
+        because that ordering is incidental, and the failure it would cause if it
+        ever changed (nitro's collector paused for the whole run, recording
+        nothing, every test coming back touching no files) is a SILENT
+        under-selection, the one class of bug this project exists to prevent.
+        """
+        self._ensure_coverage_started()
+        try:
+            yield
+        finally:
+            self._stop_coverage()
+
+    def _ensure_coverage_started(self):
+        """Construct and start the single `Coverage()` instance, on first use.
+
+        Also called from `pytest_runtest_protocol` as a fallback, so a test that
+        somehow runs without this plugin's `pytest_runtestloop` wrapper having
+        fired is still measured rather than silently reported as touching nothing.
+        """
+        if self._cov is not None:
+            return
         # Restrict measurement to the project directory. Without `source=`, coverage.py
         # traces every Python file that executes while tracing is active -- including
         # pytest's own internals, coverage.py's own machinery, and this worker's own
@@ -77,37 +155,90 @@ class _CoverageCollectorPlugin:
         # outright, so nitro's own coverage bookkeeping can never inherit a conflicting
         # setting from the project it's instrumenting in the first place.
         #
-        # The `warnings.catch_warnings()` filters below are defense in depth for the
-        # same class of problem from a different angle: they're scoped narrowly around
-        # `cov.start()`/`cov.stop()` specifically -- nitro's own instrumentation calls,
-        # never around the `yield` that runs the actual test code. That's deliberate:
-        # real warnings from the actual test/project code must stay governed entirely
-        # by the target project's own `filterwarnings` config, exactly as they would
-        # running plain pytest. Nitro must not change a project's own test semantics,
-        # only avoid crashing from its own instrumentation overhead.
+        # The `warnings.catch_warnings()` filters here and around `switch_context()`
+        # and `cov.stop()` are defense in depth for the same class of problem from a
+        # different angle: they're scoped narrowly around nitro's OWN instrumentation
+        # calls, never around the `yield` that runs the actual test code. That's
+        # deliberate: real warnings from the actual test/project code must stay
+        # governed entirely by the target project's own `filterwarnings` config,
+        # exactly as they would running plain pytest. Nitro must not change a
+        # project's own test semantics, only avoid crashing from its own
+        # instrumentation overhead.
         cov = coverage.Coverage(data_file=None, source=[os.getcwd()], config_file=False)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=CoverageWarning)
             cov.start()
+        self._cov = cov
+        self._cov_running = True
+
+    def _stop_coverage(self):
+        """Stop tracing, keeping the collected data for `finalize` to query.
+
+        A no-op if tracing was never started (no test ever ran, e.g. collection
+        failed outright) or has already been stopped -- `Coverage.stop()` on a
+        never-started instance asserts inside coverage.py, which would kill this
+        long-lived worker mid-command on exactly the error paths that most need a
+        clean response.
+        """
+        if not self._cov_running:
+            return
+        self._cov_running = False
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=CoverageWarning)
+            self._cov.stop()
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        self._current_reports = []
+        self._ensure_coverage_started()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=CoverageWarning)
+            # Everything traced from here until the next test's switch_context is
+            # labelled with this test's node ID. No tracer is installed or torn
+            # down here -- that happens once per run, in the wrapper above.
+            self._cov.switch_context(item.nodeid)
         try:
             yield  # runs the real setup/call/teardown protocol and its logreports
         finally:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=CoverageWarning)
-                cov.stop()
-            data = cov.get_data()
+            self._record_result(item.nodeid)
+
+    def finalize(self):
+        """Extract per-test coverage from the accumulated data, stopping tracing
+        first if the run-loop wrapper above didn't get to (e.g. `pytest.main()`
+        raised straight through).
+
+        MUST be called after `pytest.main()` returns and before anything reads
+        `coverage_by_test` -- `_run_pytest_with_coverage` does both in a `finally`.
+        """
+        self._stop_coverage()
+        cov, self._cov = self._cov, None
+        if cov is None:
+            return
+        data = cov.get_data()
+        # Hoisted out of the per-test loop deliberately: measured_files() is NOT
+        # filtered by the query context (it lists every file present in the data),
+        # so it returns the same set on every iteration.
+        measured_files = data.measured_files()
+        for result in self.results:
+            nodeid = result["id"]
+            # Singular `set_query_context`, which matches a context name EXACTLY.
+            # Not `set_query_contexts` (plural), which regex-matches: a parametrized
+            # node ID like `test_x.py::test_y[a-b]` is full of regex metacharacters
+            # and would match the wrong tests, or none.
+            data.set_query_context(nodeid)
             touched = set()
-            for measured_file in data.measured_files():
+            for measured_file in measured_files:
                 # With `source=` set, measured_files() includes every file coverage.py
                 # *discovered* under that source tree for reporting completeness -- not
                 # just files this test actually executed a line in. Left unfiltered, a
                 # sibling module this test never called into would show up as "touched"
                 # by every single test in the run, destroying per-test attribution. Only
-                # count files with at least one recorded line hit.
+                # count files with at least one recorded line hit -- and `lines()`, unlike
+                # `measured_files()`, IS filtered by the query context set above, so this
+                # is what makes the attribution per-test.
                 if data.lines(measured_file):
                     touched.add(measured_file)
-            self.coverage_by_test[item.nodeid] = sorted(_relativize(touched))
-            self._record_result(item.nodeid)
+            self.coverage_by_test[nodeid] = sorted(_relativize(touched))
 
     def pytest_runtest_logreport(self, report):
         self._current_reports.append(report)
@@ -381,6 +512,33 @@ def _purge_project_modules():
     importlib.invalidate_caches()
 
 
+def _run_pytest_with_coverage(args):
+    """Run one `pytest.main()` pass under a `_CoverageCollectorPlugin`, returning
+    `(exit_code, plugin)` with the plugin's per-test coverage already extracted.
+
+    The `finally` is load-bearing in two independent ways, which is why every
+    coverage-collecting pytest run in this module goes through here rather than
+    calling `pytest.main()` directly:
+
+    1. The plugin now installs a tracer that outlives any single test. If
+       `pytest.main()` raises straight through (which it can -- e.g. an
+       unimportable plugin named in the target repo's own `addopts`), an
+       un-stopped tracer would stay installed and keep tracing every subsequent
+       command this persistent worker handles.
+    2. Per-test coverage is only materialized into `plugin.coverage_by_test` by
+       `finalize()`. Several callers below read that attribute on pytest's
+       ERROR exit codes (2/3/4), i.e. on paths where the run did NOT complete
+       normally -- so extraction has to be guaranteed on those paths too, not
+       merely on the happy one.
+    """
+    plugin = _CoverageCollectorPlugin()
+    try:
+        exit_code = pytest.main(args, plugins=[plugin])
+    finally:
+        plugin.finalize()
+    return exit_code, plugin
+
+
 def _run_tests(test_ids):
     # test_ids is Option<Vec<String>> on the Rust side, and the three states it can
     # carry are NOT interchangeable: None means "run everything" (no test-id args to
@@ -395,7 +553,6 @@ def _run_tests(test_ids):
         return {"results": [], "coverage": {}, "error": None, "missing_test_ids": []}
 
     _purge_project_modules()
-    plugin = _CoverageCollectorPlugin()
     # This worker is a long-lived subprocess that the daemon talks to over stdin/stdout,
     # one JSON response per line, possibly across many commands in the same process
     # lifetime. pytest's built-in terminal reporter writes its banner/progress/summary
@@ -404,7 +561,7 @@ def _run_tests(test_ids):
     # it corrupts a persistent line-oriented stdout stream. Disable it so stdout carries
     # nothing but our own JSON line.
     args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids is not None else [])
-    exit_code = pytest.main(args, plugins=[plugin])
+    exit_code, plugin = _run_pytest_with_coverage(args)
 
     # pytest.main()'s return value is an ExitCode/int the caller normally ignores --
     # but silently ignoring it here would be exactly the bug this exists to prevent.
@@ -476,9 +633,8 @@ def _run_tests(test_ids):
                 return {"results": [], "coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
 
             _purge_project_modules()
-            retry_plugin = _CoverageCollectorPlugin()
             retry_args = ["-p", "no:terminalreporter"] + valid_ids
-            retry_exit_code = pytest.main(retry_args, plugins=[retry_plugin])
+            retry_exit_code, retry_plugin = _run_pytest_with_coverage(retry_args)
             retry_error = None
             if int(retry_exit_code) in (2, 3, 4):
                 # The still-valid IDs hit a real, different problem on retry

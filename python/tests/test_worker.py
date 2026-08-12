@@ -1141,6 +1141,172 @@ def test_worker_still_lets_a_real_warning_from_test_code_fail_under_filterwarnin
     assert "UserWarning" in response["results"][0]["failure_detail"]
 
 
+def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path: Path):
+    """coverage.py keeps ONE global stack of active collectors: starting an instance
+    pauses the one beneath it, and `Collector.stop()` asserts that the instance being
+    stopped is the one currently on top. So nitro's own coverage instance has to be
+    strictly nested inside any other coverage instance alive in the same pytest
+    session -- started after it, stopped before it.
+
+    A target repo measuring its own coverage during its test run is ordinary (`--cov`
+    in its `addopts` makes pytest-cov do exactly this: start at configure time, stop
+    from its own `pytest_runtestloop` hookwrapper). The conftest below reproduces that
+    shape directly with plain coverage.py, so this regression is pinned without
+    needing pytest-cov installed.
+
+    The failure mode this actually pins, reproduced by mutating the worker and rerunning
+    this test: stopping nitro's instance too late -- after `pytest.main()` returns rather
+    than inside the run loop -- leaves it on top when the target stops its own, tripping
+    that assertion and turning the entire run into an INTERNALERROR (pytest exit code 3).
+    Deleting the `pytest_runtestloop` bracketing from the worker makes this test fail
+    exactly that way, both against the conftest below and against a real pytest-cov 7.1.0
+    install driving a repo with `--cov=.` in its `pytest.ini`.
+
+    The mirror-image failure -- starting nitro's instance before the target's, leaving
+    nitro's PAUSED beneath it so every test comes back touching no files -- is the reason
+    this test asserts on per-test coverage CONTENT and not just on `error is None`: that
+    one is silent by construction, so an outcome-only assertion would sail straight past
+    it. It is guarded against rather than currently reproducible; with today's plugin
+    registration order nitro already starts innermost (see the `trylast=True` note in the
+    worker, which is labelled as insurance for the same reason).
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import coverage
+            import pytest
+
+            _target_own_cov = coverage.Coverage(data_file=None, config_file=False)
+
+            def pytest_configure(config):
+                _target_own_cov.start()
+
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_runtestloop(session):
+                yield
+                _target_own_cov.stop()
+            """
+        )
+    )
+    (project / "alpha.py").write_text("def alpha():\n    return 'a'\n")
+    (project / "beta.py").write_text("def beta():\n    return 'b'\n")
+    (project / "test_iso.py").write_text(
+        textwrap.dedent(
+            """
+            from alpha import alpha
+            from beta import beta
+
+            def test_uses_alpha():
+                assert alpha() == 'a'
+
+            def test_uses_beta():
+                assert beta() == 'b'
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None, (
+        f"a target repo running its own coverage must not break nitro's run: {response}"
+    )
+    assert len(response["results"]) == 2
+    coverage_map = response["coverage"]
+    alpha_cov = coverage_map["test_iso.py::test_uses_alpha"]
+    beta_cov = coverage_map["test_iso.py::test_uses_beta"]
+    assert "alpha.py" in alpha_cov, (
+        f"nitro recorded nothing for this test -- its collector was almost certainly "
+        f"paused by the target's own coverage instance: {coverage_map}"
+    )
+    assert "beta.py" not in alpha_cov
+    assert "beta.py" in beta_cov
+    assert "alpha.py" not in beta_cov
+
+
+def test_worker_attributes_coverage_correctly_on_every_command_in_one_process(tmp_path: Path):
+    """Per-test coverage must stay correct on the SECOND and THIRD command sent to an
+    already-running worker, not just the first.
+
+    This covers the seam that the switch to one long-lived `Coverage()` per invocation
+    moved. A tracer now outlives every individual test in a run and is torn down once
+    per command rather than once per test, so "is a fresh, correctly-scoped measurement
+    established for each new command in this persistent process?" became a property of
+    the per-invocation teardown rather than something each test re-established for
+    itself. The two existing multi-command tests drive several commands through one
+    worker but assert only on pass/fail and on stdout framing -- neither one looks at
+    the coverage map at all, so per-command attribution had no test.
+
+    Deliberately not claimed here: that this catches a *leaked* tracer. It doesn't.
+    Removing both `_stop_coverage()` calls and driving eight consecutive commands
+    through one worker was measured to produce correct attribution and a clean exit
+    every time -- coverage.py's collector stack simply tolerates the leak, with each
+    newly-started instance on top recording correctly for its own run. The stops are
+    right, but they are hygiene, not the thing under test here.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "one.py").write_text("def one():\n    return 1\n")
+    (project / "two.py").write_text("def two():\n    return 2\n")
+    (project / "test_pair.py").write_text(
+        textwrap.dedent(
+            """
+            from one import one
+            from two import two
+
+            def test_one():
+                assert one() == 1
+
+            def test_two():
+                assert two() == 2
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        def send(command):
+            proc.stdin.write(json.dumps(command) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, "expected exactly one JSON line back from the worker"
+            return json.loads(line)
+
+        r1 = send({"cmd": "run_tests", "test_ids": ["test_pair.py::test_one"]})
+        assert r1["error"] is None
+        assert "one.py" in r1["coverage"]["test_pair.py::test_one"]
+        assert "two.py" not in r1["coverage"]["test_pair.py::test_one"]
+
+        r2 = send({"cmd": "run_tests", "test_ids": ["test_pair.py::test_two"]})
+        assert r2["error"] is None
+        assert "two.py" in r2["coverage"]["test_pair.py::test_two"], (
+            "second command in the same worker process lost per-test coverage -- the "
+            f"first command's tracer was probably never stopped: {r2['coverage']}"
+        )
+        assert "one.py" not in r2["coverage"]["test_pair.py::test_two"]
+
+        r3 = send({"cmd": "run_tests", "test_ids": None})
+        assert r3["error"] is None
+        assert len(r3["results"]) == 2
+        assert "one.py" in r3["coverage"]["test_pair.py::test_one"]
+        assert "two.py" not in r3["coverage"]["test_pair.py::test_one"]
+        assert "two.py" in r3["coverage"]["test_pair.py::test_two"]
+        assert "one.py" not in r3["coverage"]["test_pair.py::test_two"]
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        assert proc.returncode == 0
+
+
 def test_worker_coverage_paths_are_relative(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()
