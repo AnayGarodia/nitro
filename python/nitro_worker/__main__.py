@@ -249,28 +249,51 @@ class _CoverageCollectorPlugin:
         # CTracer, which supports contexts perfectly well. Aborting on absence trades a
         # silent wrong answer for a loud wrong answer, not for a right one.
         #
-        # Two independent danger signals, because they cover different eras:
+        # THREE independent danger signals, because coverage.py has moved where this
+        # information lives twice, and each signal is blind outside its own era. The
+        # windows were established by installing each version and reading all three
+        # under `COVERAGE_CORE=sysmon`, not inferred from changelogs:
+        #
+        #   version | supports_dynamic_contexts | _core.tracer_class | _collector._trace_class
+        #   7.4-7.6 | absent                    | absent             | "SysMonitor"
+        #   7.7-7.8 | absent                    | "SysMonitor"       | absent
+        #   7.9+    | absent until ~7.15, then published | (pin wins: "CTracer")   | absent
+        #
         #   - `supports_dynamic_contexts is False` -- the explicit capability flag, on
         #     versions new enough to publish one.
-        #   - a tracer class identifying as SysMonitor -- catches the older window where
-        #     the sysmon core already existed and could be selected via the
-        #     `COVERAGE_CORE` env var, but neither the capability flag nor the
-        #     `config.core` setting used above to override it did. Without this second
-        #     check a target on, say, coverage 7.5 exporting `COVERAGE_CORE=sysmon`
-        #     would silently under-attribute exactly as described above.
+        #   - `_core.tracer_class` naming SysMonitor -- covers 7.7-7.8, where the sysmon
+        #     core existed and was selectable via the `COVERAGE_CORE` env var but the
+        #     `config.core` setting used above to override it did not yet exist.
+        #   - `_collector._trace_class` naming SysMonitor -- covers 7.4-7.6, where
+        #     `Coverage._core` does not exist at all, so BOTH of the above read as
+        #     "nothing to see". Verified by reproducing the original bug end to end on
+        #     coverage 7.5.0 / CPython 3.12 with `COVERAGE_CORE=sysmon`: without this
+        #     third signal the run completes with `error: None` and the shared helper
+        #     silently missing from the second test.
+        #
+        # Those versions are below the `coverage>=7.9` floor in pyproject.toml, but that
+        # floor is declarative: it constrains a fresh install and does nothing about an
+        # environment that already has, or later downgrades to, an older coverage. A
+        # floor is not a runtime guarantee, so the guard does not lean on it.
         #
         # If coverage.py ever renames these internals AND adds another context-incapable
         # core, this check goes quiet. That residual risk is carried by
         # `test_worker_attributes_a_shared_helper_to_every_test_that_uses_it`, which
         # asserts the actual end-to-end property rather than any internal's name.
         core = getattr(cov, "_core", None)
-        tracer_name = getattr(getattr(core, "tracer_class", None), "__name__", "")
-        if getattr(core, "supports_dynamic_contexts", None) is False or "sysmon" in tracer_name.lower():
+        collector = getattr(cov, "_collector", None)
+        tracer_names = [
+            getattr(getattr(core, "tracer_class", None), "__name__", ""),
+            getattr(getattr(collector, "_trace_class", None), "__name__", ""),
+        ]
+        incapable_tracer = next((n for n in tracer_names if "sysmon" in n.lower()), "")
+        if getattr(core, "supports_dynamic_contexts", None) is False or incapable_tracer:
             self.core_error = (
                 "nitro cannot collect per-test coverage: coverage.py selected a tracer "
-                f"core that does not support dynamic contexts ({tracer_name or core!r}). "
-                "Per-test attribution would be silently incomplete, which can cause "
-                "tests to be skipped, so this run was aborted instead."
+                "core that does not support dynamic contexts "
+                f"({incapable_tracer or tracer_names[0] or core!r}). Per-test attribution "
+                "would be silently incomplete, which can cause tests to be skipped, so "
+                "this run was aborted instead."
             )
             raise RuntimeError(self.core_error)
 

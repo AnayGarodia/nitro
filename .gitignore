@@ -6,3 +6,8 @@ python/.venv/
 python/**/__pycache__/
 python/**/*.egg-info/
 python/.pytest_cache/
+# Local dev-env resolution artifact from `uv run`. Deliberately not tracked, unlike
+# Cargo.lock: nitro-worker is a published library that must work across a RANGE of
+# pytest/coverage versions (see the coverage>=7.9 floor in pyproject.toml), so one
+# machine's pinned resolution is not a fact about the project.
+python/uv.lock
