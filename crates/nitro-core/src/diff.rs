@@ -18,10 +18,32 @@
 // tracking its own per-file fingerprints instead of asking git). Nitro now
 // tracks its own fingerprints too, persisted in the `DependencyGraph`.
 
+use crate::pyblocks::{self, FileBlocks};
 use anyhow::{bail, Context};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// One pass over the working tree, producing both answers nitro needs about it.
+///
+/// They come from ONE read of each file on purpose. The block structure has to
+/// describe the same bytes the content hash does -- an agent editing a file
+/// between two separate reads would otherwise let nitro record a test's
+/// dependency on blocks the test never ran against, and a dependency recorded
+/// from content that never ran is exactly how a test stops being selected when it
+/// should be.
+#[derive(Debug, Clone, Default)]
+pub struct WorkingTreeScan {
+    /// Path -> content hash. Unchanged in meaning and in use: this is still the
+    /// cheap first-pass filter for "did this file change at all", and still the
+    /// only thing the result cache fingerprints over.
+    pub hashes: HashMap<String, String>,
+    /// Path -> its top-level block structure, for the Python files that could be
+    /// scanned confidently. A file missing from here (not Python, unreadable,
+    /// unparseable -- see `pyblocks::analyze`) simply has no block data, and every
+    /// test covering it is selected whenever it changes, exactly as before.
+    pub blocks: HashMap<String, FileBlocks>,
+}
 
 /// Shells out to `git diff` rather than linking libgit2 -- git is already installed
 /// on essentially every machine this tool's audience runs on, and this avoids an
@@ -193,7 +215,7 @@ fn scan_git_tree(
     dir: &Path,
     path_prefix: &str,
     depth: usize,
-    out: &mut HashMap<String, String>,
+    out: &mut WorkingTreeScan,
 ) -> anyhow::Result<()> {
     let output = Command::new("git")
         .args([
@@ -244,13 +266,23 @@ fn scan_git_tree(
             // whose change matters. Hashing it keeps parity with what `git diff`
             // would report for a retargeted link.
             if let Ok(target) = std::fs::read_link(&absolute) {
-                out.insert(path, hash_bytes(target.to_string_lossy().as_bytes()));
+                out.hashes
+                    .insert(path, hash_bytes(target.to_string_lossy().as_bytes()));
             }
             continue;
         }
         if file_type.is_file() {
             if let Ok(bytes) = std::fs::read(&absolute) {
-                out.insert(path, hash_bytes(&bytes));
+                // Block structure comes off the SAME bytes the hash does -- see
+                // `WorkingTreeScan`. A file that cannot be scanned confidently is
+                // simply left out of `blocks`, which reads downstream as "no
+                // block data" and keeps the old whole-file behavior for it.
+                if pyblocks::is_python_path(&path) {
+                    if let Some(blocks) = pyblocks::analyze(&bytes) {
+                        out.blocks.insert(path.clone(), blocks);
+                    }
+                }
+                out.hashes.insert(path, hash_bytes(&bytes));
             }
             continue;
         }
@@ -283,7 +315,7 @@ fn scan_git_tree(
 /// the precise failure this module exists to prevent. Per-file hashes have no such
 /// blind spot, and they additionally line up with the keys coverage records, so
 /// submodule files get real selective runs rather than only a fallback.
-fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut HashMap<String, String>) {
+fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut WorkingTreeScan) {
     // An uninitialized submodule is an empty directory with no `.git` entry, and
     // `git ls-files` run inside one does NOT fail -- git walks UP to the outer
     // repository and exits 0 with unrelated output. Verified empirically. So the
@@ -291,25 +323,30 @@ fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut HashMap<Str
     // directory for an embedded repository -- existence is what matters, not type),
     // not a command failure that never comes.
     if depth >= MAX_GITLINK_DEPTH || !absolute.join(".git").exists() {
-        out.insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
+        out.hashes
+            .insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
         return;
     }
-    let mut nested = HashMap::new();
+    let mut nested = WorkingTreeScan::default();
     match scan_git_tree(absolute, &format!("{path}/"), depth + 1, &mut nested) {
-        Ok(()) => out.extend(nested),
+        Ok(()) => {
+            out.hashes.extend(nested.hashes);
+            out.blocks.extend(nested.blocks);
+        }
         // A failure here must not abort the whole scan -- the outer repository's
         // files are still worth hashing. Recording the marker keeps the gitlink
         // present in the map so a later transition to a scannable state reads as a
         // change.
         Err(_) => {
-            out.insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
+            out.hashes
+                .insert(path.to_string(), hash_bytes(GITLINK_UNSCANNABLE_MARKER));
         }
     }
 }
 
-/// Content hash of every candidate file in the repository, keyed relative to
-/// `repo_path` (the project directory), which is the path space the graph's
-/// `known_files` uses.
+/// Content hash of every candidate file in the repository -- plus the top-level
+/// block structure of the Python ones -- keyed relative to `repo_path` (the
+/// project directory), which is the path space the graph's `known_files` uses.
 ///
 /// Candidates come from `git ls-files --cached --others --exclude-standard`, run at
 /// the repository ROOT and recursing into submodules. That set is deliberately
@@ -336,17 +373,25 @@ fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut HashMap<Str
 /// map rather than aborting the scan. Leaving it out is the safe direction: if
 /// nitro had recorded a hash for it before, its absence reads as "changed" in
 /// `changed_files_since_hashes`.
-pub fn hash_working_tree(repo_path: &Path) -> anyhow::Result<HashMap<String, String>> {
+pub fn scan_working_tree(repo_path: &Path) -> anyhow::Result<WorkingTreeScan> {
     let (root, prefix) = repo_root_and_prefix(repo_path)?;
 
-    let mut root_relative = HashMap::new();
+    let mut root_relative = WorkingTreeScan::default();
     scan_git_tree(&root, "", 0, &mut root_relative)?;
 
-    let mut hashes = HashMap::with_capacity(root_relative.len());
-    for (path, hash) in root_relative {
-        hashes.insert(project_relative_key(&path, &prefix), hash);
+    let mut scan = WorkingTreeScan {
+        hashes: HashMap::with_capacity(root_relative.hashes.len()),
+        blocks: HashMap::with_capacity(root_relative.blocks.len()),
+    };
+    for (path, hash) in root_relative.hashes {
+        scan.hashes
+            .insert(project_relative_key(&path, &prefix), hash);
     }
-    Ok(hashes)
+    for (path, blocks) in root_relative.blocks {
+        scan.blocks
+            .insert(project_relative_key(&path, &prefix), blocks);
+    }
+    Ok(scan)
 }
 
 /// BLAKE3. The property that matters is that two different file contents must

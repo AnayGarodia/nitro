@@ -605,10 +605,16 @@ mod tests {
         let a = WorkerResponse {
             results: vec![result("a.py::test_0", true), result("a.py::test_1", false)],
             coverage: HashMap::from([
-                ("a.py::test_0".to_string(), vec!["a.py".to_string()]),
+                (
+                    "a.py::test_0".to_string(),
+                    HashMap::from([("a.py".to_string(), vec![1u32])]),
+                ),
                 (
                     "a.py::test_1".to_string(),
-                    vec!["a.py".to_string(), "shared.py".to_string()],
+                    HashMap::from([
+                        ("a.py".to_string(), vec![2u32]),
+                        ("shared.py".to_string(), vec![7u32]),
+                    ]),
                 ),
             ]),
             error: None,
@@ -618,7 +624,10 @@ mod tests {
             results: vec![result("b.py::test_0", true)],
             coverage: HashMap::from([(
                 "b.py::test_0".to_string(),
-                vec!["b.py".to_string(), "shared.py".to_string()],
+                HashMap::from([
+                    ("b.py".to_string(), vec![3u32]),
+                    ("shared.py".to_string(), vec![7u32]),
+                ]),
             )]),
             error: None,
             missing_test_ids: vec![],
@@ -630,11 +639,17 @@ mod tests {
         assert_eq!(merged.error, None);
         assert_eq!(
             merged.coverage["a.py::test_1"],
-            vec!["a.py".to_string(), "shared.py".to_string()]
+            HashMap::from([
+                ("a.py".to_string(), vec![2u32]),
+                ("shared.py".to_string(), vec![7u32]),
+            ])
         );
         assert_eq!(
             merged.coverage["b.py::test_0"],
-            vec!["b.py".to_string(), "shared.py".to_string()]
+            HashMap::from([
+                ("b.py".to_string(), vec![3u32]),
+                ("shared.py".to_string(), vec![7u32]),
+            ])
         );
         assert_eq!(merged.results.iter().filter(|r| r.passed).count(), 2);
         assert_eq!(merged.results.iter().filter(|r| !r.passed).count(), 1);
@@ -644,7 +659,10 @@ mod tests {
     fn one_failed_partition_fails_the_whole_merged_run() {
         let ok = WorkerResponse {
             results: vec![result("a.py::test_0", true)],
-            coverage: HashMap::from([("a.py::test_0".to_string(), vec!["a.py".to_string()])]),
+            coverage: HashMap::from([(
+                "a.py::test_0".to_string(),
+                HashMap::from([("a.py".to_string(), vec![1u32])]),
+            )]),
             error: None,
             missing_test_ids: vec![],
         };

@@ -228,7 +228,7 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
         project_path,
         &mut graph,
         worker_response,
-        scan.scanned_hashes(),
+        scan.working_tree(),
         fallback_reason,
         cached_ids,
     ))

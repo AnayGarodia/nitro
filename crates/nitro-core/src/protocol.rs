@@ -3,6 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// One test's coverage of one run: covered file path -> executed line numbers.
+///
+/// Paths are relative to the project directory when they live under it, and left
+/// absolute when they do not -- the worker's `_relativize` decides, and the daemon
+/// relies on that split (an absolute key can never match a scanned file, so such a
+/// dependency can never be declared unchanged).
+pub type CoveredLines = HashMap<String, Vec<u32>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TestResult {
     pub id: String,
@@ -38,7 +46,21 @@ pub enum WorkerCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub results: Vec<TestResult>,
-    pub coverage: HashMap<String, Vec<String>>,
+    /// test ID -> covered file -> the line numbers that test executed in it,
+    /// ascending. Line numbers are relative to the file's content AS THE TEST RAN
+    /// IT, which is the content of the pre-run working-tree scan.
+    ///
+    /// This carries line numbers rather than only a file list because whole-file
+    /// granularity is what made nitro re-run every test covering a file for a
+    /// change as inert as an appended comment. What the daemon does with the
+    /// numbers -- resolving them to the top-level blocks they fall in, so that a
+    /// change can be compared against the region a test actually depends on --
+    /// lives in `nitro_core::pyblocks`; nothing here interprets them.
+    ///
+    /// A file whose per-test line data is absent or unusable degrades to exactly
+    /// the old behavior (every test covering it is selected), so an empty line
+    /// list costs speed and never safety.
+    pub coverage: HashMap<String, CoveredLines>,
     /// Set when pytest could not complete a normal run at all -- e.g. a genuine
     /// `SyntaxError` in a file under test, or a requested test ID that no longer
     /// exists -- rather than a test simply failing. Distinguishes "ran zero tests
@@ -179,6 +201,44 @@ mod tests {
             !response.results[0].executed,
             "absence of the field must not be read as 'it executed'"
         );
+    }
+
+    /// `coverage` carrying line numbers is a DELIBERATE BREAKING CHANGE to the
+    /// worker protocol, pinned here so it is a decision rather than a surprise.
+    ///
+    /// It is safe to break because nothing external speaks this protocol: it is
+    /// internal to a single workspace at version 0.1.0 with no release, and the
+    /// daemon and the worker it spawns always ship together. A compatibility shim
+    /// would have been worse than useless -- the old shape carries no line numbers
+    /// at all, so accepting it would mean silently running with the feature off.
+    ///
+    /// The failure mode when versions really do skew (a stale editable install of
+    /// `nitro_worker`, which is exactly how this bit during development) is a
+    /// parse error that fails the run loudly, not a run that quietly selects the
+    /// wrong tests.
+    #[test]
+    fn a_worker_response_using_the_old_file_list_coverage_shape_no_longer_parses() {
+        let old = r#"{"results":[],"coverage":{"test_a":["foo.py"]}}"#;
+        assert!(
+            serde_json::from_str::<WorkerResponse>(old).is_err(),
+            "a version-skewed worker must fail loudly, not be silently reinterpreted"
+        );
+    }
+
+    #[test]
+    fn coverage_round_trips_with_its_line_numbers() {
+        let response = WorkerResponse {
+            results: vec![],
+            coverage: HashMap::from([(
+                "test_a".to_string(),
+                HashMap::from([("foo.py".to_string(), vec![2u32, 3])]),
+            )]),
+            error: None,
+            missing_test_ids: vec![],
+        };
+        let back: WorkerResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(back.coverage["test_a"]["foo.py"], vec![2u32, 3]);
     }
 
     /// A `RunSummary` from before the result cache existed must still parse, with no

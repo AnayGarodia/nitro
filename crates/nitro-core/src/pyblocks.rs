@@ -1,0 +1,687 @@
+// Splitting a Python source file into top-level BLOCKS, so that "did this file
+// change" can be answered per-region instead of per-file.
+//
+// WHY BLOCKS AND NOT LINES. The obvious way to use per-test line coverage is to
+// hash each executed line's text and ask whether every line a test executed is
+// still present somewhere in the file. That is unsound, and the failure is the
+// exact one this project exists to prevent. Given
+//
+//     def add(a, b):
+//         return a + b
+//
+// a test covering both lines records both hashes. Insert a line:
+//
+//     def add(a, b):
+//         print("boom")
+//         return a + b
+//
+// Both recorded line hashes are still present, so a line-set comparison reports
+// "nothing this test depends on changed" -- while the function it calls now does
+// something else. Inserting a statement into a function an agent is working on is
+// not an exotic edit, it is the most common edit there is. So line granularity is
+// the wrong unit: what a test depends on is not the individual lines it executed
+// but the whole region those lines live in, because anything inserted into that
+// region executes too.
+//
+// A block here is a top-level construct: a line at column 0 that starts a logical
+// line, plus every line up to (not including) the next such line, with trailing
+// blank/comment lines trimmed off. So one `def`, one `class` (including its
+// methods), or one module-level statement is one block. That is the same unit
+// pytest-testmon fingerprints, arrived at without an AST because this side of
+// nitro is Rust and must not depend on being able to import the project.
+//
+// WHAT A TEST DEPENDS ON, per file it covers (see `FileBlocks::dependency_for`):
+//
+//   1. Every block containing at least one line the test executed. Anything
+//      inserted into, deleted from, or edited in that block changes its hash.
+//   2. EVERY module-level block -- every top-level construct that is not a `def`
+//      or a `class`, including decorator lines and `if __name__ == ...` guards.
+//      Module-level code runs at import, which for most projects happens during
+//      pytest COLLECTION, before any test's coverage context is open, so no test
+//      is ever attributed those lines. Without this clause, editing a module
+//      constant would select nothing -- silent under-selection, and a regression
+//      against the whole-file comparison this replaces.
+//   3. The file's SHAPE: the ordered sequence of block header lines. This catches
+//      what a set comparison structurally cannot -- a block being ADDED (a new
+//      `def add` at the end of the file shadowing the one a test calls), removed,
+//      reordered, or having its header edited (a changed signature). Every
+//      recorded hash still being present would otherwise read as "unchanged".
+//
+// A test is then unaffected by a change to a file exactly when that dependency
+// set is still a SUBSET of the hashes the file currently offers
+// (`FileBlocks::available_hashes`). Comparison is by content identity, never by
+// position, so a block that merely moved is still recognised as the same block.
+//
+// EVERY UNCERTAINTY IS A TAINT. `analyze` returns `None` -- meaning "no block data
+// for this file", which callers must treat as "select every test covering it,
+// exactly as before this module existed" -- for anything it cannot classify with
+// confidence: invalid UTF-8, an unterminated string, unbalanced brackets, an
+// indented line where only a top-level one is legal. There is no attempt to
+// recover, because a mis-parsed file produces mis-attributed blocks, and a
+// mis-attributed block is a test that silently does not run.
+
+use std::collections::HashSet;
+
+/// One top-level construct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// 1-based, inclusive. The header line.
+    pub start_line: u32,
+    /// 1-based, inclusive, AFTER trailing blank/comment lines are trimmed. A
+    /// block can therefore be a single line even when blank lines follow it.
+    pub end_line: u32,
+    /// BLAKE3 over the block's own text. Position-independent by construction:
+    /// nothing about where the block sits in the file is hashed.
+    pub hash: String,
+    /// `def`/`async def`/`class`. Everything else -- plain statements, imports,
+    /// decorator lines, `if __name__` guards -- is module-level, and every test
+    /// covering the file depends on all of those (see the module comment).
+    pub is_definition: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileBlocks {
+    pub blocks: Vec<Block>,
+    /// BLAKE3 over the ordered header lines of every block.
+    pub shape_hash: String,
+}
+
+impl FileBlocks {
+    /// Every hash this file's current content can satisfy. A recorded dependency
+    /// is "still present" exactly when it appears here.
+    pub fn available_hashes(&self) -> HashSet<String> {
+        let mut set: HashSet<String> = self.blocks.iter().map(|b| b.hash.clone()).collect();
+        set.insert(self.shape_hash.clone());
+        set
+    }
+
+    /// The dependency set to RECORD for a test that executed `covered_lines` in
+    /// this file -- clauses 1, 2 and 3 of the module comment, deduplicated and
+    /// sorted so the stored form is deterministic.
+    ///
+    /// `None` when a covered line falls outside every block. That should be
+    /// impossible (executable lines always live inside a top-level construct, and
+    /// only blank/comment lines are ever trimmed out of one), so reaching it means
+    /// the line numbers and the scanned content disagree about what this file is.
+    /// Recording a dependency derived from that disagreement could exclude a test
+    /// that should run, so nothing is recorded and the file falls back to selecting
+    /// every test covering it.
+    pub fn dependency_for(&self, covered_lines: &[u32]) -> Option<Vec<String>> {
+        let mut deps: HashSet<String> = HashSet::new();
+        deps.insert(self.shape_hash.clone());
+        for block in &self.blocks {
+            if !block.is_definition {
+                deps.insert(block.hash.clone());
+            }
+        }
+        for line in covered_lines {
+            let block = self
+                .blocks
+                .iter()
+                .find(|b| b.start_line <= *line && *line <= b.end_line)?;
+            deps.insert(block.hash.clone());
+        }
+        let mut deps: Vec<String> = deps.into_iter().collect();
+        deps.sort();
+        Some(deps)
+    }
+}
+
+/// Domain-separated so a block hash can never equal a shape hash by accident --
+/// they live in one set together, and a collision between the two would let a
+/// changed shape read as satisfied by some block.
+fn hash_with_tag(tag: &str, parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag.as_bytes());
+    hasher.update(&[0]);
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+#[derive(Clone, Copy)]
+struct StringState {
+    quote: char,
+    triple: bool,
+}
+
+/// Per-line facts the block splitter needs, produced by one left-to-right pass
+/// that understands just enough Python lexing to know what is code.
+struct LineState {
+    starts_in_string: bool,
+    starts_continued: bool,
+}
+
+/// True when this line is inert: blank, or a comment, and not the continuation of
+/// anything. Trailing runs of these are trimmed off a block, which is what makes
+/// appending a comment to the end of a file a no-op for every test in it.
+fn is_inert(line: &str, state: &LineState) -> bool {
+    if state.starts_in_string || state.starts_continued {
+        return false;
+    }
+    let trimmed = line.trim_start();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// The first identifier token, for classifying a block header.
+fn first_word(line: &str) -> (&str, &str) {
+    let rest = line.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (&rest[..end], &rest[end..])
+}
+
+fn is_definition_header(header: &str) -> bool {
+    let (word, rest) = first_word(header);
+    if word == "def" || word == "class" {
+        return true;
+    }
+    if word == "async" {
+        return first_word(rest).0 == "def";
+    }
+    false
+}
+
+/// Scans one line, updating the string/bracket/continuation state carried across
+/// lines. Returns `false` if the line is not something this scanner can classify,
+/// which taints the whole file.
+fn scan_line(
+    line: &str,
+    string_state: &mut Option<StringState>,
+    depth: &mut i32,
+    continued: &mut bool,
+) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut backslash_at_eol = false;
+
+    while i < chars.len() {
+        if let Some(state) = *string_state {
+            let c = chars[i];
+            if c == '\\' {
+                // A backslash escapes the next character even inside a raw string,
+                // as far as TOKENIZING goes -- `r"\""` is one string whose value
+                // keeps the backslash. Raw-ness therefore needs no tracking here.
+                if i + 1 >= chars.len() {
+                    backslash_at_eol = true;
+                }
+                i += 2;
+                continue;
+            }
+            if c == state.quote {
+                if state.triple {
+                    if chars.get(i + 1) == Some(&state.quote)
+                        && chars.get(i + 2) == Some(&state.quote)
+                    {
+                        *string_state = None;
+                        i += 3;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                *string_state = None;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        let c = chars[i];
+        match c {
+            // Everything after an unquoted `#` is a comment; no state can change.
+            '#' => break,
+            '(' | '[' | '{' => {
+                *depth += 1;
+                i += 1;
+            }
+            ')' | ']' | '}' => {
+                *depth -= 1;
+                if *depth < 0 {
+                    return false;
+                }
+                i += 1;
+            }
+            '\'' | '"' => {
+                let triple = chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c);
+                *string_state = Some(StringState { quote: c, triple });
+                i += if triple { 3 } else { 1 };
+            }
+            '\\' if i + 1 == chars.len() => {
+                backslash_at_eol = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    // A single-quoted string still open at end of line is a SyntaxError in real
+    // Python unless the line ended in a backslash. Treating it as a taint rather
+    // than guessing is one of the two nets under the construct this scanner does
+    // not model: a PEP 701 f-string nesting the same quote character it is
+    // delimited by (`f"{d["k"]}"`, legal from CPython 3.12). Such a line is
+    // mis-tokenized as string/code/string; when that leaves an odd number of
+    // quotes it lands here, when it exposes a bracket it lands on the depth check
+    // above or the EOF check in `analyze`, and when it balances out the wrong
+    // opinion is confined to one line inside a block whose boundaries are
+    // unaffected. See the `pep701` tests.
+    if let Some(state) = *string_state {
+        if !state.triple && !backslash_at_eol {
+            return false;
+        }
+    }
+    *continued = backslash_at_eol;
+    true
+}
+
+/// Splits Python source into top-level blocks. `None` means "this file cannot be
+/// confidently split", which callers must treat as having no block data at all.
+pub fn analyze(source: &[u8]) -> Option<FileBlocks> {
+    let text = std::str::from_utf8(source).ok()?;
+    // `\r\n` is normalised away here rather than being hashed, so a file's block
+    // hashes do not depend on which platform wrote it. The line CONTENT is
+    // otherwise untouched -- no trailing-whitespace stripping, no comment
+    // removal -- because inside a string literal every one of those is real
+    // content, and "probably inert" is not a standard this module gets to use.
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+
+    let mut states: Vec<LineState> = Vec::with_capacity(lines.len());
+    let mut string_state: Option<StringState> = None;
+    let mut depth: i32 = 0;
+    let mut continued = false;
+    for line in &lines {
+        states.push(LineState {
+            starts_in_string: string_state.is_some(),
+            starts_continued: depth > 0 || continued,
+        });
+        if !scan_line(line, &mut string_state, &mut depth, &mut continued) {
+            return None;
+        }
+    }
+    // An unclosed triple-quoted string or bracket at EOF means the file is not
+    // valid Python (or the scanner lost track); either way its blocks cannot be
+    // trusted.
+    if string_state.is_some() || depth != 0 {
+        return None;
+    }
+
+    let mut starts: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let state = &states[idx];
+        if state.starts_in_string || state.starts_continued {
+            continue;
+        }
+        if is_inert(line, state) {
+            continue;
+        }
+        if line.starts_with(|c: char| c.is_whitespace()) {
+            // An indented logical line that is not inside brackets or a string,
+            // before any top-level construct has opened one, cannot be classified.
+            if starts.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        starts.push(idx);
+    }
+
+    let mut blocks = Vec::with_capacity(starts.len());
+    let mut headers: Vec<&str> = Vec::with_capacity(starts.len());
+    for (n, &start) in starts.iter().enumerate() {
+        let raw_end = starts
+            .get(n + 1)
+            .map(|next| next - 1)
+            .unwrap_or(lines.len() - 1);
+        let mut end = raw_end;
+        while end > start && is_inert(lines[end], &states[end]) {
+            end -= 1;
+        }
+        let body: Vec<&str> = lines[start..=end].to_vec();
+        blocks.push(Block {
+            start_line: (start + 1) as u32,
+            end_line: (end + 1) as u32,
+            hash: hash_with_tag("block", &body),
+            is_definition: is_definition_header(lines[start]),
+        });
+        headers.push(lines[start]);
+    }
+
+    Some(FileBlocks {
+        shape_hash: hash_with_tag("shape", &headers),
+        blocks,
+    })
+}
+
+/// Whether a path is one this module can say anything about at all. Everything
+/// else -- a `.txt` fixture, a `.json` config, a compiled asset -- has no block
+/// structure, gets no block data, and therefore keeps selecting every test that
+/// covers it, exactly as before.
+pub fn is_python_path(path: &str) -> bool {
+    path.ends_with(".py")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocks_of(src: &str) -> FileBlocks {
+        analyze(src.as_bytes()).expect("source must be scannable")
+    }
+
+    fn hashes(src: &str) -> Vec<String> {
+        blocks_of(src)
+            .blocks
+            .iter()
+            .map(|b| b.hash.clone())
+            .collect()
+    }
+
+    const TWO_FUNCS: &str =
+        "import os\n\n\ndef add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n";
+
+    #[test]
+    fn a_file_splits_into_one_block_per_top_level_construct() {
+        let fb = blocks_of(TWO_FUNCS);
+        assert_eq!(fb.blocks.len(), 3);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 1));
+        assert!(!fb.blocks[0].is_definition, "an import is module-level");
+        assert_eq!((fb.blocks[1].start_line, fb.blocks[1].end_line), (4, 5));
+        assert!(fb.blocks[1].is_definition);
+        // Trailing blank lines are trimmed, so the block ends at its last real line.
+        assert_eq!((fb.blocks[2].start_line, fb.blocks[2].end_line), (8, 9));
+    }
+
+    /// THE CASE THIS WHOLE FIX EXISTS FOR. Appending a comment changes the file's
+    /// bytes and nothing else -- no block's hash and not the shape.
+    #[test]
+    fn appending_a_trailing_comment_changes_no_block_and_not_the_shape() {
+        let before = blocks_of(TWO_FUNCS);
+        let after = blocks_of(&format!("{TWO_FUNCS}\n# nitro-bench-touch-7\n"));
+
+        assert_eq!(
+            hashes(TWO_FUNCS),
+            hashes(&format!("{TWO_FUNCS}\n# nitro-bench-touch-7\n"))
+        );
+        assert_eq!(before.shape_hash, after.shape_hash);
+    }
+
+    /// THE UNSOUNDNESS A LINE-SET COMPARISON HAS AND THIS DOES NOT: inserting a
+    /// statement into a function leaves every previously-executed line present,
+    /// but must still register as a change to that function.
+    #[test]
+    fn inserting_a_statement_into_a_function_changes_that_functions_block() {
+        let edited = TWO_FUNCS.replace("    return a + b", "    print(\"boom\")\n    return a + b");
+        let before = hashes(TWO_FUNCS);
+        let after = hashes(&edited);
+        assert_ne!(before[1], after[1], "the edited function must change");
+        assert_eq!(before[2], after[2], "the untouched function must not");
+        assert_eq!(before[0], after[0], "nor the untouched import");
+    }
+
+    /// Content identity, not position: moving a function down the file leaves its
+    /// hash alone (only the shape changes, because the header order did).
+    #[test]
+    fn moving_a_block_keeps_its_hash_and_only_changes_the_shape() {
+        let reordered = "import os\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef add(a, b):\n    return a + b\n";
+        let before = blocks_of(TWO_FUNCS);
+        let after = blocks_of(reordered);
+        let before_set: HashSet<String> = before.blocks.iter().map(|b| b.hash.clone()).collect();
+        let after_set: HashSet<String> = after.blocks.iter().map(|b| b.hash.clone()).collect();
+        assert_eq!(before_set, after_set);
+        assert_ne!(before.shape_hash, after.shape_hash);
+    }
+
+    /// A new top-level definition leaves every existing hash present, so only the
+    /// shape can catch it -- and it must, because the new `def add` shadows the
+    /// old one for every caller below it.
+    #[test]
+    fn adding_a_shadowing_definition_changes_the_shape() {
+        let shadowed = format!("{TWO_FUNCS}\n\ndef add(a, b):\n    return 0\n");
+        let before = blocks_of(TWO_FUNCS);
+        let after = blocks_of(&shadowed);
+        for hash in &before.blocks {
+            assert!(
+                after.blocks.iter().any(|b| b.hash == hash.hash),
+                "every old block is still present, which is why the shape is needed"
+            );
+        }
+        assert_ne!(before.shape_hash, after.shape_hash);
+    }
+
+    /// Two byte-identical module-level statements: `x += 1` twice does something
+    /// different from `x += 1` once, but a SET of block hashes cannot tell them
+    /// apart. The shape hash walks the headers in order, so it can.
+    #[test]
+    fn deleting_one_of_two_identical_module_level_statements_changes_the_shape() {
+        let twice = "x = 0\nx += 1\nx += 1\n";
+        let once = "x = 0\nx += 1\n";
+        let before = blocks_of(twice);
+        let after = blocks_of(once);
+        let after_set = after.available_hashes();
+        assert!(
+            before.blocks.iter().all(|b| after_set.contains(&b.hash)),
+            "the surviving duplicate keeps every block hash present"
+        );
+        assert!(
+            !after_set.contains(&before.shape_hash),
+            "so the shape hash is what makes the deletion visible"
+        );
+    }
+
+    #[test]
+    fn a_class_and_its_methods_are_one_block() {
+        let src = "class Foo:\n    X = 1\n\n    def m(self):\n        return self.X\n\n\ndef free():\n    return 2\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 5));
+        assert!(fb.blocks[0].is_definition);
+    }
+
+    #[test]
+    fn a_decorator_is_module_level_so_every_covering_test_depends_on_it() {
+        let src = "@register\ndef handler():\n    return 1\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+        assert!(
+            !fb.blocks[0].is_definition,
+            "the decorator line runs at import"
+        );
+        assert!(fb.blocks[1].is_definition);
+    }
+
+    #[test]
+    fn async_def_is_a_definition_but_a_lookalike_identifier_is_not() {
+        assert!(is_definition_header("async def go():"));
+        assert!(is_definition_header("def go():"));
+        assert!(is_definition_header("class Go:"));
+        assert!(!is_definition_header("defaults = 1"));
+        assert!(!is_definition_header("classifier = 1"));
+        assert!(!is_definition_header("asyncio.run(main())"));
+    }
+
+    // --- the scanner's adversarial cases: everything that could split a block in
+    // the wrong place, which is the one way this module can cause a test to be
+    // silently skipped ---
+
+    /// Arguments at column 0 inside a call are legal Python and are NOT top-level
+    /// constructs. Splitting there would put a statement's own arguments in a
+    /// different block from the statement, so editing an argument would leave the
+    /// block a test recorded untouched.
+    #[test]
+    fn column_zero_lines_inside_brackets_do_not_start_a_block() {
+        let src = "result = call(\narg1,\narg2,\n)\n\n\ndef f():\n    return result\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 4));
+
+        let edited = "result = call(\narg1,\narg9,\n)\n\n\ndef f():\n    return result\n";
+        assert_ne!(hashes(src)[0], hashes(edited)[0]);
+    }
+
+    /// A triple-quoted string can contain anything, including lines that look
+    /// exactly like top-level code or like comments. Neither may split a block or
+    /// be trimmed as inert.
+    #[test]
+    fn column_zero_lines_inside_a_triple_quoted_string_do_not_start_a_block() {
+        let src = "QUERY = \"\"\"\ndef not_really():\n# not a comment\n\"\"\"\n\n\ndef f():\n    return QUERY\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 4));
+
+        let edited = src.replace("# not a comment", "# edited text");
+        assert_ne!(
+            hashes(src)[0],
+            hashes(&edited)[0],
+            "text inside a string is content, not a comment"
+        )
+    }
+
+    #[test]
+    fn a_backslash_continuation_does_not_start_a_block() {
+        let src = "total = 1 + \\\n2 + \\\n3\n\n\ndef f():\n    return total\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 3));
+    }
+
+    #[test]
+    fn quotes_inside_comments_and_comment_marks_inside_strings_do_not_confuse_the_scanner() {
+        let src = "a = 1  # it's fine\nb = \"# not a comment\"\n\n\ndef f():\n    return a, b\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 3);
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_a_string_early() {
+        let src = "a = \"say \\\"hi\\\" now\"\nb = 2\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+    }
+
+    #[test]
+    fn a_raw_string_ending_in_an_escaped_quote_is_scanned_as_one_string() {
+        let src = "PATTERN = r\"\\\"\"\nb = 2\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 2);
+    }
+
+    #[test]
+    fn crlf_line_endings_produce_the_same_blocks_as_lf() {
+        let lf = "a = 1\n\n\ndef f():\n    return a\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(hashes(lf), hashes(&crlf));
+        assert_eq!(blocks_of(lf).shape_hash, blocks_of(&crlf).shape_hash);
+    }
+
+    #[test]
+    fn an_empty_file_has_no_blocks_and_is_not_a_taint() {
+        let fb = blocks_of("");
+        assert!(fb.blocks.is_empty());
+        // Nothing executable can live here, so there is nothing to depend on --
+        // but a covered line claiming otherwise must still taint.
+        assert!(fb.dependency_for(&[]).is_some());
+        assert!(fb.dependency_for(&[1]).is_none());
+    }
+
+    #[test]
+    fn a_comment_only_file_has_no_blocks() {
+        assert!(blocks_of("# just a note\n\n# and another\n")
+            .blocks
+            .is_empty());
+    }
+
+    // --- taints: everything the scanner refuses to guess about ---
+
+    #[test]
+    fn an_unterminated_triple_quoted_string_taints_the_file() {
+        assert!(analyze(b"QUERY = \"\"\"\nstill open\n").is_none());
+    }
+
+    #[test]
+    fn an_unterminated_single_quoted_string_taints_the_file() {
+        assert!(analyze(b"a = \"oops\nb = 2\n").is_none());
+    }
+
+    #[test]
+    fn unbalanced_brackets_taint_the_file() {
+        assert!(analyze(b"a = call(\nb = 2\n").is_none());
+        assert!(analyze(b"a = 1)\n").is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_taints_the_file() {
+        assert!(analyze(&[0xff, 0xfe, 0x00]).is_none());
+    }
+
+    #[test]
+    fn a_leading_indented_line_taints_the_file() {
+        assert!(analyze(b"    x = 1\n").is_none());
+    }
+
+    /// PEP 701 (CPython 3.12+) allows an f-string to nest the quote character it
+    /// is delimited by. This scanner does not model f-string replacement fields,
+    /// so it reads `f"{d["key"]}"` as string / code / string -- the wrong
+    /// tokenization. Verified here rather than assumed: it still lands somewhere
+    /// safe in every shape found.
+    ///
+    /// Balanced case: the mis-read closes every string it opens and leaves
+    /// bracket depth at zero, so the only consequence is a wrong opinion about a
+    /// region of ONE line, which is entirely inside the block that line belongs
+    /// to anyway. No block boundary moves, so nothing can be mis-attributed.
+    #[test]
+    fn a_balanced_pep701_f_string_is_mis_tokenized_without_moving_any_block_boundary() {
+        let fb = blocks_of("msg = f\"{d[\"key\"]}\"\n\n\ndef f():\n    return msg\n");
+        assert_eq!(fb.blocks.len(), 2);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 1));
+    }
+
+    /// Unbalanced case: the mis-read exposes a bracket or quote that real Python
+    /// has inside a string, and every way that can go ends in a taint -- which
+    /// selects every test covering the file. This is the direction that matters:
+    /// the scanner is never left confidently wrong about where a block ends.
+    #[test]
+    fn an_unbalanced_pep701_f_string_taints_rather_than_mis_splitting() {
+        // The nested `]` reads as a stray closing bracket at depth 0.
+        assert!(analyze(b"msg = f\"{d[\"]\"]}\"\n").is_none());
+        // An odd number of quotes leaves a single-quoted string open at EOL.
+        assert!(analyze(b"msg = f\"{d[\"key]}\"\n").is_none());
+    }
+
+    // --- dependency_for ---
+
+    #[test]
+    fn a_dependency_covers_the_blocks_touched_plus_every_module_level_block_and_the_shape() {
+        let fb = blocks_of(TWO_FUNCS);
+        // A test that only ever executed `add`.
+        let deps = fb.dependency_for(&[4, 5]).unwrap();
+        assert!(deps.contains(&fb.shape_hash));
+        assert!(
+            deps.contains(&fb.blocks[0].hash),
+            "the import runs at import time"
+        );
+        assert!(deps.contains(&fb.blocks[1].hash));
+        assert!(
+            !deps.contains(&fb.blocks[2].hash),
+            "a function this test never executed is not a dependency"
+        );
+    }
+
+    #[test]
+    fn a_dependency_is_satisfied_by_the_same_file_and_by_a_trailing_comment_edit() {
+        let fb = blocks_of(TWO_FUNCS);
+        let deps = fb.dependency_for(&[4, 5]).unwrap();
+        let touched = blocks_of(&format!("{TWO_FUNCS}\n# nitro-bench-touch-7\n"));
+        let available = touched.available_hashes();
+        assert!(deps.iter().all(|d| available.contains(d)));
+    }
+
+    #[test]
+    fn a_covered_line_outside_every_block_taints_the_record() {
+        let fb = blocks_of(TWO_FUNCS);
+        assert!(fb.dependency_for(&[999]).is_none());
+    }
+}

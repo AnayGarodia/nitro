@@ -352,7 +352,7 @@ class _CoverageCollectorPlugin:
             # node ID like `test_x.py::test_y[a-b]` is full of regex metacharacters
             # and would match the wrong tests, or none.
             data.set_query_context(nodeid)
-            touched = set()
+            touched = {}
             for measured_file in measured_files:
                 # With `source=` set, measured_files() includes every file coverage.py
                 # *discovered* under that source tree for reporting completeness -- not
@@ -362,9 +362,19 @@ class _CoverageCollectorPlugin:
                 # count files with at least one recorded line hit -- and `lines()`, unlike
                 # `measured_files()`, IS filtered by the query context set above, so this
                 # is what makes the attribution per-test.
-                if data.lines(measured_file):
-                    touched.add(measured_file)
-            self.coverage_by_test[nodeid] = sorted(_relativize(touched))
+                #
+                # The line numbers themselves are reported, not just the fact that the
+                # file was touched. They are what lets the daemon tell "this file
+                # changed" apart from "this file changed somewhere this test can reach"
+                # -- without them, appending a comment to a module re-runs every test
+                # that has ever executed a line in it. This is the same
+                # context-filtered `lines()` call that already decided membership, so
+                # it costs nothing extra and measures nothing new: only the result is
+                # kept in full instead of being reduced to a boolean.
+                lines = data.lines(measured_file)
+                if lines:
+                    touched[_relativize(measured_file)] = sorted(lines)
+            self.coverage_by_test[nodeid] = touched
 
     def pytest_runtest_logreport(self, report):
         self._current_reports.append(report)
@@ -607,13 +617,18 @@ def _check_single_id(test_id):
     return _INCONCLUSIVE
 
 
-def _relativize(paths):
+def _relativize(path):
+    """Project-relative when the file lives under the project directory, absolute
+    when it does not.
+
+    That split is load-bearing on the Rust side: the working-tree scan only ever
+    produces project-relative keys, so an absolute key can never match a scanned
+    file and a dependency on one can never be declared unchanged.
+    """
     cwd = os.getcwd()
-    for p in paths:
-        if p.startswith(cwd):
-            yield os.path.relpath(p, cwd)
-        else:
-            yield p
+    if path.startswith(cwd):
+        return os.path.relpath(path, cwd)
+    return path
 
 
 def _purge_project_modules():
