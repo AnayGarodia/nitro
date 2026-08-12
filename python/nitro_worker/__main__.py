@@ -237,17 +237,40 @@ class _CoverageCollectorPlugin:
         # be loud for the few targets that turn warnings into errors, so it is not an
         # adequate substitute for checking directly.
         #
-        # `_core` is private, hence the defensive getattr: if a future coverage.py
-        # renames it, this reads as "capability not confirmed" and fails loudly rather
-        # than assuming the best. Failing the run is the safe direction -- a hard error
-        # surfaces to the user, whereas under-attributed coverage silently skips tests.
+        # This aborts on POSITIVE identification of a context-incapable core, never on
+        # mere absence of proof, and the difference is not pedantic -- nitro is
+        # pip-installed into the TARGET repo's environment and spawned as plain
+        # `python3 -m nitro_worker`, so the coverage.py version here is whatever that
+        # repo pinned, not one nitro chooses. Both attributes consulted below are
+        # relatively recent private internals: `Coverage._core` does not exist at all in
+        # early 7.x, and `Core.supports_dynamic_contexts` is newer still (absent as late
+        # as 7.10). Treating "attribute missing" as failure would hard-abort every run
+        # against those versions -- a total outage on environments whose only core is
+        # CTracer, which supports contexts perfectly well. Aborting on absence trades a
+        # silent wrong answer for a loud wrong answer, not for a right one.
+        #
+        # Two independent danger signals, because they cover different eras:
+        #   - `supports_dynamic_contexts is False` -- the explicit capability flag, on
+        #     versions new enough to publish one.
+        #   - a tracer class identifying as SysMonitor -- catches the older window where
+        #     the sysmon core already existed and could be selected via the
+        #     `COVERAGE_CORE` env var, but neither the capability flag nor the
+        #     `config.core` setting used above to override it did. Without this second
+        #     check a target on, say, coverage 7.5 exporting `COVERAGE_CORE=sysmon`
+        #     would silently under-attribute exactly as described above.
+        #
+        # If coverage.py ever renames these internals AND adds another context-incapable
+        # core, this check goes quiet. That residual risk is carried by
+        # `test_worker_attributes_a_shared_helper_to_every_test_that_uses_it`, which
+        # asserts the actual end-to-end property rather than any internal's name.
         core = getattr(cov, "_core", None)
-        if core is None or not getattr(core, "supports_dynamic_contexts", False):
+        tracer_name = getattr(getattr(core, "tracer_class", None), "__name__", "")
+        if getattr(core, "supports_dynamic_contexts", None) is False or "sysmon" in tracer_name.lower():
             self.core_error = (
                 "nitro cannot collect per-test coverage: coverage.py selected a tracer "
-                f"core that does not support dynamic contexts ({core!r}). Per-test "
-                "attribution would be silently incomplete, which can cause tests to be "
-                "skipped, so this run was aborted instead."
+                f"core that does not support dynamic contexts ({tracer_name or core!r}). "
+                "Per-test attribution would be silently incomplete, which can cause "
+                "tests to be skipped, so this run was aborted instead."
             )
             raise RuntimeError(self.core_error)
 

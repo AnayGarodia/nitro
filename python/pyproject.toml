@@ -2,7 +2,14 @@
 name = "nitro-worker"
 version = "0.1.0"
 requires-python = ">=3.9"
-dependencies = ["pytest>=7", "coverage>=7"]
+# coverage>=7.9 is a hard floor, not caution. Per-test attribution is collected with
+# coverage.py dynamic contexts, and on CPython >= 3.14 coverage.py defaults to
+# core=sysmon, which cannot record them (it reports the first test to touch a line and
+# nothing after). The worker overrides that with `cov.config.core = "ctrace"`, and the
+# `core` config setting only exists from 7.9.0 -- verified by installing 7.5/7.6/7.8/7.9
+# and checking `hasattr(Coverage().config, "core")`. Below 7.9 that assignment is
+# silently ignored, so the override would not take.
+dependencies = ["pytest>=7", "coverage>=7.9"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
