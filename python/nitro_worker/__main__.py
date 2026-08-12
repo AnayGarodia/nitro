@@ -132,57 +132,75 @@ class _CoverageCollectorPlugin:
         )
 
 
-class _CollectOnlyPlugin:
-    """A minimal pytest plugin used only for a whole-suite `--collect-only` pass
-    (no explicit test IDs) -- captures exactly which node IDs pytest actually
-    collected, via the same hook pytest itself uses to build its run list, so
-    the daemon never has to parse pytest's human-readable error text (not a
-    stable API across pytest versions) to find out which IDs are real.
+class _SingleIdCollectPlugin:
+    """Used only by `_check_single_id`'s solo `--collect-only` call for exactly one
+    test ID at a time. Tracks two independent signals via pytest's own hooks --
+    never by parsing pytest's human-readable error text, which is not a stable API
+    across versions:
+
+    1. `pytest_collection_modifyitems` -- did the requested ID actually get
+       collected?
+    2. `pytest_collectreport` -- did any collection genuinely FAIL (as opposed to
+       simply "no node matched this ID")? This second signal is load-bearing, not
+       redundant: pytest gives BOTH "this ID doesn't exist" and "this ID exists but
+       its own module has a real collection error (e.g. a genuine SyntaxError)" the
+       *same* exit code -- a UsageError, exit 4 -- confirmed empirically (see the
+       fix report). `pytest_collectreport` is the hook pytest fires for every
+       collection attempt, including failed ones, and only fires with
+       `report.failed = True` when something genuinely broke during collection --
+       never for "this specific ID just doesn't resolve to anything." That is the
+       actual, structural signal that distinguishes "confirmed stale, safe to
+       prune" from "a real, different problem, must stay a hard error" -- exit code
+       alone cannot make that distinction.
     """
 
     def __init__(self):
         self.ids = []
+        self.collection_error = False
 
     def pytest_collection_modifyitems(self, items):
         self.ids = [item.nodeid for item in items]
 
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.collection_error = True
 
-def _collect_all_node_ids():
-    """Runs a full collection pass and returns `(exit_code, collected_ids)`. Used
-    only on the stale-ID recovery path, triggered by a *selective* run
-    (`Some(ids)`) that failed -- collecting the whole suite can only fail from
-    something like a genuine SyntaxError in a file under test, never from "a
-    specific ID doesn't exist," since no specific test ID is being requested
-    here. That's what makes this a reliable signal for "is the original
-    failure explained by stale IDs, or is it a real, different problem."
 
-    Passes the project's own root (`os.getcwd()`, since the worker always runs
-    with CWD = the project directory) as an explicit path argument, rather
-    than calling `pytest.main(["--collect-only", ...])` with no path at all.
-    This is load-bearing, not cosmetic -- confirmed empirically (see the fix
-    report) against a real fixture with `testpaths = subdir` set in
-    `pytest.ini`: a BARE `pytest --collect-only` (no path argument) applies
-    `testpaths` and silently omits any real, valid, currently-passing test
-    that lives outside it, while still exiting 0 -- indistinguishable from "a
-    complete, trustworthy collection" by exit code alone. An explicit node ID
-    for that same outside-`testpaths` test resolves and runs completely fine
-    on its own (per pytest's own documented semantics: `testpaths` only
-    restricts *implicit* discovery, when no specific directories, files, or
-    test IDs are given). Passing the project root as an explicit path argument
-    here makes this collect-only pass use that same "explicit target given"
-    discovery mode pytest already uses for real selective runs, so `testpaths`
-    gets bypassed exactly the way a real selective run's explicit IDs bypass
-    it -- confirmed empirically to make the outside-`testpaths` test reappear
-    in the collected set. Confirmed this does NOT reintroduce the earlier
-    `python_files`-glob-mismatch problem: passing an explicit path does not
-    make pytest ignore `python_files` (only `testpaths`), so a file that
-    doesn't match the discovery glob still isn't found and the exit code stays
-    5 in that case, correctly still refusing to be trusted below.
+def _check_single_id(test_id):
+    """Checks whether exactly one test ID resolves, via its own solo
+    `--collect-only` call naming that ID directly as an explicit target -- the
+    general fix for a whole class of "whole-suite discovery can be narrower than
+    explicit-ID resolution" bugs found empirically while developing this fix (see
+    the fix report): pytest's `python_files`, `testpaths`, `norecursedirs`, and
+    `collect_ignore`/`collect_ignore_glob` all restrict only *implicit*,
+    no-target-given directory walks -- none of them apply once a specific target
+    (a file, directory, or exact node ID) is named directly, which is exactly what
+    a real selective run's explicit IDs already do. An earlier version of this
+    recovery path ran one whole-suite, no-explicit-IDs `--collect-only` pass and
+    diffed the requested IDs against what it found; that approach was falsified in
+    round after round of adversarial review -- first `python_files`, then
+    `testpaths`, then `norecursedirs`/`collect_ignore` all turned out to make a
+    whole-suite pass silently omit some real, valid, currently-passing test.
+    Checking one ID at a time, each as its own explicit target, is structurally
+    immune to the entire class: it never performs a directory walk that any of
+    those options (current or future) could prune, so it can't be fooled by
+    whichever one a project happens to set.
+
+    Returns `(resolved, collection_error)`:
+    - `resolved=True` -- the ID was found and collected: confirmed VALID.
+    - `resolved=False, collection_error=False` -- pytest's "not found"/"found no
+      collectors" UsageError fired for this ID with no other collection failure
+      alongside it: confirmed STALE (safe to prune).
+    - `resolved=False, collection_error=True` -- something else genuinely broke
+      while attempting to collect this ID (e.g. a real SyntaxError in a file it,
+      or a module it needs, would import): NOT confirmed stale, must not be
+      pruned.
     """
     _purge_project_modules()
-    plugin = _CollectOnlyPlugin()
-    exit_code = pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", os.getcwd()], plugins=[plugin])
-    return int(exit_code), plugin.ids
+    plugin = _SingleIdCollectPlugin()
+    pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", test_id], plugins=[plugin])
+    resolved = test_id in plugin.ids
+    return resolved, plugin.collection_error
 
 
 def _relativize(paths):
@@ -276,86 +294,93 @@ def _run_tests(test_ids):
         # (e.g. a genuine SyntaxError in a file under test) that must remain a
         # hard error exactly as before.
         #
-        # Deliberately does NOT parse pytest's human-readable error text (e.g.
-        # "not found: ..." / "found no collectors for ...") -- that's not a
-        # stable API and could silently break across pytest versions. Instead:
-        # run a full, unfiltered `--collect-only` pass (no explicit IDs) and
-        # see which of the originally-requested IDs are actually in the real,
-        # current collected set. See `_collect_all_node_ids`'s docstring for
-        # why that pass itself failing (2/3/4) means "not a stale-ID problem,
-        # something else is genuinely broken" and must fall through to the
-        # unchanged hard-error path below.
-        #
-        # Only a *successful, item-yielding* collection (exit code 0) is
-        # trusted. NO_TESTS_COLLECTED (exit 5) -- the whole-suite walk finding
-        # literally zero items -- is deliberately NOT treated as "confirmed
-        # empty" here, even though it's excluded from the *error* check
-        # elsewhere in this file for a normal run. Confirmed empirically why
-        # this distinction matters: a project file that doesn't match
-        # pytest's default `python_files` discovery glob (e.g. `mod.py`
-        # instead of `test_mod.py`) makes a whole-suite `--collect-only` find
-        # zero items (exit 5) even though an explicit node ID pointing at a
-        # real, currently-passing test in that same file (`mod.py::test_ok`)
-        # resolves and runs completely fine on its own -- explicit node IDs
-        # bypass the discovery glob, whole-suite discovery does not. Trusting
-        # exit 5 here would have reported that genuinely-real, still-running
-        # test as "missing" and pruned it -- exactly the silent
-        # under-selection this whole recovery path exists to prevent, not
-        # produce. The graph only ever learns an ID via pytest's own
-        # discovery in the first place (a full run or a prior successful
-        # selective run), so under a *stable* discovery config this can't
-        # happen -- but discovery config (`testpaths`/`python_files`/rootdir
-        # inference) can itself change between commits in a repo's real
-        # history, and an empty collected set gives no way to tell "config
-        # drift" apart from "everything really is gone." That is exactly the
-        # brief's "uncertain" case: fail loud, don't guess.
-        collect_exit_code, collected_ids = _collect_all_node_ids()
-        if collect_exit_code == 0:
-            collected = set(collected_ids)
-            requested = list(test_ids)
-            missing = sorted(t for t in requested if t not in collected)
-            if missing:
-                valid_ids = [t for t in requested if t in collected]
-                if not valid_ids:
-                    # every requested ID was stale -- nothing left to run, and
-                    # that's not an error condition (mirrors the explicit
-                    # `Some([])` "run nothing" case above).
-                    return {"results": [], "coverage": {}, "error": None, "missing_test_ids": missing}
+        # Checks each originally-requested ID individually via its own solo
+        # `--collect-only` call (`_check_single_id`) rather than one
+        # whole-suite pass diffed against the request. See `_check_single_id`'s
+        # docstring for why: a whole-suite pass (an earlier version of this
+        # function) can itself be narrower than what a specific explicit ID
+        # resolves to, for any of several independent pytest discovery-config
+        # reasons (`python_files`, `testpaths`, `norecursedirs`,
+        # `collect_ignore`/`collect_ignore_glob` were each found, empirically,
+        # to cause exactly this) -- checking one ID at a time as its own
+        # explicit target is structurally immune to all of them at once,
+        # rather than needing a special case matched to each. Also never parses
+        # pytest's human-readable error text (e.g. "not found: ..." / "found no
+        # collectors for ...") -- not a stable API across pytest versions.
+        valid_ids = []
+        stale_ids = []
+        broken_ids = []
+        for requested_id in test_ids:
+            resolved, collection_error = _check_single_id(requested_id)
+            if resolved:
+                valid_ids.append(requested_id)
+            elif collection_error:
+                # This specific ID's own solo check hit a real, different
+                # collection problem (e.g. a genuine SyntaxError in a file it
+                # needs to import) -- NOT confirmed stale. Uncertain, not
+                # gone: must not be pruned.
+                broken_ids.append(requested_id)
+            else:
+                stale_ids.append(requested_id)
 
-                _purge_project_modules()
-                retry_plugin = _CoverageCollectorPlugin()
-                retry_args = ["-p", "no:terminalreporter"] + valid_ids
-                retry_exit_code = pytest.main(retry_args, plugins=[retry_plugin])
-                retry_error = None
-                if int(retry_exit_code) in (2, 3, 4):
-                    # The still-valid IDs hit a real, different problem on
-                    # retry (e.g. a SyntaxError elsewhere in the project that
-                    # the original batch's stale ID happened to mask). This is
-                    # NOT the self-healable case -- surface it as a hard error
-                    # same as always, but still report the confirmed-stale IDs
-                    # so the caller can prune those regardless; they were
-                    # genuinely confirmed absent from a real, successful
-                    # whole-suite collection above, independent of this retry
-                    # failing.
-                    retry_error = (
-                        f"pytest exited with code {int(retry_exit_code)} on retry "
-                        f"after pruning {len(missing)} stale test ID(s) that no "
-                        "longer exist -- a different problem remains"
-                    )
-                return {
-                    "results": retry_plugin.results,
-                    "coverage": retry_plugin.coverage_by_test,
-                    "error": retry_error,
-                    "missing_test_ids": missing,
-                }
-            # missing is empty: every requested ID does still exist in the real,
-            # current collected set, so the original failure is a real,
-            # different problem (e.g. a genuine SyntaxError) -- fall through to
-            # the unchanged hard-error path below rather than swallowing it.
-        # collect_exit_code != 0 (2/3/4 the collect-only pass itself failed, or
-        # 5 it found nothing at all): the collected set can't be trusted
-        # either way -- fall through to the unchanged hard-error path below
-        # rather than guessing.
+        if stale_ids and not broken_ids:
+            # Every requested ID is either confirmed valid or confirmed
+            # stale -- the clean self-healable case.
+            if not valid_ids:
+                # every requested ID was stale -- nothing left to run, and
+                # that's not an error condition (mirrors the explicit
+                # `Some([])` "run nothing" case above).
+                return {"results": [], "coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
+
+            _purge_project_modules()
+            retry_plugin = _CoverageCollectorPlugin()
+            retry_args = ["-p", "no:terminalreporter"] + valid_ids
+            retry_exit_code = pytest.main(retry_args, plugins=[retry_plugin])
+            retry_error = None
+            if int(retry_exit_code) in (2, 3, 4):
+                # The still-valid IDs hit a real, different problem on retry
+                # (rare: each was individually confirmed collectible on its
+                # own moments ago, so this would mean something changed, or a
+                # batch-level interaction the individual checks couldn't see).
+                # This is NOT the self-healable case -- surface it as a hard
+                # error same as always, but still report the confirmed-stale
+                # IDs so the caller can prune those regardless; they were
+                # genuinely confirmed absent via their own isolated checks,
+                # independent of this retry failing.
+                retry_error = (
+                    f"pytest exited with code {int(retry_exit_code)} on retry "
+                    f"after pruning {len(stale_ids)} stale test ID(s) that no "
+                    "longer exist -- a different problem remains"
+                )
+            return {
+                "results": retry_plugin.results,
+                "coverage": retry_plugin.coverage_by_test,
+                "error": retry_error,
+                "missing_test_ids": sorted(stale_ids),
+            }
+        elif stale_ids and broken_ids:
+            # Some IDs are confirmed stale (safe to prune), but at least one
+            # OTHER id hit a genuine, different collection problem on its own
+            # solo check. This is NOT the clean self-healable case: a real,
+            # unresolved problem remains, so this must still surface as a
+            # hard error, unchanged -- but the confirmed-stale IDs were
+            # established via their own completely independent, isolated
+            # checks, so it's still safe (and correct) to prune those
+            # regardless of the unrelated broken one.
+            return {
+                "results": plugin.results,
+                "coverage": plugin.coverage_by_test,
+                "error": (
+                    f"pytest exited with code {int(exit_code)} without completing a normal "
+                    "run -- collection likely failed (e.g. a SyntaxError in a file under "
+                    "test, or a requested test ID that no longer exists)"
+                ),
+                "missing_test_ids": sorted(stale_ids),
+            }
+        # No stale IDs found at all -- every requested ID is either genuinely
+        # valid or genuinely broken. Nothing here is confirmed stale, so this
+        # isn't the self-healable case at all: fall through to the unchanged
+        # hard-error path below rather than swallowing a real problem.
 
     error = None
     if int(exit_code) in (2, 3, 4):

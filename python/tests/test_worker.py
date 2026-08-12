@@ -419,10 +419,10 @@ def test_worker_self_heals_when_a_requested_id_no_longer_exists(tmp_path: Path):
     *entire* batch, not just the missing one -- so without recovery, a single
     stale ID would permanently break every future selective run that includes
     it. The worker must self-heal: detect that the failure is fully explained
-    by IDs that genuinely no longer exist (via a real whole-suite
-    `--collect-only` pass, not by parsing pytest's error text), retry with only
-    the still-valid IDs, and report back exactly which IDs were confirmed gone
-    so the caller can prune them durably.
+    by IDs that genuinely no longer exist (via a real, solo `--collect-only`
+    check per originally-requested ID, not by parsing pytest's error text),
+    retry with only the still-valid IDs, and report back exactly which IDs
+    were confirmed gone so the caller can prune them durably.
     """
     project = tmp_path / "proj"
     project.mkdir()
@@ -481,14 +481,16 @@ def test_worker_reports_no_results_and_no_error_when_every_requested_id_is_stale
 
 
 def test_worker_does_not_treat_a_syntax_error_as_stale_ids(tmp_path: Path):
-    """The adversarial case the stale-ID recovery path must get right: a
-    requested ID fails not because it's gone, but because a real SyntaxError in
-    a file under test blocks collection entirely. The whole-suite
-    `--collect-only` recovery pass must ALSO fail in this case (nothing can be
-    collected at all), which must be read as "this is not a stale-ID problem,
-    something else is genuinely broken" -- falling through to the unchanged
-    hard error, not silently swallowing a real bug in the project under test as
-    if it were just a deleted test.
+    """The single-ID version of the adversarial case the stale-ID recovery path
+    must get right: the one and only requested ID fails not because it's gone,
+    but because a real SyntaxError in a file it imports blocks collection
+    entirely. Its own solo `_check_single_id` check must be classified as
+    "broken" (via the `pytest_collectreport` `report.failed` signal -- see
+    `_check_single_id`'s docstring for why exit code alone can't tell "genuinely
+    stale" and "exists but its own collection genuinely errors" apart), not
+    "stale" -- falling through to the unchanged hard error, not silently
+    swallowing a real bug in the project under test as if it were just a
+    deleted test.
     """
     project = tmp_path / "proj"
     project.mkdir()
@@ -512,21 +514,25 @@ def test_worker_does_not_treat_a_syntax_error_as_stale_ids(tmp_path: Path):
     assert response["missing_test_ids"] == [], "a real SyntaxError must never be reported as a pruneable stale ID"
 
 
-def test_worker_does_not_prune_an_id_when_whole_suite_collection_finds_nothing_at_all(tmp_path: Path):
-    """The adversarial case found while hand-tracing the recovery path: a whole-suite
-    `--collect-only` pass returning NO_TESTS_COLLECTED (exit code 5, zero items found)
-    must NOT be trusted as "every requested ID is confirmed gone," even though a normal
-    run treats exit 5 as a legitimate non-error (see the `error` check below in
-    `_run_tests`). `mod.py` deliberately does not match pytest's default `python_files`
-    discovery glob (`test_*.py` / `*_test.py`), so a whole-suite, no-explicit-IDs
-    collection pass finds zero items -- even though `mod.py::test_ok` is a real,
-    directly-resolvable, currently-passing test (explicit node IDs bypass the discovery
-    glob; whole-suite discovery does not). Confirmed empirically: without this
-    exit-code-0-only guard, `test_ok` was reported as "missing" and would have been
-    pruned from the graph -- a genuine, real test silently dropped from future
-    selection, exactly the failure mode the safety invariant exists to prevent. An
-    empty collected set must be treated as "uncertain," not as "confirmed empty":
-    fail loud, don't guess.
+def test_worker_self_heals_when_a_valid_id_would_have_confused_whole_suite_discovery(tmp_path: Path):
+    """History of this exact test, kept in the docstring because it matters for
+    understanding the design: an EARLIER version of the recovery path ran one
+    whole-suite, no-explicit-IDs `--collect-only` pass and diffed the request
+    against it. `mod.py` deliberately does not match pytest's default `python_files`
+    discovery glob (`test_*.py` / `*_test.py`), so that whole-suite pass found ZERO
+    items (`NO_TESTS_COLLECTED`, exit 5) even though `mod.py::test_ok` is a real,
+    directly-resolvable, currently-passing test (explicit node IDs bypass the
+    discovery glob; whole-suite discovery does not). That earlier design had to
+    special-case exit 5 as "uncertain, don't trust it" to avoid pruning `test_ok` --
+    the price of that conservatism was refusing to self-heal at all in this exact
+    scenario. The CURRENT design (`_check_single_id`, one solo `--collect-only`
+    call per originally-requested ID, each ID as its own explicit target) doesn't
+    have this ambiguity in the first place: `mod.py::test_ok`'s own solo check
+    resolves it directly (bypassing the glob just like a real selective run would),
+    so it's confirmed valid with actual positive evidence, not just "not proven
+    stale." This test locks in that the newer, more general mechanism strictly
+    improves on the old one here: this case now correctly self-heals instead of
+    conservatively refusing to.
     """
     project = tmp_path / "proj"
     project.mkdir()
@@ -541,26 +547,168 @@ def test_worker_does_not_prune_an_id_when_whole_suite_collection_finds_nothing_a
 
     response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["mod.py::test_ok", "mod.py::test_never_existed"]})
 
-    assert response["error"] is not None, "an empty (NO_TESTS_COLLECTED) whole-suite collection must not confirm anything is stale"
-    assert response["missing_test_ids"] == [], "a real, directly-resolvable test must never be pruned off an uncertain collection result"
+    assert response["error"] is None, f"mod.py::test_ok is confirmed valid via its own solo check, this should self-heal: {response}"
+    assert response["missing_test_ids"] == ["mod.py::test_never_existed"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "mod.py::test_ok"
+    assert response["results"][0]["passed"] is True
+
+
+def test_worker_does_not_prune_an_id_whose_own_collection_genuinely_errors(tmp_path: Path):
+    """The adversarial case the per-ID recovery path must get right, and the reason
+    `_check_single_id` cannot rely on exit code alone: confirmed empirically (see the
+    fix report) that pytest gives BOTH "this ID genuinely doesn't exist" and "this ID
+    exists but its own module has a real collection error" the exact same exit code
+    (a UsageError, exit 4) on a solo `--collect-only` check. `bad.py` has a real
+    SyntaxError; `bad.py::test_broken_target` genuinely exists as a name in that file
+    but can never be collected because the file can't even be imported. Its solo
+    check must be classified as "broken" (via the `pytest_collectreport`
+    `report.failed` signal), not "stale" -- must NOT be pruned, and must keep the
+    whole batch a hard error, even though a DIFFERENT id in the same batch really is
+    stale and gets confirmed pruneable regardless (independent, isolated checks).
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_good.py").write_text(
+        textwrap.dedent(
+            """
+            def test_ok():
+                assert True
+            """
+        )
+    )
+    (project / "test_broken.py").write_text("def test_broken_target():\n    assert True\n// syntax error\n")
+
+    response = _run_worker(
+        project,
+        {
+            "cmd": "run_tests",
+            "test_ids": [
+                "test_good.py::test_ok",
+                "test_good.py::test_never_existed",
+                "test_broken.py::test_broken_target",
+            ],
+        },
+    )
+
+    assert response["error"] is not None, "a genuinely broken (unresolvable-due-to-SyntaxError) ID must keep this a hard error"
+    assert response["missing_test_ids"] == ["test_good.py::test_never_existed"], (
+        f"the OTHER, genuinely stale ID must still be confirmed and pruned, independent of the broken one: {response}"
+    )
+
+
+def test_worker_self_heals_even_with_an_unrelated_syntax_error_elsewhere_in_the_project(tmp_path: Path):
+    """A real improvement over the earlier whole-suite-pass design, confirmed
+    empirically and worth locking in with its own test: a genuine SyntaxError in a
+    file that is NOT among the requested IDs must no longer block self-healing at
+    all. The earlier design's whole-suite collect-only pass would import every file
+    in the project to build its collected set, so an unrelated SyntaxError anywhere
+    made that whole pass fail and forced a hard error even for IDs that had nothing
+    to do with it. Per-ID checking only ever imports what's needed to resolve the
+    ONE id being checked, so `test_good.py::test_ok` and
+    `test_good.py::test_never_existed` here are checked in complete isolation from
+    `test_broken.py`'s unrelated SyntaxError and self-heal cleanly.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_good.py").write_text(
+        textwrap.dedent(
+            """
+            def test_ok():
+                assert True
+            """
+        )
+    )
+    (project / "test_broken.py").write_text("def test_x():\n    assert True\n// syntax error\n")
+
+    response = _run_worker(
+        project, {"cmd": "run_tests", "test_ids": ["test_good.py::test_ok", "test_good.py::test_never_existed"]}
+    )
+
+    assert response["error"] is None, f"an unrelated SyntaxError elsewhere must not block self-healing: {response}"
+    assert response["missing_test_ids"] == ["test_good.py::test_never_existed"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "test_good.py::test_ok"
+    assert response["results"][0]["passed"] is True
+
+
+def test_worker_self_heals_when_a_valid_id_is_hidden_by_norecursedirs(tmp_path: Path):
+    """Same failure class as `testpaths`, found via a further round of adversarial
+    review: `norecursedirs` also only restricts *implicit* directory-walk discovery.
+    A whole-suite pass would silently omit `hidden/test_inside.py::test_inside`
+    while still exiting 0 (other tests are found); its own solo `--collect-only`
+    check, with the ID as an explicit target, bypasses `norecursedirs` and resolves
+    it directly.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pytest.ini").write_text("[pytest]\nnorecursedirs = hidden\n")
+    hidden = project / "hidden"
+    hidden.mkdir()
+    (hidden / "test_inside.py").write_text(
+        textwrap.dedent(
+            """
+            def test_inside():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project, {"cmd": "run_tests", "test_ids": ["hidden/test_inside.py::test_inside", "hidden/test_inside.py::test_gone"]}
+    )
+
+    assert response["error"] is None, f"a valid norecursedirs-hidden ID plus one genuinely stale ID should self-heal: {response}"
+    assert response["missing_test_ids"] == ["hidden/test_inside.py::test_gone"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "hidden/test_inside.py::test_inside"
+    assert response["results"][0]["passed"] is True
+
+
+def test_worker_self_heals_when_a_valid_id_is_hidden_by_collect_ignore_glob(tmp_path: Path):
+    """Same failure class again, via `conftest.py`'s `collect_ignore_glob` this
+    time (a third, independent pytest discovery-config option found to cause it) --
+    confirming the per-ID mechanism handles this uniformly too, not via yet another
+    special case.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text('collect_ignore_glob = ["hidden2/*"]\n')
+    hidden2 = project / "hidden2"
+    hidden2.mkdir()
+    (hidden2 / "test_inside.py").write_text(
+        textwrap.dedent(
+            """
+            def test_inside():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["hidden2/test_inside.py::test_inside", "hidden2/test_inside.py::test_gone"]},
+    )
+
+    assert response["error"] is None, f"a valid collect_ignore_glob-hidden ID plus one genuinely stale ID should self-heal: {response}"
+    assert response["missing_test_ids"] == ["hidden2/test_inside.py::test_gone"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "hidden2/test_inside.py::test_inside"
+    assert response["results"][0]["passed"] is True
 
 
 def test_worker_does_not_prune_a_valid_id_outside_a_configured_testpaths(tmp_path: Path):
-    """A second, related adversarial case found during independent review of the
-    `python_files`-glob-mismatch fix above: pytest's `testpaths` config only restricts
-    *implicit* discovery (per pytest's own documented semantics: "when no specific
-    directories, files or test ids are given"). A bare, no-arguments `pytest
-    --collect-only` pass respects `testpaths` and silently omits any real, valid,
-    currently-passing test that lives outside it -- while still exiting 0, since other
-    tests inside `testpaths` were found. That's NOT the NO_TESTS_COLLECTED (exit 5)
-    case the previous fix already guards against: this one looks like a complete,
-    trustworthy collection by exit code alone, but isn't. An explicit node ID for that
-    same outside-`testpaths` test resolves and runs completely fine on its own, exactly
-    like the `python_files` case. Without passing an explicit path argument to the
-    collect-only pass (bypassing `testpaths` the same way a real selective run's
-    explicit IDs already do), `test_outside.py::test_outside` here would be
-    incorrectly reported as missing and pruned from the graph -- a real, still-valid
-    test silently dropped from future selection.
+    """A second pytest discovery-config option found (after `python_files`) to cause
+    the same failure class: pytest's `testpaths` config only restricts *implicit*
+    discovery (per pytest's own documented semantics: "when no specific directories,
+    files or test ids are given"). A whole-suite, no-explicit-target pass would
+    respect `testpaths` and silently omit any real, valid, currently-passing test
+    that lives outside it, while still exiting 0 (other tests inside `testpaths`
+    were found) -- indistinguishable from a complete, trustworthy collection by exit
+    code alone. `test_outside.py::test_outside`'s own solo `_check_single_id` check,
+    with the ID as an explicit target, bypasses `testpaths` the same way a real
+    selective run's explicit IDs already do (confirmed empirically), and resolves it
+    correctly.
     """
     project = tmp_path / "proj"
     project.mkdir()
