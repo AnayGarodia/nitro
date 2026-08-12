@@ -545,6 +545,59 @@ def test_worker_does_not_prune_an_id_when_whole_suite_collection_finds_nothing_a
     assert response["missing_test_ids"] == [], "a real, directly-resolvable test must never be pruned off an uncertain collection result"
 
 
+def test_worker_does_not_prune_a_valid_id_outside_a_configured_testpaths(tmp_path: Path):
+    """A second, related adversarial case found during independent review of the
+    `python_files`-glob-mismatch fix above: pytest's `testpaths` config only restricts
+    *implicit* discovery (per pytest's own documented semantics: "when no specific
+    directories, files or test ids are given"). A bare, no-arguments `pytest
+    --collect-only` pass respects `testpaths` and silently omits any real, valid,
+    currently-passing test that lives outside it -- while still exiting 0, since other
+    tests inside `testpaths` were found. That's NOT the NO_TESTS_COLLECTED (exit 5)
+    case the previous fix already guards against: this one looks like a complete,
+    trustworthy collection by exit code alone, but isn't. An explicit node ID for that
+    same outside-`testpaths` test resolves and runs completely fine on its own, exactly
+    like the `python_files` case. Without passing an explicit path argument to the
+    collect-only pass (bypassing `testpaths` the same way a real selective run's
+    explicit IDs already do), `test_outside.py::test_outside` here would be
+    incorrectly reported as missing and pruned from the graph -- a real, still-valid
+    test silently dropped from future selection.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pytest.ini").write_text("[pytest]\ntestpaths = subdir\n")
+    subdir = project / "subdir"
+    subdir.mkdir()
+    (subdir / "test_inside.py").write_text(
+        textwrap.dedent(
+            """
+            def test_inside():
+                assert True
+            """
+        )
+    )
+    (project / "test_outside.py").write_text(
+        textwrap.dedent(
+            """
+            def test_outside():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["test_outside.py::test_outside", "test_outside.py::test_never_existed"]},
+    )
+
+    assert response["error"] is None, f"a valid outside-testpaths ID plus one genuinely stale ID should self-heal: {response}"
+    assert response["missing_test_ids"] == ["test_outside.py::test_never_existed"], (
+        f"the real, outside-testpaths test must never be reported as missing: {response}"
+    )
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "test_outside.py::test_outside"
+    assert response["results"][0]["passed"] is True
+
+
 def test_worker_reports_empty_missing_test_ids_on_a_normal_selective_run(tmp_path: Path):
     """The common, fast path (a selective run whose IDs are all valid) must not
     even attempt recovery, and must report `missing_test_ids` as an empty list

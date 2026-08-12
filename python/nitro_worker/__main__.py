@@ -148,18 +148,40 @@ class _CollectOnlyPlugin:
 
 
 def _collect_all_node_ids():
-    """Runs a full, unfiltered collection pass (no explicit test IDs) and returns
-    `(exit_code, collected_ids)`. Used only on the stale-ID recovery path,
-    triggered by a *selective* run (`Some(ids)`) that failed -- collecting the
-    whole suite with no IDs requested can only fail from something like a
-    genuine SyntaxError in a file under test, never from "a specific ID
-    doesn't exist," since no specific ID is being requested here. That's what
-    makes this a reliable signal for "is the original failure explained by
-    stale IDs, or is it a real, different problem."
+    """Runs a full collection pass and returns `(exit_code, collected_ids)`. Used
+    only on the stale-ID recovery path, triggered by a *selective* run
+    (`Some(ids)`) that failed -- collecting the whole suite can only fail from
+    something like a genuine SyntaxError in a file under test, never from "a
+    specific ID doesn't exist," since no specific test ID is being requested
+    here. That's what makes this a reliable signal for "is the original
+    failure explained by stale IDs, or is it a real, different problem."
+
+    Passes the project's own root (`os.getcwd()`, since the worker always runs
+    with CWD = the project directory) as an explicit path argument, rather
+    than calling `pytest.main(["--collect-only", ...])` with no path at all.
+    This is load-bearing, not cosmetic -- confirmed empirically (see the fix
+    report) against a real fixture with `testpaths = subdir` set in
+    `pytest.ini`: a BARE `pytest --collect-only` (no path argument) applies
+    `testpaths` and silently omits any real, valid, currently-passing test
+    that lives outside it, while still exiting 0 -- indistinguishable from "a
+    complete, trustworthy collection" by exit code alone. An explicit node ID
+    for that same outside-`testpaths` test resolves and runs completely fine
+    on its own (per pytest's own documented semantics: `testpaths` only
+    restricts *implicit* discovery, when no specific directories, files, or
+    test IDs are given). Passing the project root as an explicit path argument
+    here makes this collect-only pass use that same "explicit target given"
+    discovery mode pytest already uses for real selective runs, so `testpaths`
+    gets bypassed exactly the way a real selective run's explicit IDs bypass
+    it -- confirmed empirically to make the outside-`testpaths` test reappear
+    in the collected set. Confirmed this does NOT reintroduce the earlier
+    `python_files`-glob-mismatch problem: passing an explicit path does not
+    make pytest ignore `python_files` (only `testpaths`), so a file that
+    doesn't match the discovery glob still isn't found and the exit code stays
+    5 in that case, correctly still refusing to be trusted below.
     """
     _purge_project_modules()
     plugin = _CollectOnlyPlugin()
-    exit_code = pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter"], plugins=[plugin])
+    exit_code = pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", os.getcwd()], plugins=[plugin])
     return int(exit_code), plugin.ids
 
 
