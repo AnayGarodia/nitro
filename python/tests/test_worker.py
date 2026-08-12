@@ -1,0 +1,321 @@
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+
+def _run_worker(project: Path, command: dict, timeout: int = 30) -> dict:
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = proc.communicate(json.dumps(command) + "\n", timeout=timeout)
+    lines = [l for l in stdout.strip().splitlines() if l.strip()]
+    assert lines, f"worker produced no stdout output; stderr:\n{stderr}"
+    return json.loads(lines[-1])
+
+
+def test_worker_runs_all_tests_and_reports_coverage(tmp_path: Path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    command = json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n"
+    stdout, _ = proc.communicate(command, timeout=30)
+
+    response = json.loads(stdout.strip().splitlines()[-1])
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is True
+    assert "test_foo.py::test_add" in response["coverage"]
+    assert "foo.py" in response["coverage"]["test_foo.py::test_add"]
+
+
+def test_worker_runs_only_specified_test_ids(tmp_path: Path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_two.py").write_text(
+        textwrap.dedent(
+            """
+            def test_a():
+                assert True
+
+            def test_b():
+                assert True
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    command = json.dumps({"cmd": "run_tests", "test_ids": ["test_two.py::test_a"]}) + "\n"
+    stdout, _ = proc.communicate(command, timeout=30)
+
+    response = json.loads(stdout.strip().splitlines()[-1])
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "test_two.py::test_a"
+
+
+def test_worker_reports_failure_detail_on_failing_test(tmp_path: Path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_fail.py").write_text(
+        textwrap.dedent(
+            """
+            def test_boom():
+                assert 1 == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert len(response["results"]) == 1
+    result = response["results"][0]
+    assert result["passed"] is False
+    assert result["failure_detail"] is not None
+    assert "assert" in result["failure_detail"]
+
+
+def test_worker_coverage_is_isolated_per_test_not_accumulated(tmp_path: Path):
+    """Each test touches a distinct source file. If coverage were accumulating
+    across tests instead of being reset per-test, test_a's reported coverage
+    would leak into test_b's (or vice versa) since they run in the same process.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "alpha.py").write_text("def alpha():\n    return 'a'\n")
+    (project / "beta.py").write_text("def beta():\n    return 'b'\n")
+    (project / "test_iso.py").write_text(
+        textwrap.dedent(
+            """
+            from alpha import alpha
+            from beta import beta
+
+            def test_uses_alpha():
+                assert alpha() == 'a'
+
+            def test_uses_beta():
+                assert beta() == 'b'
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert len(response["results"]) == 2
+    coverage = response["coverage"]
+
+    alpha_cov = coverage["test_iso.py::test_uses_alpha"]
+    beta_cov = coverage["test_iso.py::test_uses_beta"]
+
+    assert "alpha.py" in alpha_cov
+    assert "beta.py" not in alpha_cov
+
+    assert "beta.py" in beta_cov
+    assert "alpha.py" not in beta_cov
+
+
+def test_worker_reports_test_that_errors_during_fixture_setup(tmp_path: Path):
+    """A test whose fixture setup raises never reaches pytest's "call" phase. It must
+    still show up in the response -- silently dropping it would make the daemon think
+    the test doesn't exist, rather than knowing it failed.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.fixture
+            def broken():
+                raise RuntimeError("fixture blew up")
+            """
+        )
+    )
+    (project / "test_setup_fail.py").write_text(
+        textwrap.dedent(
+            """
+            def test_ok():
+                assert True
+
+            def test_uses_broken_fixture(broken):
+                assert True
+
+            def test_after():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    ids = {r["id"]: r for r in response["results"]}
+    assert len(response["results"]) == 3
+    assert ids["test_setup_fail.py::test_ok"]["passed"] is True
+    assert ids["test_setup_fail.py::test_after"]["passed"] is True
+    broken_result = ids["test_setup_fail.py::test_uses_broken_fixture"]
+    assert broken_result["passed"] is False
+    assert broken_result["failure_detail"] is not None
+    assert "fixture blew up" in broken_result["failure_detail"]
+    # the two healthy tests must not have had their coverage or pass/fail state
+    # corrupted by the neighboring setup failure
+    assert "test_setup_fail.py::test_uses_broken_fixture" in response["coverage"]
+
+
+def test_worker_stdout_carries_only_json_across_multiple_commands(tmp_path: Path):
+    """The daemon spawns this worker once and talks to it over stdin/stdout for the
+    life of the process, sending many commands and reading exactly one JSON line back
+    per command (readline-based, not read-until-EOF). If pytest's own console report
+    (banner, progress, summary) leaks onto real stdout -- which it does by default --
+    it corrupts that line-oriented protocol, even though a test that only calls
+    `communicate()` once per process would never notice.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_multi.py").write_text(
+        textwrap.dedent(
+            """
+            def test_x():
+                assert True
+
+            def test_y():
+                assert False
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        def send(command):
+            proc.stdin.write(json.dumps(command) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, "expected exactly one JSON line back from the worker"
+            return json.loads(line)
+
+        r1 = send({"cmd": "run_tests", "test_ids": ["test_multi.py::test_x"]})
+        assert r1["results"][0]["id"] == "test_multi.py::test_x"
+        assert r1["results"][0]["passed"] is True
+
+        r2 = send({"cmd": "run_tests", "test_ids": ["test_multi.py::test_y"]})
+        assert r2["results"][0]["id"] == "test_multi.py::test_y"
+        assert r2["results"][0]["passed"] is False
+
+        r3 = send({"cmd": "run_tests", "test_ids": None})
+        assert len(r3["results"]) == 2
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        assert proc.returncode == 0
+
+
+def test_worker_picks_up_file_edits_between_commands_in_same_process(tmp_path: Path):
+    """The whole point of nitro is fast reruns after an edit, through one persistent
+    worker process across many commands. Python caches imported modules in
+    sys.modules for the life of the process, so without eviction, a second command
+    sent to an already-running worker would silently re-test stale, pre-edit code.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    foo = project / "foo.py"
+    foo.write_text("def val():\n    return 1\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import val
+
+            def test_val():
+                assert val() == 1
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        def send(command):
+            proc.stdin.write(json.dumps(command) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, "expected exactly one JSON line back from the worker"
+            return json.loads(line)
+
+        r1 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_val"]})
+        assert r1["results"][0]["passed"] is True
+
+        foo.write_text("def val():\n    return 2\n")
+
+        r2 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_val"]})
+        assert r2["results"][0]["passed"] is False, (
+            "worker reported stale (pre-edit) result for a file changed between "
+            "commands sent to the same running process"
+        )
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+
+def test_worker_coverage_paths_are_relative(tmp_path: Path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "gamma.py").write_text("def gamma():\n    return 1\n")
+    (project / "test_gamma.py").write_text(
+        textwrap.dedent(
+            """
+            from gamma import gamma
+
+            def test_gamma():
+                assert gamma() == 1
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    cov = response["coverage"]["test_gamma.py::test_gamma"]
+    assert "gamma.py" in cov
+    for path in cov:
+        assert not path.startswith("/"), f"expected relative path, got {path}"
