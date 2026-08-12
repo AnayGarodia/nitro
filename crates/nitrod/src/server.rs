@@ -70,14 +70,14 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
 
     let files = match changed_files(&path, base_ref) {
         Ok(f) => f,
-        Err(e) => return ClientResponse::Error(format!("failed to compute changed files: {e}")),
+        Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
     };
 
     let mut state = state.lock().await;
     if !state.contains_key(&path) {
         let worker = match WarmWorker::spawn(&path).await {
             Ok(w) => w,
-            Err(e) => return ClientResponse::Error(format!("failed to start worker: {e}")),
+            Err(e) => return ClientResponse::Error { message: format!("failed to start worker: {e}") },
         };
         state.insert(path.clone(), (worker, DependencyGraph::new()));
     }
@@ -134,7 +134,7 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             // coverage here is safe, since the safety invariant just makes
             // the next request over-select rather than under-select.
             state.remove(&path);
-            return ClientResponse::Error(format!("worker run failed: {e}"));
+            return ClientResponse::Error { message: format!("worker run failed: {e}") };
         }
         Err(_) => {
             // The call was cancelled mid-flight, but the underlying process is
@@ -153,12 +153,27 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             // the daemon exits. Killing it needs a change to worker.rs, which
             // is out of this file's scope; flagged as a follow-up concern.
             state.remove(&path);
-            return ClientResponse::Error(format!(
-                "worker run timed out after {}s -- the nitro_worker process may be wedged",
-                worker_timeout.as_secs()
-            ));
+            return ClientResponse::Error {
+                message: format!(
+                    "worker run timed out after {}s -- the nitro_worker process may be wedged",
+                    worker_timeout.as_secs()
+                ),
+            };
         }
     };
+
+    if let Some(err) = worker_response.error {
+        // The worker process itself is healthy and answered normally -- this is
+        // pytest reporting it could not complete a collect-and-run pass at all
+        // (see nitro_worker's `_run_tests`), not a transport failure. Don't evict:
+        // the same warm process can serve the next request just fine once
+        // whatever's broken in the project (e.g. a SyntaxError) is fixed. Report
+        // it as an error rather than falling through to a RunResult -- otherwise
+        // `worker_response.results` being empty would be indistinguishable from
+        // "nothing needed to run," silently hiding a broken run behind "0
+        // selected, 0 passed, 0 failed".
+        return ClientResponse::Error { message: format!("worker run failed: {err}") };
+    }
 
     for result in &worker_response.results {
         if let Some(files) = worker_response.coverage.get(&result.id) {
@@ -230,8 +245,62 @@ mod tests {
                 assert_eq!(summary.selected, 0);
                 assert_eq!(summary.fallback_reason, None);
             }
-            ClientResponse::Error(e) => panic!("expected RunResult, got error: {e}"),
+            ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
         }
+    }
+
+    /// Task 5 flagged this as a known gap ("no error channel in the protocol"),
+    /// and it's not hypothetical: an agent's edit landing a genuine SyntaxError is
+    /// an entirely ordinary thing to happen mid-session with the tool this whole
+    /// project exists to serve. Without this, `handle_run_with_timeout` reports a
+    /// pytest collection failure as a clean "0 selected, 0 passed, 0 failed"
+    /// `RunResult` -- silently indistinguishable from "nothing needed to run".
+    #[tokio::test]
+    async fn a_pytest_collection_failure_is_surfaced_as_an_error_not_a_silent_success() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-collect-fail-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_a_pending_change(&dir);
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        // First call: foo.py is unknown to a fresh graph, so the safety invariant
+        // falls back to running everything -- which also establishes real
+        // coverage for foo.py/test_foo.py against the real nitro_worker, needed
+        // so the second call below takes the *selective* path instead of another
+        // fallback.
+        let first = handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(30)).await;
+        match &first {
+            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+        }
+
+        // Introduce a genuine SyntaxError in foo.py -- `//` is not a Python
+        // comment (it's the floor-division operator). The next diff still shows
+        // foo.py as changed, and the graph now has coverage for it from the first
+        // call, so this triggers the *selective* path (worker.run_tests(Some(ids))),
+        // not another fallback -- but pytest can't even collect the module that
+        // imports it.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n// not a comment\n").unwrap();
+
+        let second = handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(30)).await;
+        match second {
+            ClientResponse::Error { message: e } => {
+                assert!(e.contains("worker run failed"), "expected the collection failure to be surfaced as an error, got: {e}")
+            }
+            ClientResponse::RunResult(r) => panic!(
+                "a pytest collection failure must be surfaced as an error, not silently reported as a clean RunResult: {r:?}"
+            ),
+        }
+
+        // The worker process itself answered normally (this is not a transport
+        // failure like the timeout/dead-worker cases above) -- it must stay in
+        // state so the next request, once the SyntaxError is fixed, can reuse it.
+        let locked = state.lock().await;
+        assert!(
+            locked.contains_key(&PathBuf::from(&project_path)),
+            "a collection-failure response is not a transport failure -- the healthy worker must stay in state"
+        );
     }
 
     /// Sets up a git repo with one committed file plus one *uncommitted*
@@ -283,7 +352,7 @@ mod tests {
             handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_millis(300)).await;
 
         match response {
-            ClientResponse::Error(e) => assert!(e.contains("timed out"), "expected a timeout error, got: {e}"),
+            ClientResponse::Error { message: e } => assert!(e.contains("timed out"), "expected a timeout error, got: {e}"),
             ClientResponse::RunResult(r) => panic!("expected a timeout Error response, got a RunResult: {r:?}"),
         }
 
@@ -314,7 +383,7 @@ mod tests {
             handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(10)).await;
 
         match response {
-            ClientResponse::Error(e) => assert!(e.contains("worker run failed"), "expected a worker-run-failed error, got: {e}"),
+            ClientResponse::Error { message: e } => assert!(e.contains("worker run failed"), "expected a worker-run-failed error, got: {e}"),
             ClientResponse::RunResult(r) => panic!("expected an Error response, got a RunResult: {r:?}"),
         }
 

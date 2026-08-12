@@ -21,6 +21,15 @@ pub enum WorkerCommand {
 pub struct WorkerResponse {
     pub results: Vec<TestResult>,
     pub coverage: HashMap<String, Vec<String>>,
+    /// Set when pytest could not complete a normal run at all -- e.g. a genuine
+    /// `SyntaxError` in a file under test, or a requested test ID that no longer
+    /// exists -- rather than a test simply failing. Distinguishes "ran zero tests
+    /// because nothing was requested" from "tried to run tests and couldn't even
+    /// collect them," which `results` being empty alone cannot express. Defaults to
+    /// `None` on deserialize so older worker responses without this field still
+    /// parse.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +55,15 @@ pub struct RunSummary {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientResponse {
     RunResult(RunSummary),
-    Error(String),
+    // A newtype variant wrapping a bare `String` (`Error(String)`) cannot be
+    // represented under this enum's internally-tagged serde representation
+    // (`#[serde(tag = "kind")]`) -- there's nowhere for the "kind" tag to attach
+    // alongside a JSON string, and `serde_json::to_string` fails outright at
+    // runtime for it (confirmed via `client_response_error_round_trips_through_json`
+    // and, before this fix, via a real socket round trip through a live daemon
+    // during Task 8's CLI smoke test). A struct-like variant serializes as a JSON
+    // object, so the tag can merge in as an extra field, exactly like `RunResult`.
+    Error { message: String },
 }
 
 #[cfg(test)]
@@ -80,7 +97,27 @@ mod tests {
                 assert_eq!(s.selected, 3);
                 assert_eq!(s.total, 50);
             }
-            ClientResponse::Error(_) => panic!("expected RunResult"),
+            ClientResponse::Error { .. } => panic!("expected RunResult"),
+        }
+    }
+
+    /// `ClientResponse::RunResult` is exercised above, but `Error` never was --
+    /// every existing call site constructs and matches it as a plain in-memory
+    /// Rust value, never through an actual `serde_json::to_string` round trip.
+    /// That's the only reason this was never caught: a newtype variant wrapping a
+    /// bare `String` cannot be represented under internally-tagged serde
+    /// (`#[serde(tag = "kind")]`) at all -- there's nowhere for the tag to go
+    /// alongside a JSON string -- so `serde_json::to_string` on any
+    /// `ClientResponse::Error` fails outright. Confirmed against the real socket
+    /// server via a manual CLI smoke test before fixing this.
+    #[test]
+    fn client_response_error_round_trips_through_json() {
+        let resp = ClientResponse::Error { message: "worker run failed: something broke".to_string() };
+        let json = serde_json::to_string(&resp).expect("ClientResponse::Error must be serializable");
+        let back: ClientResponse = serde_json::from_str(&json).unwrap();
+        match back {
+            ClientResponse::Error { message } => assert_eq!(message, "worker run failed: something broke"),
+            ClientResponse::RunResult(_) => panic!("expected Error"),
         }
     }
 }

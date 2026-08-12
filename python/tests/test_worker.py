@@ -332,6 +332,85 @@ def test_worker_picks_up_file_edits_between_commands_in_same_process(tmp_path: P
         proc.wait(timeout=30)
 
 
+def test_worker_reports_error_when_collection_fails_entirely(tmp_path: Path):
+    """A genuine `SyntaxError` in a file under test aborts pytest's collection
+    entirely -- `pytest.main()` returns a non-zero exit code and `plugin.results`
+    stays empty, with nothing else to distinguish that from "nothing needed to
+    run." Without surfacing this, the daemon would report a clean "0 selected, 0
+    passed, 0 failed" for what is actually a broken run.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    # `//` is not a Python comment (it's the floor-division operator) -- this is a
+    # genuine SyntaxError, not a contrived one.
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n// not a comment\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["results"] == []
+    assert response["error"] is not None, "a collection-aborting SyntaxError must be surfaced, not silently swallowed"
+
+
+def test_worker_reports_error_when_a_requested_test_id_cannot_be_collected(tmp_path: Path):
+    """Mirrors the daemon's selective-run path: it requests specific test IDs the
+    graph believes exist. If pytest can't resolve one (e.g. a SyntaxError in a
+    file one of them imports), it raises a UsageError ("found no collectors for
+    ...") rather than just running the others -- this must be surfaced too, not
+    just the "run everything" collection failure above.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n// not a comment\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_foo.py::test_add"]})
+
+    assert response["results"] == []
+    assert response["error"] is not None
+
+
+def test_worker_error_is_none_on_a_normal_run_with_failures(tmp_path: Path):
+    """A run where pytest completes normally but a test fails is NOT the error
+    condition this covers -- `error` must stay `None` so a real test failure is
+    never misreported as a collection problem.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_fail.py").write_text(
+        textwrap.dedent(
+            """
+            def test_boom():
+                assert 1 == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is False
+    assert response.get("error") is None
+
+
 def test_worker_coverage_paths_are_relative(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()

@@ -154,7 +154,7 @@ def _run_tests(test_ids):
     # tests, it will send exactly Some(vec![]) for that case, so this has to be
     # handled correctly, not just for None/non-empty.
     if test_ids is not None and len(test_ids) == 0:
-        return {"results": [], "coverage": {}}
+        return {"results": [], "coverage": {}, "error": None}
 
     _purge_project_modules()
     plugin = _CoverageCollectorPlugin()
@@ -166,8 +166,30 @@ def _run_tests(test_ids):
     # it corrupts a persistent line-oriented stdout stream. Disable it so stdout carries
     # nothing but our own JSON line.
     args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids is not None else [])
-    pytest.main(args, plugins=[plugin])
-    return {"results": plugin.results, "coverage": plugin.coverage_by_test}
+    exit_code = pytest.main(args, plugins=[plugin])
+
+    # pytest.main()'s return value is an ExitCode/int the caller normally ignores --
+    # but silently ignoring it here would be exactly the bug this exists to prevent.
+    # A genuine test *failure* still returns TESTS_FAILED (1) with `plugin.results`
+    # populated as usual, which is not an error condition worth reporting specially.
+    # INTERRUPTED (2), INTERNAL_ERROR (3), and USAGE_ERROR (4) all mean pytest could
+    # not complete a normal collect-and-run pass at all -- e.g. a genuine SyntaxError
+    # in a file under test (collection aborts entirely), or a requested test ID
+    # pytest can't resolve ("found no collectors for ..."). In every one of those
+    # cases `plugin.results` stays empty (or partial) with nothing to indicate why,
+    # so without this check the daemon would report a clean "0 selected, 0 passed, 0
+    # failed" for what is actually a broken run -- silently indistinguishable from
+    # "nothing needed to run." NO_TESTS_COLLECTED (5) is deliberately excluded: a
+    # project with zero test files, or a selection that legitimately matches
+    # nothing, is not an error.
+    error = None
+    if int(exit_code) in (2, 3, 4):
+        error = (
+            f"pytest exited with code {int(exit_code)} without completing a normal "
+            "run -- collection likely failed (e.g. a SyntaxError in a file under "
+            "test, or a requested test ID that no longer exists)"
+        )
+    return {"results": plugin.results, "coverage": plugin.coverage_by_test, "error": error}
 
 
 def _clear_stale_bytecode_cache():
