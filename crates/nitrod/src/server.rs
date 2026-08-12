@@ -249,6 +249,67 @@ mod tests {
         }
     }
 
+    /// A real end-to-end socket round trip that actually produces
+    /// `ClientResponse::Error`, not just `RunResult` -- `a_client_run_request_gets_a_run_result_back`
+    /// above never exercises this path. This is deliberately the one gap that let the
+    /// original bug through: `handle_run_with_timeout`'s own unit tests construct and
+    /// match `ClientResponse::Error` as a plain in-memory Rust value, and
+    /// `handle_client`'s `serde_json::to_string(&response)` -- the exact call that
+    /// failed at runtime for the old `Error(String)` tuple-variant shape -- was never
+    /// actually invoked with an `Error` value by any prior test. Sending a request for
+    /// a `project_path` that isn't a git repository at all trips
+    /// `"failed to compute changed files: {e}"` in `handle_run` before anything else
+    /// runs, which is the cheapest reliable way to force a real `ClientResponse::Error`
+    /// out of the live server over the wire.
+    #[tokio::test]
+    async fn a_client_error_request_gets_a_real_error_response_back_over_the_socket() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-error-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // No `git init` here on purpose -- `changed_files` shells out to `git diff`,
+        // which fails immediately against a directory that isn't a git repository at
+        // all, tripping `handle_run`'s "failed to compute changed files" error arm.
+
+        let socket_path = dir.join("nitrod.sock");
+        let socket_path_clone = socket_path.clone();
+        tokio::spawn(async move {
+            serve(&socket_path_clone).await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let mut stream = UnixStream::connect(&socket_path).await.expect("should connect to daemon socket");
+        let request = ClientRequest::Run { project_path: dir.to_string_lossy().to_string(), base_ref: None, verbose: false };
+        let mut line = serde_json::to_string(&request).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.unwrap();
+
+        let mut buf = vec![0u8; 8192];
+        // If `serde_json::to_string(&response)` fails server-side (the original bug:
+        // `ClientResponse::Error(String)` couldn't be serialized under internal
+        // tagging at all), `handle_client` propagates that as an `Err`, the spawned
+        // task returns without ever calling `write_all`, and the connection just
+        // closes with zero bytes written -- `stream.read` would return `Ok(0)`
+        // (EOF) here rather than any error, so asserting a real parse below is what
+        // actually catches that failure mode, not merely that `read` succeeded.
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "connection closed with no bytes written -- the server likely failed to serialize its response");
+
+        let response: ClientResponse =
+            serde_json::from_slice(&buf[..n]).expect("the bytes read off the socket must parse as a valid ClientResponse");
+
+        match response {
+            ClientResponse::Error { message } => {
+                assert!(
+                    message.contains("failed to compute changed files"),
+                    "expected the git-diff failure message, got: {message}"
+                );
+            }
+            ClientResponse::RunResult(r) => {
+                panic!("expected an Error response for a non-git-repo project_path, got a RunResult: {r:?}")
+            }
+        }
+    }
+
     /// Task 5 flagged this as a known gap ("no error channel in the protocol"),
     /// and it's not hypothetical: an agent's edit landing a genuine SyntaxError is
     /// an entirely ordinary thing to happen mid-session with the tool this whole
