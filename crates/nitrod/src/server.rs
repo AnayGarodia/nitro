@@ -79,7 +79,7 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             Ok(w) => w,
             Err(e) => return ClientResponse::Error { message: format!("failed to start worker: {e}") },
         };
-        state.insert(path.clone(), (worker, DependencyGraph::new()));
+        state.insert(path.clone(), (worker, crate::persist::load(&path)));
     }
     let (worker, graph) = state.get_mut(&path).unwrap();
 
@@ -180,6 +180,7 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             graph.record_coverage(&result.id, files);
         }
     }
+    let _ = crate::persist::save(&path, graph);
 
     let passed = worker_response.results.iter().filter(|r| r.passed).count();
     let failed = worker_response.results.len() - passed;
