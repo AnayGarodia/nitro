@@ -134,44 +134,107 @@ class _CoverageCollectorPlugin:
 
 class _SingleIdCollectPlugin:
     """Used only by `_check_single_id`'s solo `--collect-only` call for exactly one
-    test ID at a time. Tracks two independent signals via pytest's own hooks --
-    never by parsing pytest's human-readable error text, which is not a stable API
-    across versions:
+    test ID at a time. Records several independent signals via pytest's own hooks
+    -- never by parsing pytest's human-readable error text, which is not a stable
+    API across versions.
 
-    1. `pytest_collection_modifyitems` -- did the requested ID actually get
-       collected?
+    Every hook used here (`pytest_sessionstart`, `pytest_collectstart`,
+    `pytest_itemcollected`, `pytest_collectreport`,
+    `pytest_collection_modifyitems`, `pytest_collection_finish`) is an old,
+    stable, NON-`firstresult` pytest hook, so every registered implementation is
+    always invoked and no other plugin can short-circuit ours. That matters
+    because this worker runs under whatever pytest the *target repo* has
+    installed, not the one nitro was developed against. `pytest_collection` was
+    deliberately NOT used for the "did collection begin" signal even though it
+    reads more directly: it IS `firstresult`, so another plugin returning
+    non-None could stop our implementation ever running, which would silently
+    turn a legitimate self-heal into a hard error.
+
+    The signals:
+
+    1. `pytest_itemcollected` + `pytest_collection_modifyitems` (unioned into
+       `ids`) -- did the requested ID actually get collected? `itemcollected` is
+       the load-bearing one: it fires from pytest's own `genitems` walk, BEFORE
+       any `pytest_collection_modifyitems` implementation runs. Sourcing `ids`
+       from `modifyitems` alone was a real defect (see the fix report): a
+       `conftest.py` that filters `items[:]` -- an ordinary, widely-used pattern
+       -- registers its own `modifyitems` implementation that can run BEFORE this
+       plugin's, so a real, valid, currently-passing test would be observed as
+       "not collected" and wrongly confirmed stale. `modifyitems` is still
+       unioned in rather than dropped, so an ID *injected* by some other plugin's
+       `modifyitems` (and which therefore never fired `itemcollected`) still
+       counts as resolved -- the union only ever widens `_VALID`, which is the
+       safe direction.
     2. `pytest_collectreport` -- did any collection genuinely FAIL (as opposed to
-       simply "no node matched this ID")? This second signal is load-bearing, not
-       redundant: pytest gives BOTH "this ID doesn't exist" and "this ID exists but
-       its own module has a real collection error (e.g. a genuine SyntaxError)" the
-       *same* exit code -- a UsageError, exit 4 -- confirmed empirically (see the
-       fix report). `pytest_collectreport` is the hook pytest fires for every
-       collection attempt, including failed ones, and only fires with
-       `report.failed = True` when something genuinely broke during collection --
-       never for "this specific ID just doesn't resolve to anything." That is the
-       actual, structural signal that distinguishes "confirmed stale, safe to
-       prune" from "a real, different problem, must stay a hard error" -- exit code
-       alone cannot make that distinction.
+       simply "no node matched this ID")? Load-bearing, not redundant: pytest
+       gives BOTH "this ID doesn't exist" and "this ID exists but its own module
+       has a real collection error (e.g. a genuine SyntaxError)" the *same* exit
+       code -- a UsageError, exit 4 -- confirmed empirically (see the fix
+       report). `pytest_collectreport` fires for every collection attempt,
+       including failed ones, and only fires with `report.failed = True` when
+       something genuinely broke during collection -- never for "this specific ID
+       just doesn't resolve to anything."
+    3. `pytest_sessionstart` + `pytest_collection_finish` -- did pytest actually
+       reach and complete a collection phase at all? Also load-bearing, and also
+       not inferable from the exit code: a broken `conftest.py` (an `ImportError`
+       or `SyntaxError` in it) fails during config/conftest loading, BEFORE the
+       session ever starts, so NO collection machinery runs -- no
+       `pytest_collectreport`, no collected items -- producing the exact same
+       (not resolved, no collection error) signal shape as a genuinely deleted
+       test, while also exiting 4. Confirmed empirically for a broken conftest at
+       the project root and in an ancestor directory of the target, for both
+       `ImportError` and `SyntaxError`: both hooks stay unfired. In every
+       genuinely-stale case measured, both fire.
+    4. `pytest_collectstart` (`collector_ids`) -- which collectors pytest
+       actually built. Used for positive confirmation that pytest genuinely got
+       as far as collecting the target's own containing FILE before failing to
+       find this specific name inside it.
     """
 
     def __init__(self):
-        self.ids = []
+        self.ids = set()
+        self.collector_ids = set()
         self.collection_error = False
+        self.session_started = False
+        self.collection_finished = False
+
+    def pytest_sessionstart(self, session):
+        self.session_started = True
+
+    def pytest_collectstart(self, collector):
+        nodeid = getattr(collector, "nodeid", None)
+        if nodeid is not None:
+            self.collector_ids.add(str(nodeid))
+
+    def pytest_itemcollected(self, item):
+        self.ids.add(item.nodeid)
 
     def pytest_collection_modifyitems(self, items):
-        self.ids = [item.nodeid for item in items]
+        for item in items:
+            self.ids.add(item.nodeid)
 
     def pytest_collectreport(self, report):
         if report.failed:
             self.collection_error = True
 
+    def pytest_collection_finish(self, session):
+        self.collection_finished = True
+
+
+_VALID = "valid"
+_STALE = "stale"
+_INCONCLUSIVE = "inconclusive"
+
 
 def _check_single_id(test_id):
-    """Checks whether exactly one test ID resolves, via its own solo
-    `--collect-only` call naming that ID directly as an explicit target -- the
-    general fix for a whole class of "whole-suite discovery can be narrower than
-    explicit-ID resolution" bugs found empirically while developing this fix (see
-    the fix report): pytest's `python_files`, `testpaths`, `norecursedirs`, and
+    """Classifies exactly one test ID as `_VALID`, `_STALE`, or `_INCONCLUSIVE`, via
+    its own solo `--collect-only` call naming that ID directly as an explicit
+    target.
+
+    Naming the ID as its own explicit target is the general fix for a whole class
+    of "whole-suite discovery can be narrower than explicit-ID resolution" bugs
+    found empirically while developing this fix (see the fix report): pytest's
+    `python_files`, `testpaths`, `norecursedirs`, and
     `collect_ignore`/`collect_ignore_glob` all restrict only *implicit*,
     no-target-given directory walks -- none of them apply once a specific target
     (a file, directory, or exact node ID) is named directly, which is exactly what
@@ -186,21 +249,63 @@ def _check_single_id(test_id):
     those options (current or future) could prune, so it can't be fooled by
     whichever one a project happens to set.
 
-    Returns `(resolved, collection_error)`:
-    - `resolved=True` -- the ID was found and collected: confirmed VALID.
-    - `resolved=False, collection_error=False` -- pytest's "not found"/"found no
-      collectors" UsageError fired for this ID with no other collection failure
-      alongside it: confirmed STALE (safe to prune).
-    - `resolved=False, collection_error=True` -- something else genuinely broke
-      while attempting to collect this ID (e.g. a real SyntaxError in a file it,
-      or a module it needs, would import): NOT confirmed stale, must not be
-      pruned.
+    `_STALE` is the only classification that lets an ID be pruned from the
+    dependency graph, so it is returned ONLY on positive evidence that pytest
+    really did look for this ID in a working session and simply did not find it.
+    Everything else -- including every way of failing to establish that -- is
+    `_INCONCLUSIVE`, which keeps today's hard-error behavior. A false `_STALE` is a
+    silently-skipped test, the one failure this project exists to prevent; a false
+    `_INCONCLUSIVE` is only a missed self-heal opportunity, which surfaces loudly.
+
+    The positive evidence required for `_STALE`, all of it from pytest's own
+    hooks:
+
+    - pytest reached AND completed a collection phase (`pytest_sessionstart` and
+      `pytest_collection_finish` both fired). A broken `conftest.py`, a bad
+      plugin, or any other setup-level failure aborts before this, and is
+      otherwise indistinguishable from a genuinely deleted test.
+    - no collection genuinely failed (`pytest_collectreport` never fired with
+      `report.failed`), i.e. the ID isn't merely unreachable because its own
+      module (or something that module imports) is broken.
+    - AND one of:
+      - pytest actually built a collector for the target's own containing file
+        (so the file was reached, imported, and walked -- pytest looked inside it
+        and this specific name wasn't there), or
+      - that file does not exist on disk at all (the ordinary "the whole test
+        file was deleted" case, where there is nothing left for pytest to build a
+        collector from; the absence is verified directly rather than inferred).
+
+      Requiring one of these two is what keeps any *future* variant of the
+      silent-exclusion class -- some not-yet-known way for a real, existing file
+      to be skipped without pytest reporting a failure -- landing on the hard
+      error rather than on a wrong prune.
     """
     _purge_project_modules()
     plugin = _SingleIdCollectPlugin()
-    pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", test_id], plugins=[plugin])
-    resolved = test_id in plugin.ids
-    return resolved, plugin.collection_error
+    try:
+        pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", test_id], plugins=[plugin])
+    except Exception:
+        # `pytest.main` normally converts failures into an exit code, but it can
+        # still raise straight through the caller -- confirmed empirically with an
+        # unimportable plugin named in the target repo's own `addopts` (`-p
+        # no_such_plugin`), which propagates an ImportError out of
+        # `pytest.main`. Whatever the cause, an exception here means this check
+        # established nothing at all about the ID, which is the definition of
+        # inconclusive. Never let it read as "confirmed stale", and never let it
+        # kill this long-lived worker process mid-classification.
+        return _INCONCLUSIVE
+
+    if test_id in plugin.ids:
+        return _VALID
+    if plugin.collection_error:
+        return _INCONCLUSIVE
+    if not (plugin.session_started and plugin.collection_finished):
+        return _INCONCLUSIVE
+
+    file_part = test_id.split("::")[0]
+    if file_part in plugin.collector_ids or not os.path.exists(file_part):
+        return _STALE
+    return _INCONCLUSIVE
 
 
 def _relativize(paths):
@@ -307,21 +412,29 @@ def _run_tests(test_ids):
         # rather than needing a special case matched to each. Also never parses
         # pytest's human-readable error text (e.g. "not found: ..." / "found no
         # collectors for ...") -- not a stable API across pytest versions.
+        #
+        # An ID only ever lands in `stale_ids` on positive evidence that pytest
+        # genuinely looked for it and did not find it. Every other outcome --
+        # including every way the check itself failed to establish anything --
+        # lands in `broken_ids`, which cannot be pruned and keeps the run's
+        # existing hard-error behavior.
         valid_ids = []
         stale_ids = []
         broken_ids = []
         for requested_id in test_ids:
-            resolved, collection_error = _check_single_id(requested_id)
-            if resolved:
+            classification = _check_single_id(requested_id)
+            if classification == _VALID:
                 valid_ids.append(requested_id)
-            elif collection_error:
-                # This specific ID's own solo check hit a real, different
-                # collection problem (e.g. a genuine SyntaxError in a file it
-                # needs to import) -- NOT confirmed stale. Uncertain, not
-                # gone: must not be pruned.
-                broken_ids.append(requested_id)
-            else:
+            elif classification == _STALE:
                 stale_ids.append(requested_id)
+            else:
+                # _INCONCLUSIVE: this specific ID's own solo check either hit a
+                # real, different collection problem (e.g. a genuine
+                # SyntaxError in a file it needs to import) or never got far
+                # enough to establish anything at all (e.g. a broken
+                # `conftest.py` that aborts pytest before collection even
+                # begins). Uncertain, not gone: must not be pruned.
+                broken_ids.append(requested_id)
 
         if stale_ids and not broken_ids:
             # Every requested ID is either confirmed valid or confirmed

@@ -597,6 +597,186 @@ def test_worker_does_not_prune_an_id_whose_own_collection_genuinely_errors(tmp_p
     )
 
 
+def test_worker_does_not_prune_a_valid_id_when_a_broken_conftest_aborts_collection_before_it_starts(tmp_path: Path):
+    """A broken `conftest.py` fails during pytest's config/conftest LOADING, before
+    the session ever starts -- so none of the collection machinery runs at all: no
+    `pytest_collectreport` fires (so there is no `report.failed` to observe), no
+    items are collected, and pytest exits 4. That is the EXACT same signal shape a
+    genuinely-deleted test ID produces, which means a version of `_check_single_id`
+    reading only "was it collected?" and "did a collectreport fail?" reports a real,
+    valid, currently-passing test as missing -- and the caller then prunes it out of
+    the dependency graph, permanently, with `error: None` and nothing surfaced
+    anywhere. That is a silent under-selection, the one failure class this project
+    exists to prevent.
+
+    `test_good.py::test_ok` is real, valid, currently-passing, and entirely unrelated
+    to the broken conftest. It must never be reported as missing; the run must
+    hard-error instead, exactly as it did before the per-ID recovery path existed.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text("import definitely_not_a_real_module_xyz\n")
+    (project / "test_good.py").write_text(
+        textwrap.dedent(
+            """
+            def test_ok():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": ["test_good.py::test_ok"]})
+
+    assert response["missing_test_ids"] == [], (
+        f"a real, valid test must never be confirmed stale just because a broken conftest.py "
+        f"stopped pytest before collection could even begin: {response}"
+    )
+    assert response["error"] is not None, (
+        f"a broken conftest.py is a genuine, unexplained failure and must stay a hard error: {response}"
+    )
+    assert response["results"] == []
+
+
+def test_worker_does_not_prune_a_valid_id_hidden_by_a_conftest_that_filters_collected_items(tmp_path: Path):
+    """A `conftest.py` that filters `items[:]` in its own `pytest_collection_modifyitems`
+    is an ordinary, widely-used pattern. Its implementation can run BEFORE this
+    worker's own plugin's `modifyitems` implementation -- pluggy calls every
+    registered implementation, but the order is not ours to control -- so a version of
+    `_check_single_id` that sourced "was this ID collected?" from `modifyitems` alone
+    observed ZERO items for a test that pytest genuinely collected, and confirmed that
+    real, valid, currently-passing test as stale.
+
+    `_check_single_id` sources collected IDs from `pytest_itemcollected` instead
+    (unioned with `modifyitems`), which fires from pytest's own `genitems` walk before
+    any `modifyitems` implementation runs and so cannot be filtered out from under it.
+
+    `test_p.py::test_hidden` is a real test that the conftest filters out of the run;
+    `test_p.py::test_gone` is genuinely stale. Only the genuinely stale one may be
+    pruned. The filtered-but-real test correctly produces no result (that is what the
+    project's own conftest asks for, and exactly what plain pytest would do), but it
+    must never be pruned from the graph.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            def pytest_collection_modifyitems(config, items):
+                items[:] = [i for i in items if "hidden" not in i.nodeid]
+            """
+        )
+    )
+    (project / "test_p.py").write_text(
+        textwrap.dedent(
+            """
+            def test_hidden():
+                assert True
+
+            def test_vis():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project, {"cmd": "run_tests", "test_ids": ["test_p.py::test_hidden", "test_p.py::test_gone"]}
+    )
+
+    assert "test_p.py::test_hidden" not in response["missing_test_ids"], (
+        f"a real test that a conftest merely DESELECTS must never be confirmed stale and pruned: {response}"
+    )
+    assert response["missing_test_ids"] == ["test_p.py::test_gone"], (
+        f"only the genuinely stale ID may be pruned: {response}"
+    )
+
+
+def test_worker_self_heals_when_the_whole_test_file_was_deleted(tmp_path: Path):
+    """The other half of the ordinary stale-ID case, and the regression net for
+    `_check_single_id`'s "the file does not exist on disk" branch: it isn't only
+    single test functions that get deleted, whole test FILES get deleted and renamed
+    too, and the graph holds IDs pointing into them just the same.
+
+    When the file is gone, pytest never builds a collector for it at all (it errors
+    on the argument itself), so the "pytest collected the containing file" evidence
+    `_check_single_id` normally requires is absent -- the file's verified absence
+    from disk is what stands in for it. Without that branch this case would fall
+    through to a hard error, which is the ORIGINAL bug (a permanently wedged
+    selective run) coming back.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_kept.py").write_text(
+        textwrap.dedent(
+            """
+            def test_kept():
+                assert True
+            """
+        )
+    )
+    # test_deleted.py is deliberately never written -- from pytest's point of view
+    # identical to a test file that existed when the graph recorded coverage and has
+    # since been deleted or renamed.
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["test_kept.py::test_kept", "test_deleted.py::test_gone"]},
+    )
+
+    assert response["error"] is None, f"a deleted test FILE must self-heal, not hard-error forever: {response}"
+    assert response["missing_test_ids"] == ["test_deleted.py::test_gone"]
+    assert len(response["results"]) == 1
+    assert response["results"][0]["id"] == "test_kept.py::test_kept"
+    assert response["results"][0]["passed"] is True
+
+
+def test_worker_prunes_only_the_stale_id_when_a_broken_conftest_affects_a_different_subtree(tmp_path: Path):
+    """Per-ID isolation, pinned: a broken `conftest.py` in one subdirectory must make
+    IDs UNDER that subdirectory inconclusive (never pruned, still a hard error) while
+    leaving a genuinely stale ID in a healthy sibling directory independently
+    confirmable and pruneable. Confirmed empirically that pytest only preloads the
+    conftests along an argument's own path, so a solo check for an ID outside the
+    broken subtree reaches collection normally.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "sub").mkdir()
+    (project / "sub" / "conftest.py").write_text("import definitely_not_a_real_module_xyz\n")
+    (project / "sub" / "test_inside.py").write_text(
+        textwrap.dedent(
+            """
+            def test_inside():
+                assert True
+            """
+        )
+    )
+    (project / "test_root.py").write_text(
+        textwrap.dedent(
+            """
+            def test_root():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {
+            "cmd": "run_tests",
+            "test_ids": ["sub/test_inside.py::test_inside", "test_root.py::test_gone"],
+        },
+    )
+
+    assert "sub/test_inside.py::test_inside" not in response["missing_test_ids"], (
+        f"an ID blocked by a broken conftest must never be pruned: {response}"
+    )
+    assert response["missing_test_ids"] == ["test_root.py::test_gone"], (
+        f"the genuinely stale ID in the healthy sibling directory is still independently confirmable: {response}"
+    )
+    assert response["error"] is not None, (
+        f"the broken-conftest ID is a real, unresolved problem and must keep this a hard error: {response}"
+    )
+
+
 def test_worker_self_heals_even_with_an_unrelated_syntax_error_elsewhere_in_the_project(tmp_path: Path):
     """A real improvement over the earlier whole-suite-pass design, confirmed
     empirically and worth locking in with its own test: a genuine SyntaxError in a

@@ -31,16 +31,24 @@ pub struct WorkerResponse {
     #[serde(default)]
     pub error: Option<String>,
     /// Test IDs from the request that the worker empirically confirmed no
-    /// longer exist in the codebase (absent from a real, successful
-    /// whole-suite `pytest --collect-only` pass run as part of stale-ID
-    /// recovery -- see `nitro_worker`'s `_run_tests`), NOT a guess or a parse
-    /// of pytest's human-readable error text. Always empty unless that
-    /// recovery path actually ran and found some. The daemon uses this to
-    /// prune those IDs from the persisted `DependencyGraph` (see
-    /// `DependencyGraph::prune_test`) so a deleted/renamed test heals
-    /// durably instead of hard-erroring forever. Defaults to an empty `Vec`
-    /// on deserialize so older worker responses without this field still
-    /// parse.
+    /// longer exist in the codebase. Each one is established by its own solo
+    /// `pytest --collect-only <that id>` pass during stale-ID recovery -- see
+    /// `nitro_worker`'s `_check_single_id` -- NOT a guess, NOT a diff against
+    /// some broader collection, and NOT a parse of pytest's human-readable
+    /// error text. An ID only lands here on positive evidence that pytest
+    /// genuinely reached and completed a collection phase and looked inside
+    /// the ID's own file (or that the file is verifiably gone from disk);
+    /// anything that merely fails to prove the ID is gone -- a broken
+    /// `conftest.py`, a `SyntaxError`, a collection that never started --
+    /// stays out of this list and surfaces as `error` instead. That asymmetry
+    /// is deliberate and load-bearing: a wrong entry here means a real test
+    /// silently stops being selected, so this list must never be a fallback
+    /// for uncertainty. Always empty unless that recovery path actually ran
+    /// and confirmed some. The daemon uses this to prune those IDs from the
+    /// persisted `DependencyGraph` (see `DependencyGraph::prune_test`) so a
+    /// deleted/renamed test heals durably instead of hard-erroring forever.
+    /// Defaults to an empty `Vec` on deserialize so older worker responses
+    /// without this field still parse.
     #[serde(default)]
     pub missing_test_ids: Vec<String>,
 }

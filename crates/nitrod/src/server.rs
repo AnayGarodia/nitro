@@ -162,11 +162,17 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
         }
     };
 
-    // The worker empirically confirmed (via a real, successful whole-suite
-    // `pytest --collect-only` pass -- see nitro_worker's `_run_tests` and
-    // `_collect_all_node_ids`) that these specific requested IDs no longer
-    // exist in the codebase: a test deleted or renamed since the graph last
-    // recorded coverage for it. Prune them from the persisted graph and
+    // The worker empirically confirmed -- each ID independently, via its own
+    // solo `pytest --collect-only <that id>` pass; see nitro_worker's
+    // `_run_tests` and `_check_single_id` -- that these specific requested IDs
+    // no longer exist in the codebase: a test deleted or renamed since the
+    // graph last recorded coverage for it. An ID reaches this list only on
+    // positive evidence that pytest really did look for it and not find it;
+    // anything that merely fails to prove an ID is gone (a broken
+    // `conftest.py`, a `SyntaxError`, a collection that never started) is
+    // reported as an error instead and never pruned, because a wrong prune
+    // here silently stops a real test from ever being selected again.
+    // Prune the confirmed ones from the persisted graph and
     // re-save immediately, matching Task 9's existing save-after-run wiring
     // below, so this heals durably across daemon restarts, not just once in
     // memory. This runs regardless of whether `worker_response.error` ends up
