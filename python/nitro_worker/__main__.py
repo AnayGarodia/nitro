@@ -379,12 +379,24 @@ class _CoverageCollectorPlugin:
         if failed_report is not None:
             failure_detail = str(failed_report.longrepr)
 
+        # Did the test's body actually run to a verdict, or was it merely collected?
+        # `passed` alone cannot answer that: a skipped test produces no failed report,
+        # so it reports as passing -- which is the right thing to tell the run summary
+        # and the wrong thing to tell nitro's result cache, which must only ever
+        # suppress a future run on evidence that the test really executed and passed.
+        # Any `skipped` report in the protocol means the body did not run to a
+        # verdict: `skip`/`skipif`/`importorskip` skip at setup, and an `xfail` is
+        # reported as skipped at call. Checked across the whole protocol rather than
+        # the call phase alone, because a setup-time skip has no call report at all.
+        executed = failed_report is not None or not any(r.skipped for r in reports)
+
         self.results.append(
             {
                 "id": nodeid,
                 "passed": failed_report is None,
                 "duration_ms": int(duration * 1000),
                 "failure_detail": failure_detail,
+                "executed": executed,
             }
         )
 

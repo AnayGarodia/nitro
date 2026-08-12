@@ -20,7 +20,8 @@ pub struct WarmWorker {
 
 impl WarmWorker {
     pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .args(["-m", "nitro_worker"])
             .current_dir(project_path)
             .stdin(Stdio::piped())
@@ -36,7 +37,44 @@ impl WarmWorker {
             // happens when the daemon has already decided that process is
             // unusable, and the graceful path (`shutdown`) waits for the child
             // explicitly rather than relying on the drop.
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+
+        // TEST BUILDS ONLY: run THIS checkout's worker source, not whatever
+        // `nitro_worker` happens to be installed.
+        //
+        // `python3 -m nitro_worker` resolves through the ambient environment, and on a
+        // development machine that is an editable install pinned to ONE working copy.
+        // Inside a git worktree -- a second working copy of the same repository -- that
+        // is somebody else's tree: a change made to `python/nitro_worker` here would
+        // appear to have no effect at all, and the daemon's tests would quietly be
+        // exercising code that is not in this tree. (Found the hard way: a new field
+        // added to the worker's per-test result never showed up in the daemon's tests,
+        // because the worker being run was the one in the primary checkout.)
+        // Prepending this crate's own `../../python` to the child's PYTHONPATH makes
+        // `-m nitro_worker` find this tree's source ahead of site-packages.
+        //
+        // Set on the child rather than via `std::env::set_var`, which mutates a
+        // process-global that other tests are concurrently reading as they spawn their
+        // own children. Compiled out entirely of the shipped daemon, which must use
+        // whatever worker the project's own environment provides.
+        #[cfg(test)]
+        {
+            let mut entries = vec![std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../python"
+            ))];
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                entries.extend(std::env::split_paths(&existing));
+            }
+            // `join_paths` rather than a hardcoded `:`, matching what the CLI already
+            // does when it prepends to PATH for `nitro bench`, and what the Python-side
+            // equivalent does with `os.pathsep`.
+            if let Ok(value) = std::env::join_paths(entries) {
+                command.env("PYTHONPATH", value);
+            }
+        }
+
+        let mut child = command
             .spawn()
             .context("failed to spawn nitro_worker -- is it installed in this project's environment? (pip install nitro-worker)")?;
 

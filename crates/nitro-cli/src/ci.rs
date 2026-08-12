@@ -81,6 +81,24 @@
 //! rather than pooling only in the daemon is the same argument that put
 //! selection in `nitrod::run`: one implementation, one set of guarantees,
 //! for both entry points.
+//!
+//! ## The result cache here too, and for the same reason
+//!
+//! A test whose dependency files are byte-identical to a state in which it has
+//! already been observed to pass is reported from cache rather than executed.
+//! That decision is made by `nitrod::run::plan`, which this path calls -- the
+//! same single call site the daemon uses, under the same three rules (never on
+//! a fallback selection, never without a content scan, one call site). It is not
+//! reimplemented here, and there is deliberately no way for this path to consult
+//! the cache differently from the daemon.
+//!
+//! CI benefits from it directly: a job that re-runs the same commit's tests --
+//! a flaky-retry re-run, a re-queued job, a `workflow_dispatch` on an unchanged
+//! tree -- finds the restored `.nitro/graph.json` already holding a passing
+//! fingerprint for exactly that content and does no work at all. What it does
+//! NOT change is the common `--base-ref` shape: git's question is asked without
+//! any content scan, so no fingerprint can be computed and every selected test
+//! runs for real.
 
 use anyhow::{Context, Result};
 use nitro_core::protocol::ClientResponse;
@@ -99,17 +117,35 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     let scan =
         run::scan_changes(project_path, base_ref).context("failed to compute changed files")?;
     let selection = run::select(&scan, &graph);
-    let (test_ids, fallback_reason) = match run::plan(selection) {
-        RunPlan::NothingToRun => {
-            return Ok(run::nothing_to_run(
-                project_path,
-                &mut graph,
-                scan.scanned_hashes(),
-            ))
-        }
-        RunPlan::Fallback(reason) => (None, Some(reason)),
-        RunPlan::Selective(ids) => (Some(ids), None),
-    };
+    // Including the result cache, which `run::plan` owns -- see its doc. A CI job
+    // re-running the same commit's tests (a flaky-retry re-run, a re-queued job on
+    // an unchanged tree) is exactly the case the cache exists to make free, and it
+    // gets it from the same code the daemon does rather than a second
+    // implementation. Note the cache is only ever consulted on a plain run: the
+    // more common CI shape, `--base-ref`, scans no content hashes and so runs every
+    // selected test for real, exactly as it did before this feature existed.
+    let (test_ids, fallback_reason, cached_ids) =
+        match run::plan(selection, &graph, scan.scanned_hashes()) {
+            RunPlan::NothingToRun => {
+                return Ok(run::nothing_to_run(
+                    project_path,
+                    &mut graph,
+                    scan.scanned_hashes(),
+                ))
+            }
+            // Nothing left to execute, so no pool is ever spawned -- the one-shot
+            // path's version of "no worker round trip at all".
+            RunPlan::AllCached(ids) => {
+                return Ok(run::all_cached(
+                    project_path,
+                    &mut graph,
+                    scan.scanned_hashes(),
+                    ids,
+                ))
+            }
+            RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
+            RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
+        };
 
     // A fresh, one-shot pool -- no daemon, no `ProjectState`, no reuse across
     // calls. It starts as a single worker and only grows if this selection is
@@ -120,6 +156,11 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     let mut pool = WorkerPool::spawn(project_path)
         .await
         .context("failed to start worker")?;
+
+    // Kept for the error arms below, which have to know exactly which tests were
+    // dispatched into a run whose outcomes never came back -- see
+    // `nitrod::run::invalidate_dispatched`.
+    let dispatched = test_ids.clone();
 
     // Same ceiling the daemon applies to its own worker calls (see
     // `nitrod::server::WORKER_RUN_TIMEOUT`'s doc for why a wedged
@@ -140,7 +181,16 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
             // dropping kills every process in it (`kill_on_drop`), which is
             // both faster and safer here than waiting on stdin EOF from
             // processes whose state is unknown.
+            //
+            // The same cache wipe the daemon does on this arm, through the same
+            // shared helper: a pooled run can have received a real failure from one
+            // worker before another failed the call, and that observation must not
+            // be lost while a stale passing fingerprint survives on disk for the
+            // next job to serve. See `nitrod::run::invalidate_dispatched`.
             drop(pool);
+            if let Some(ids) = dispatched {
+                run::invalidate_dispatched(project_path, &mut graph, &ids);
+            }
             return Ok(ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
             });
@@ -151,7 +201,13 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
             // thing that must NOT be done gracefully: a wedged worker may
             // never reach EOF on its stdin loop, so `shutdown`'s
             // `child.wait()` would hang the very run that just timed out.
+            //
+            // Cache wipe as above: every dispatched test's outcome is unknown once
+            // the call is cancelled, and unknown resolves toward running.
             drop(pool);
+            if let Some(ids) = dispatched {
+                run::invalidate_dispatched(project_path, &mut graph, &ids);
+            }
             return Ok(ClientResponse::Error {
                 message: format!(
                     "worker run timed out after {}s -- the nitro_worker process may be wedged",
@@ -174,5 +230,6 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
         worker_response,
         scan.scanned_hashes(),
         fallback_reason,
+        cached_ids,
     ))
 }

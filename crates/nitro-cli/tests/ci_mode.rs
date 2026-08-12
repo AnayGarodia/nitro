@@ -589,6 +589,133 @@ fn no_daemon_mode_keeps_a_small_selection_on_a_single_worker_process() {
     });
 }
 
+// --- the result cache, on the daemon-free path ---
+
+/// A plain `nitro run --no-daemon`, with no `--base-ref`.
+///
+/// The result cache is only ever consulted on this shape: `--base-ref` asks git's
+/// question and scans no content hashes, so there is nothing to fingerprint
+/// against and every selected test runs for real (see `ci.rs`'s module doc). Every
+/// other test in this file uses `--base-ref`, which is why this variant exists
+/// only here.
+///
+/// `PYTHONPATH` points the spawned binary's worker subprocess at THIS checkout's
+/// `nitro_worker`. `python3 -m nitro_worker` otherwise resolves through the
+/// ambient environment, which on a development machine is an editable install
+/// pinned to ONE working copy of this repository -- inside a git worktree, that is
+/// somebody else's tree, and a worker without the `executed` field reports every
+/// result as not-known-to-have-executed, so nothing is ever cached and this test
+/// would fail while the feature works. (`nitrod`'s own `WarmWorker::spawn` does
+/// the same thing under `#[cfg(test)]`; that does not reach here, because this
+/// test execs the real built binary, in which `cfg(test)` is false.) Set only on
+/// this test's invocations: the tests above deliberately leave the ambient worker
+/// alone so both sides of the daemon/CI interchangeability comparison use the
+/// same one.
+fn run_no_daemon_plain(dir: &Path) -> Output {
+    Command::new(nitro_bin())
+        .args(["run", "--no-daemon", "--verbose"])
+        .current_dir(dir)
+        .env(
+            "PYTHONPATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../python"),
+        )
+        .output()
+        .expect("nitro run --no-daemon should execute")
+}
+
+/// THE CACHE, on the CI path, proven the same way the daemon's own cache tests
+/// prove it: with a side effect, not with a count in the summary.
+///
+/// A CI job re-running tests on a tree it has already seen pass -- a flaky-retry
+/// re-run, a re-queued job, an agent bouncing between two states -- is exactly the
+/// case the cache exists to make free, and this path has no warm daemon to fall
+/// back on, so it is where not running a test is worth the most. The counter file
+/// is what separates "reported as passing" from "executed again": the summary says
+/// `1 passed` either way.
+///
+/// The counter lives OUTSIDE the project directory, for the same reason the
+/// daemon's cache tests put it there: inside, it would be an untracked file the
+/// graph has no coverage for, so every run would see an unknown changed file, trip
+/// the safety fallback, and never reach the cache at all.
+#[test]
+fn no_daemon_mode_reports_a_known_pass_from_cache_without_re_executing_the_test() {
+    init_and_run_scenario(|dir| {
+        let counter = dir.with_extension("counter");
+        let _ = std::fs::remove_file(&counter);
+
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(
+            dir.join("test_foo.py"),
+            format!(
+                "from foo import add\n\n\ndef test_add():\n    \
+                 with open({counter:?}, \"a\") as handle:\n        handle.write(\"x\")\n    \
+                 assert add(1, 2) == 3\n",
+                counter = counter.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        init_repo(dir);
+        commit_all(dir, "init");
+
+        let executions = || {
+            std::fs::read_to_string(&counter)
+                .map(|c| c.len())
+                .unwrap_or(0)
+        };
+
+        // Job 1: cold cache, no `.nitro/graph.json`, so every file is unknown, the
+        // safety fallback fires, and the test really runs -- which is what records
+        // the pass for this content.
+        let first = run_no_daemon_plain(dir);
+        assert!(first.status.success(), "job 1 failed: {}", stdout(&first));
+        assert!(
+            stdout(&first).contains("1 selected, 1 passed"),
+            "the cold-cache run must really run the test: {}",
+            stdout(&first)
+        );
+        assert_eq!(executions(), 1, "job 1 must really have executed the test");
+
+        // Job 2: an edit. The test is selected and runs for real -- this content has
+        // never passed before.
+        std::fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        let second = run_no_daemon_plain(dir);
+        assert!(second.status.success(), "job 2 failed: {}", stdout(&second));
+        assert!(
+            !stdout(&second).contains("from cache"),
+            "content that has never passed must not be served from cache: {}",
+            stdout(&second)
+        );
+        assert_eq!(executions(), 2, "job 2 must really have executed the test");
+
+        // Job 3: back to job 1's exact content. It differs from the hashes recorded
+        // at the end of job 2, so the test IS still selected -- but every file it
+        // depends on is byte-identical to a state it has already passed in.
+        std::fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        let third = run_no_daemon_plain(dir);
+        let out = stdout(&third);
+        assert!(third.status.success(), "job 3 failed: {out}");
+        assert!(
+            out.contains("1 selected, 1 passed, 0 failed"),
+            "a cache-skipped test must still be reported as selected and passing: {out}"
+        );
+        assert!(
+            out.contains("1 of those not re-executed"),
+            "the CI path must say so when it reports a result it did not just produce: {out}"
+        );
+        assert!(
+            out.contains("CACHED test_foo.py::test_add"),
+            "--verbose must name the test that was not run: {out}"
+        );
+        assert_eq!(
+            executions(),
+            2,
+            "THE FEATURE, on the daemon-free path: the test must NOT have been executed a third \
+             time -- its dependencies are byte-identical to a state it already passed in"
+        );
+    });
+}
+
 /// Runs `scenario` against a freshly created, unique temp directory, cleaning
 /// up beforehand the same way the rest of this workspace's fixture helpers do
 /// (a stale directory from a previous failed run must not leak into this one).

@@ -8,9 +8,43 @@
 // known test rather than guessing, and must report that it did so via
 // `SelectionResult::fallback_reason` so callers never mistake a fallback run
 // for a normal selective one.
+//
+// The same invariant governs the result cache in this module (`pass_fingerprints`,
+// `has_cached_pass`): it may only ever suppress the execution of a test that has
+// already been observed to PASS with every one of its known dependency files holding
+// byte-identical content. Absence of evidence -- no recorded pass, no coverage, a
+// dependency whose current content is unknown -- always resolves to running the test.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// The inverse of `file_to_tests`: test ID -> every file the graph currently records
+/// coverage for that test against.
+///
+/// Derived on demand from `file_to_tests` (see `DependencyGraph::dependency_index`)
+/// rather than stored as a second index, so the two can never drift apart. Drift
+/// would be dangerous in one specific direction: a stored inverse index that had
+/// fewer files than `file_to_tests` really has would let the result cache decide a
+/// test's dependencies are unchanged while ignoring a file that actually changed.
+/// Deriving it makes that structurally impossible -- there is only ever one record
+/// of what a test depends on.
+///
+/// A `BTreeSet` rather than a `HashSet` because the fingerprint below is computed by
+/// walking it in order, and the order has to be deterministic across processes.
+pub type DependencyIndex = HashMap<String, BTreeSet<String>>;
+
+/// How many distinct passing fingerprints are remembered per test.
+///
+/// More than one is required, not a nicety: an agent that edits a file and reverts it
+/// produces at least two distinct contents for the same test, and the whole point of
+/// this cache is to recognise the *return* to a state that already passed. A single
+/// "last pass" slot would be overwritten by the intermediate run and could never hit.
+///
+/// Bounded because each entry is persisted in `.nitro/graph.json` and an agent session
+/// can produce unboundedly many distinct file contents. Evicting the oldest entry can
+/// only ever cause a test to be run again when it need not have been -- the safe
+/// direction, and the same bias as everything else in this crate.
+const MAX_PASS_FINGERPRINTS_PER_TEST: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DependencyGraph {
@@ -41,6 +75,69 @@ pub struct DependencyGraph {
     /// direction to fail.
     #[serde(default)]
     file_hashes: HashMap<String, String>,
+    /// test ID -> fingerprints of that test's complete dependency set, one per
+    /// distinct state in which the test has actually been executed and PASSED.
+    /// Most recent last; capped at `MAX_PASS_FINGERPRINTS_PER_TEST`.
+    ///
+    /// This is the result cache: a selected test whose dependencies currently
+    /// fingerprint to one of these values has already been observed to pass on
+    /// exactly this content, so re-executing it can only produce the same answer.
+    ///
+    /// Three properties make that safe, and all three are load-bearing:
+    ///
+    /// - PASSES ONLY. A failure never lands here, and `record_non_pass` wipes a
+    ///   test's whole list the moment it does anything other than pass, so a
+    ///   non-empty list means "every execution of this test since its last
+    ///   non-pass passed". Nothing here can ever suppress a run of a test whose
+    ///   last outcome was a failure, a skip, or unknown -- those all run for real.
+    /// - COMPLETE DEPENDENCY SET OR NOTHING. A fingerprint covers every file the
+    ///   graph records coverage for on that test (see `fingerprint`), so a change
+    ///   to any one of them yields a different fingerprint and a miss. If the
+    ///   dependency set cannot be fully established -- no recorded coverage at all,
+    ///   or a dependency missing from the current scan -- no fingerprint can be
+    ///   computed and the test runs.
+    /// - NEVER CONSULTED FOR A FALLBACK SELECTION. That gate lives in the caller
+    ///   (`nitrod`'s `handle_run_with_timeout`), because the fallback exists
+    ///   precisely for the case where coverage confidence is absent, and a cache
+    ///   built on coverage data has nothing trustworthy to say there.
+    ///
+    /// `#[serde(default)]` so a `.nitro/graph.json` written before this field
+    /// existed still loads -- it comes back empty, which just means no test is
+    /// cache-eligible until it next runs and passes.
+    #[serde(default)]
+    pass_fingerprints: HashMap<String, Vec<String>>,
+}
+
+/// Fingerprint of a test's complete dependency set at a given moment: a BLAKE3
+/// digest over every `(dependency path, content hash)` pair, in sorted order.
+///
+/// Returns `None` -- meaning "no confident answer, so the caller must run the test"
+/// -- in the two cases where a fingerprint would be a lie:
+///
+/// - `deps` is empty. The graph has no coverage for this test, so there is nothing
+///   to compare and no basis for claiming its inputs are unchanged.
+/// - A dependency has no entry in `current`. It was deleted, or it lives outside the
+///   scanned tree (the worker leaves paths outside the project directory absolute,
+///   and the scan never produces an absolute key), so its current content is unknown.
+///
+/// Fields are NUL-delimited. Without a delimiter, `("ab", "cdef")` and `("a",
+/// "bcdef")` would hash identically, and two different dependency states colliding
+/// reads as "unchanged" -- the silent under-selection this crate exists to prevent.
+/// Paths come from `git ls-files -z`, which cannot produce a NUL inside a path, and
+/// the hashes are hex, so the delimiter is unambiguous.
+fn fingerprint(deps: &BTreeSet<String>, current: &HashMap<String, String>) -> Option<String> {
+    if deps.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    for dep in deps {
+        let hash = current.get(dep)?;
+        hasher.update(dep.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(hash.as_bytes());
+        hasher.update(&[0]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +191,108 @@ impl DependencyGraph {
     /// have triggered.
     pub fn record_file_hashes(&mut self, hashes: HashMap<String, String>) {
         self.file_hashes = hashes;
+    }
+
+    /// The inverse of `file_to_tests`, built fresh from it. Build this ONCE per run
+    /// and hand it to `has_cached_pass`/`record_pass`: building it is O(total
+    /// coverage edges), which is cheap once and wasteful per test.
+    ///
+    /// Build it AFTER recording a run's coverage, never before, so a test that has
+    /// just gained a new dependency is fingerprinted against its real, current
+    /// dependency set rather than a stale smaller one.
+    pub fn dependency_index(&self) -> DependencyIndex {
+        let mut index: DependencyIndex = HashMap::new();
+        for (file, tests) in &self.file_to_tests {
+            for test in tests {
+                index.entry(test.clone()).or_default().insert(file.clone());
+            }
+        }
+        index
+    }
+
+    /// True when this test has already been executed, and passed, with every one of
+    /// its dependency files holding exactly the content they hold now -- so running
+    /// it again cannot produce a different result and it may be reported from cache
+    /// instead of executed.
+    ///
+    /// False whenever that cannot be established with confidence: no recorded pass,
+    /// no recorded coverage, a dependency whose current content is unknown, a
+    /// dependency set that has changed shape since the pass was recorded, or any
+    /// content difference at all. Callers must run the test in every one of those
+    /// cases.
+    ///
+    /// Callers must additionally never consult this for a test selected by the
+    /// safety-invariant fallback -- see the `pass_fingerprints` field comment.
+    pub fn has_cached_pass(
+        &self,
+        test_id: &str,
+        index: &DependencyIndex,
+        current: &HashMap<String, String>,
+    ) -> bool {
+        let Some(recorded) = self.pass_fingerprints.get(test_id) else {
+            return false;
+        };
+        let Some(deps) = index.get(test_id) else {
+            return false; // no coverage recorded for this test at all
+        };
+        let Some(current_fingerprint) = fingerprint(deps, current) else {
+            return false; // dependency set incomplete or unfingerprintable
+        };
+        recorded.contains(&current_fingerprint)
+    }
+
+    /// Records that `test_id` really executed and passed with its dependencies in
+    /// the state described by `current`.
+    ///
+    /// `current` must be the hashes of the tree as it was when the run STARTED (the
+    /// same pre-run scan `record_file_hashes` is given), because that is the content
+    /// the test actually ran against. Fingerprinting a post-run rescan would record a
+    /// pass for content the test never saw.
+    ///
+    /// Callers must only call this for a test that genuinely executed to a pass in a
+    /// run that completed. A test that failed, was skipped, or never ran must go to
+    /// `record_non_pass` instead: a skip is not evidence the test passes on this
+    /// content, it is evidence the test did not run.
+    pub fn record_pass(
+        &mut self,
+        test_id: &str,
+        index: &DependencyIndex,
+        current: &HashMap<String, String>,
+    ) {
+        let Some(deps) = index.get(test_id) else {
+            return;
+        };
+        let Some(new_fingerprint) = fingerprint(deps, current) else {
+            return;
+        };
+        let entry = self
+            .pass_fingerprints
+            .entry(test_id.to_string())
+            .or_default();
+        // Re-recording an identical fingerprint must move it to the most-recent end
+        // rather than duplicate it, or a test re-running on unchanged content (which
+        // happens whenever a *different* dependency of a shared file changes) would
+        // fill the whole bounded list with one repeated value and evict every other
+        // state the test is known to pass in.
+        entry.retain(|f| *f != new_fingerprint);
+        entry.push(new_fingerprint);
+        if entry.len() > MAX_PASS_FINGERPRINTS_PER_TEST {
+            let excess = entry.len() - MAX_PASS_FINGERPRINTS_PER_TEST;
+            entry.drain(0..excess);
+        }
+    }
+
+    /// Forgets every cached pass for `test_id`. Called whenever a real execution of
+    /// the test ends in anything other than a pass -- a failure, a skip, an error.
+    ///
+    /// Wiping the whole list rather than just the fingerprint that failed is the
+    /// deliberate, conservative reading of "a cache-skip only ever applies to a test
+    /// whose last recorded outcome was PASS": after this, the test's cache is empty,
+    /// so it runs for real on every content -- including contents it has passed on
+    /// before -- until it passes again. That costs one real run and removes any
+    /// possibility of a cache entry outliving a failure.
+    pub fn record_non_pass(&mut self, test_id: &str) {
+        self.pass_fingerprints.remove(test_id);
     }
 
     /// Selects tests impacted by `changed_files`. If every changed file is one the
@@ -167,6 +366,11 @@ impl DependencyGraph {
         for tests in self.file_to_tests.values_mut() {
             tests.remove(test_id);
         }
+        // A pruned test has been confirmed gone from the codebase, so its cached
+        // passes describe a test that no longer exists. Dropping them keeps the
+        // cache from ever answering for an ID the graph has otherwise forgotten,
+        // and stops the entry leaking in `graph.json` forever.
+        self.pass_fingerprints.remove(test_id);
     }
 
     pub fn to_json(&self) -> String {
@@ -562,6 +766,384 @@ mod tests {
 
         let result = g.impacted_tests(&["src/foo.py".to_string()]);
         assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+        assert_eq!(result.fallback_reason, None);
+    }
+
+    // --- the result cache: skipping execution of a test already known to pass on
+    // exactly this content ---
+
+    /// Convenience for the cache tests: record a pass for `test_id` against the
+    /// graph's current coverage, with the tree in the state `current` describes.
+    fn record_pass_now(g: &mut DependencyGraph, test_id: &str, current: &HashMap<String, String>) {
+        let index = g.dependency_index();
+        g.record_pass(test_id, &index, current);
+    }
+
+    fn cache_hit(g: &DependencyGraph, test_id: &str, current: &HashMap<String, String>) -> bool {
+        g.has_cached_pass(test_id, &g.dependency_index(), current)
+    }
+
+    fn tree(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(path, hash)| (path.to_string(), hash.to_string()))
+            .collect()
+    }
+
+    /// The inverse mapping the cache is built on. It is derived from
+    /// `file_to_tests` on every call rather than stored, so it cannot drift out of
+    /// sync with the coverage data selection itself uses -- a smaller stored inverse
+    /// would let the cache declare a test's inputs unchanged while ignoring a file
+    /// that really changed.
+    #[test]
+    fn the_dependency_index_is_the_exact_inverse_of_the_coverage_map() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage(
+            "test_a",
+            &["src/foo.py".to_string(), "src/shared.py".to_string()],
+        );
+        g.record_coverage("test_b", &["src/shared.py".to_string()]);
+
+        let index = g.dependency_index();
+        assert_eq!(
+            index
+                .get("test_a")
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["src/foo.py", "src/shared.py"]
+        );
+        assert_eq!(
+            index
+                .get("test_b")
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["src/shared.py"]
+        );
+        assert_eq!(index.len(), 2);
+    }
+
+    /// The basic contract: a test that has been observed to pass, whose dependency
+    /// files still hold exactly the same content, need not be run again.
+    #[test]
+    fn a_test_that_passed_on_exactly_this_content_is_cache_eligible() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage(
+            "test_a",
+            &["src/foo.py".to_string(), "test_foo.py".to_string()],
+        );
+        let state = tree(&[("src/foo.py", "h-foo-1"), ("test_foo.py", "h-test-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+
+        assert!(cache_hit(&g, "test_a", &state));
+    }
+
+    /// A test nitro has never seen pass must always run. "No record" is not
+    /// "unchanged", and the whole crate resolves absence of evidence toward running.
+    #[test]
+    fn a_test_with_no_recorded_pass_is_never_cache_eligible() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        let state = tree(&[("src/foo.py", "h-foo-1")]);
+
+        assert!(
+            !cache_hit(&g, "test_a", &state),
+            "a test with no recorded pass must run"
+        );
+    }
+
+    /// THE FAIL EXCLUSION. A failing run wipes the test's cache outright, so it
+    /// keeps running for real -- on the content it failed on AND on content it has
+    /// passed on before -- until it demonstrably passes again. A cached failure could
+    /// mask a test that has since been fixed by something a content hash cannot see;
+    /// there is no equivalent harm in running a test that did not need running.
+    #[test]
+    fn a_non_pass_wipes_every_cached_pass_for_that_test() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        let good = tree(&[("src/foo.py", "h-good")]);
+        let broken = tree(&[("src/foo.py", "h-broken")]);
+
+        record_pass_now(&mut g, "test_a", &good);
+        assert!(cache_hit(&g, "test_a", &good));
+
+        // The agent breaks foo.py; the test runs and fails.
+        g.record_non_pass("test_a");
+
+        assert!(
+            !cache_hit(&g, "test_a", &broken),
+            "a failure must never be cached"
+        );
+        assert!(
+            !cache_hit(&g, "test_a", &good),
+            "after a failure the test must run for real even on content it passed on before -- \
+             its last recorded outcome is not a pass"
+        );
+    }
+
+    /// A skipped test reports as passing but never executed, so the daemon reports it
+    /// through `record_non_pass`. Proven here at the graph's own boundary: whatever
+    /// the caller's reason, a non-pass leaves nothing cacheable behind.
+    #[test]
+    fn a_test_that_only_ever_recorded_a_non_pass_is_never_cache_eligible() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        let state = tree(&[("src/foo.py", "h-foo-1")]);
+
+        g.record_non_pass("test_a");
+        assert!(!cache_hit(&g, "test_a", &state));
+    }
+
+    /// THE COMPLETE-DEPENDENCY-SET REQUIREMENT: the fingerprint covers every file the
+    /// test depends on, so changing any single one of several is a miss. A cache that
+    /// compared only the file that triggered selection, or only the first dependency,
+    /// would silently skip a test whose other inputs moved underneath it.
+    #[test]
+    fn changing_any_single_one_of_several_dependencies_misses_the_cache() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage(
+            "test_a",
+            &["a.py".to_string(), "b.py".to_string(), "c.py".to_string()],
+        );
+        let state = tree(&[("a.py", "h-a-1"), ("b.py", "h-b-1"), ("c.py", "h-c-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+
+        for changed in ["a.py", "b.py", "c.py"] {
+            let mut moved = state.clone();
+            moved.insert(changed.to_string(), "h-different".to_string());
+            assert!(
+                !cache_hit(&g, "test_a", &moved),
+                "a change to {changed} alone must miss the cache"
+            );
+        }
+        assert!(
+            cache_hit(&g, "test_a", &state),
+            "the untouched state must still hit"
+        );
+    }
+
+    /// A dependency the current scan has no hash for -- deleted, unreadable, or
+    /// outside the scanned tree entirely (the worker leaves such paths absolute, and
+    /// the scan never produces an absolute key) -- means the test's inputs cannot be
+    /// fully established. That is exactly the "can't establish it, so run it"
+    /// condition, not a reason to compare whatever is left.
+    #[test]
+    fn a_dependency_missing_from_the_current_scan_misses_the_cache() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage(
+            "test_a",
+            &["a.py".to_string(), "/outside/lib.py".to_string()],
+        );
+        let full = tree(&[("a.py", "h-a-1"), ("/outside/lib.py", "h-lib-1")]);
+        record_pass_now(&mut g, "test_a", &full);
+
+        let partial = tree(&[("a.py", "h-a-1")]);
+        assert!(
+            !cache_hit(&g, "test_a", &partial),
+            "an unhashable dependency must force a real run"
+        );
+    }
+
+    /// No coverage at all means no dependency set, which means nothing to compare.
+    /// Also the reason a fingerprint is never recorded for such a test in the first
+    /// place: an empty set would otherwise fingerprint identically for every test and
+    /// match unconditionally.
+    #[test]
+    fn a_test_with_no_recorded_coverage_is_never_cache_eligible() {
+        let mut g = DependencyGraph::new();
+        let empty = tree(&[]);
+        record_pass_now(&mut g, "test_never_covered", &empty);
+
+        assert!(!cache_hit(&g, "test_never_covered", &empty));
+        assert!(!cache_hit(
+            &g,
+            "test_never_covered",
+            &tree(&[("a.py", "h")])
+        ));
+    }
+
+    /// A test whose dependency set has GROWN since its pass was recorded must run.
+    /// The recorded fingerprint describes a smaller set of inputs, so it says nothing
+    /// about the new one -- and the new dependency is precisely the file most likely
+    /// to have just changed.
+    #[test]
+    fn a_test_that_gained_a_dependency_since_its_pass_is_not_cache_eligible() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let state = tree(&[("a.py", "h-a-1"), ("b.py", "h-b-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+        assert!(cache_hit(&g, "test_a", &state));
+
+        // A later run reveals that test_a also touches b.py.
+        g.record_coverage("test_a", &["b.py".to_string()]);
+        assert!(
+            !cache_hit(&g, "test_a", &state),
+            "the recorded pass covered only a.py, so it cannot vouch for a dependency set that now includes b.py"
+        );
+    }
+
+    /// THE CASE THE FEATURE EXISTS FOR, at the graph's own level: an agent applies an
+    /// edit, runs, reverts it, and runs again. Recognising the *return* to a state
+    /// that already passed requires remembering more than one passing state -- a
+    /// single "last pass" slot is overwritten by the intermediate run and can never
+    /// hit. Both states must stay live, because the agent may flip between them
+    /// repeatedly.
+    #[test]
+    fn the_cache_remembers_several_passing_states_so_reverting_an_edit_hits() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let before = tree(&[("a.py", "h-before")]);
+        let after = tree(&[("a.py", "h-after")]);
+
+        record_pass_now(&mut g, "test_a", &before);
+        record_pass_now(&mut g, "test_a", &after);
+
+        assert!(
+            cache_hit(&g, "test_a", &after),
+            "the most recent passing state must hit"
+        );
+        assert!(
+            cache_hit(&g, "test_a", &before),
+            "reverting to an earlier passing state must hit too"
+        );
+        assert!(
+            !cache_hit(&g, "test_a", &tree(&[("a.py", "h-never-seen")])),
+            "an unseen state must not hit"
+        );
+    }
+
+    /// The per-test list is bounded, so a long session cannot grow `graph.json`
+    /// without limit. Eviction is oldest-first and can only ever cause a real run.
+    #[test]
+    fn the_number_of_remembered_passing_states_per_test_is_bounded() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+
+        let states: Vec<HashMap<String, String>> = (0..MAX_PASS_FINGERPRINTS_PER_TEST + 3)
+            .map(|i| tree(&[("a.py", &format!("h-{i}"))]))
+            .collect();
+        for state in &states {
+            record_pass_now(&mut g, "test_a", state);
+        }
+
+        assert!(
+            !cache_hit(&g, "test_a", &states[0]),
+            "the oldest state must have been evicted"
+        );
+        assert!(
+            cache_hit(&g, "test_a", states.last().unwrap()),
+            "the newest state must be retained"
+        );
+        assert!(
+            cache_hit(
+                &g,
+                "test_a",
+                &states[states.len() - MAX_PASS_FINGERPRINTS_PER_TEST]
+            ),
+            "exactly the cap's worth of most-recent states must be retained"
+        );
+    }
+
+    /// Re-recording a pass for a state already remembered must refresh it in place,
+    /// not append a duplicate. Duplicates would let one repeatedly-confirmed state
+    /// fill the whole bounded list and evict every other state the test is known to
+    /// pass in -- which happens naturally whenever a test re-runs on unchanged
+    /// content because some *other* test's file changed.
+    #[test]
+    fn re_recording_a_state_already_remembered_does_not_evict_the_others() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let first = tree(&[("a.py", "h-first")]);
+        let second = tree(&[("a.py", "h-second")]);
+
+        record_pass_now(&mut g, "test_a", &first);
+        for _ in 0..MAX_PASS_FINGERPRINTS_PER_TEST * 2 {
+            record_pass_now(&mut g, "test_a", &second);
+        }
+
+        assert!(
+            cache_hit(&g, "test_a", &first),
+            "a repeated confirmation of one state must not evict the others"
+        );
+        assert!(cache_hit(&g, "test_a", &second));
+    }
+
+    /// The cache must survive a daemon restart with the rest of the graph -- it is
+    /// persisted through the same `to_json`/`from_json` path as `file_hashes`, not a
+    /// parallel store that could get out of step with the coverage it depends on.
+    #[test]
+    fn cached_passes_round_trip_through_json() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let state = tree(&[("a.py", "h-a-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+
+        let g2 = DependencyGraph::from_json(&g.to_json()).unwrap();
+        assert!(
+            cache_hit(&g2, "test_a", &state),
+            "a cached pass must survive serialization"
+        );
+    }
+
+    /// A `.nitro/graph.json` written before the result cache existed must still load,
+    /// carrying its coverage and hashes intact, with an empty cache. An empty cache
+    /// just means every selected test runs for real until it next passes -- the
+    /// behavior that existed before this feature.
+    #[test]
+    fn a_graph_json_written_before_the_result_cache_existed_still_loads() {
+        let legacy = r#"{"file_to_tests":{"a.py":["test_a"]},"all_tests":["test_a"],"known_files":["a.py"],"file_hashes":{"a.py":"h-a-1"}}"#;
+        let g = DependencyGraph::from_json(legacy)
+            .expect("a pre-result-cache graph.json must still deserialize");
+
+        assert_eq!(g.file_hashes().get("a.py"), Some(&"h-a-1".to_string()));
+        assert!(
+            !cache_hit(&g, "test_a", &tree(&[("a.py", "h-a-1")])),
+            "a graph with no recorded passes must cache nothing"
+        );
+        assert_eq!(
+            g.impacted_tests(&["a.py".to_string()]).test_ids,
+            vec!["test_a".to_string()]
+        );
+    }
+
+    /// A pruned test has been confirmed gone from the codebase; its cached passes
+    /// describe a test that no longer exists and must go with it.
+    #[test]
+    fn pruning_a_test_forgets_its_cached_passes() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let state = tree(&[("a.py", "h-a-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+
+        g.prune_test("test_a");
+        g.record_coverage("test_a", &["a.py".to_string()]); // the ID comes back later
+
+        assert!(
+            !cache_hit(&g, "test_a", &state),
+            "a pruned test's cached passes must not resurface"
+        );
+    }
+
+    /// The cache must be completely inert with respect to SELECTION. It may only ever
+    /// decide whether an already-selected test is executed; if it could reach into
+    /// `impacted_tests` it would be able to shrink the selected set itself, which is
+    /// the under-selection this crate exists to prevent.
+    #[test]
+    fn a_cached_pass_never_changes_which_tests_are_selected() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["a.py".to_string()]);
+        let state = tree(&[("a.py", "h-a-1")]);
+        record_pass_now(&mut g, "test_a", &state);
+
+        let result = g.impacted_tests(&["a.py".to_string()]);
+        assert_eq!(
+            result.test_ids,
+            vec!["test_a".to_string()],
+            "selection must be unaffected by the cache"
+        );
         assert_eq!(result.fallback_reason, None);
     }
 

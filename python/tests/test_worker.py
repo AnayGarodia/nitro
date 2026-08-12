@@ -6,6 +6,28 @@ import textwrap
 from pathlib import Path
 
 
+_THIS_CHECKOUT_PYTHON = str(Path(__file__).resolve().parents[1])
+
+
+def _worker_env(**overrides) -> dict:
+    """Environment for a worker subprocess, pointed at THIS checkout's worker source.
+
+    `python -m nitro_worker` resolves through the ambient environment, which on a
+    development machine is an editable install pinned to ONE working copy of this
+    repository. Inside a git worktree -- a second working copy -- that is somebody
+    else's tree, so these tests would silently exercise a copy of the worker that is
+    not the one sitting next to them: a change made here would appear to have no
+    effect at all, and a break made elsewhere would fail these tests. (Found the hard
+    way, by adding a field to the worker's per-test result and watching it not show
+    up.) Prepending this checkout's `python/` directory to PYTHONPATH makes
+    `-m nitro_worker` resolve this tree's source ahead of site-packages.
+    """
+    env = dict(os.environ, **overrides)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = _THIS_CHECKOUT_PYTHON + (os.pathsep + existing if existing else "")
+    return env
+
+
 def _run_worker(project: Path, command: dict, timeout: int = 30) -> dict:
     proc = subprocess.Popen(
         [sys.executable, "-m", "nitro_worker"],
@@ -14,6 +36,7 @@ def _run_worker(project: Path, command: dict, timeout: int = 30) -> dict:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=_worker_env(),
     )
     stdout, stderr = proc.communicate(json.dumps(command) + "\n", timeout=timeout)
     lines = [l for l in stdout.strip().splitlines() if l.strip()]
@@ -42,6 +65,7 @@ def test_worker_runs_all_tests_and_reports_coverage(tmp_path: Path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env=_worker_env(),
     )
     command = json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n"
     stdout, _ = proc.communicate(command, timeout=30)
@@ -74,6 +98,7 @@ def test_worker_runs_only_specified_test_ids(tmp_path: Path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env=_worker_env(),
     )
     command = json.dumps({"cmd": "run_tests", "test_ids": ["test_two.py::test_a"]}) + "\n"
     stdout, _ = proc.communicate(command, timeout=30)
@@ -255,6 +280,7 @@ def test_worker_stdout_carries_only_json_across_multiple_commands(tmp_path: Path
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        env=_worker_env(),
     )
     try:
         def send(command):
@@ -309,6 +335,7 @@ def test_worker_picks_up_file_edits_between_commands_in_same_process(tmp_path: P
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        env=_worker_env(),
     )
     try:
         def send(command):
@@ -1323,7 +1350,6 @@ def test_worker_attributes_a_shared_helper_even_if_the_target_env_forces_sysmon(
         )
     )
 
-    env = dict(os.environ, COVERAGE_CORE="sysmon")
     proc = subprocess.Popen(
         [sys.executable, "-m", "nitro_worker"],
         cwd=project,
@@ -1331,7 +1357,7 @@ def test_worker_attributes_a_shared_helper_even_if_the_target_env_forces_sysmon(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
+        env=_worker_env(COVERAGE_CORE="sysmon"),
     )
     stdout, stderr = proc.communicate(
         json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n", timeout=60
@@ -1396,6 +1422,7 @@ def test_worker_attributes_coverage_correctly_on_every_command_in_one_process(tm
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        env=_worker_env(),
     )
     try:
         def send(command):
@@ -1452,3 +1479,72 @@ def test_worker_coverage_paths_are_relative(tmp_path: Path):
     assert "gamma.py" in cov
     for path in cov:
         assert not path.startswith("/"), f"expected relative path, got {path}"
+
+
+def test_worker_reports_whether_each_test_actually_executed(tmp_path: Path):
+    """`passed` alone cannot distinguish "ran and passed" from "never ran".
+
+    A skipped test produces no failed report, so it is reported as passing -- which is
+    the right answer for the run summary and the wrong one for nitro's result cache,
+    which may only ever suppress a future run on evidence that the test really
+    executed and passed. `executed` is that evidence. Without it, a test skipped for a
+    missing optional dependency would be cached as a confirmed pass, and installing
+    that dependency -- a change no content hash can see -- would leave nitro reporting
+    it as passing without ever running it.
+
+    Covers all three shapes at once: a real pass, a real failure (which did execute),
+    and the skip forms that did not. `xfail` is included because pytest reports an
+    expected failure as skipped at the call phase, and it likewise never produced a
+    genuine verdict.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_shapes.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            def test_real_pass():
+                assert True
+
+            def test_real_failure():
+                assert False
+
+            @pytest.mark.skip(reason="never runs")
+            def test_marked_skip():
+                assert True
+
+            @pytest.mark.skipif(True, reason="never runs either")
+            def test_conditional_skip():
+                assert True
+
+            @pytest.mark.xfail
+            def test_expected_failure():
+                assert False
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    by_id = {r["id"]: r for r in response["results"]}
+
+    assert by_id["test_shapes.py::test_real_pass"]["executed"] is True
+    assert by_id["test_shapes.py::test_real_pass"]["passed"] is True
+
+    assert by_id["test_shapes.py::test_real_failure"]["executed"] is True, (
+        "a test that ran and failed did execute -- `executed` is about whether the body ran, "
+        f"not about the verdict: {by_id['test_shapes.py::test_real_failure']}"
+    )
+    assert by_id["test_shapes.py::test_real_failure"]["passed"] is False
+
+    for skipped_id in (
+        "test_shapes.py::test_marked_skip",
+        "test_shapes.py::test_conditional_skip",
+        "test_shapes.py::test_expected_failure",
+    ):
+        result = by_id[skipped_id]
+        assert result["passed"] is True, f"a skipped test reports as passing: {result}"
+        assert result["executed"] is False, (
+            f"a test that never ran its body must not be reported as having executed, or nitro's "
+            f"result cache would treat a skip as a confirmed pass: {result}"
+        )

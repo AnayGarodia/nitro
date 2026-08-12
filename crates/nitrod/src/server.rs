@@ -181,12 +181,22 @@ async fn handle_run_with_config(
     // (`a_client_run_request_gets_a_run_result_back`) asserts must NOT
     // happen: `selected` must be 0 with no fallback when nothing changed.
     // Dropped for that reason.
+    // `plan` is also where the result cache is consulted -- see its doc for the
+    // ordering that makes that safe, and for why this is the only call site.
+    // `RunPlan::AllCached` is the case where nothing is left to execute at all, so
+    // no worker is contacted and no timeout applies.
     let selection = run::select(&scan, graph);
-    let (test_ids, fallback_reason) = match run::plan(selection) {
-        RunPlan::NothingToRun => return run::nothing_to_run(&path, graph, scan.scanned_hashes()),
-        RunPlan::Fallback(reason) => (None, Some(reason)),
-        RunPlan::Selective(ids) => (Some(ids), None),
-    };
+    let (test_ids, fallback_reason, cached_ids) =
+        match run::plan(selection, graph, scan.scanned_hashes()) {
+            RunPlan::NothingToRun => {
+                return run::nothing_to_run(&path, graph, scan.scanned_hashes())
+            }
+            RunPlan::AllCached(ids) => {
+                return run::all_cached(&path, graph, scan.scanned_hashes(), ids)
+            }
+            RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
+            RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
+        };
 
     // Bind the timeout's result before matching on it (rather than matching on
     // the awaited expression directly) so the `pool`/`graph` borrows end
@@ -198,6 +208,12 @@ async fn handle_run_with_config(
     // by the same ceiling a sequential batch was -- which is the right comparison,
     // since the pool exists to make that batch finish sooner, not to be allowed
     // longer.
+    // Kept for the error arms below, which have to know exactly which tests were
+    // dispatched into a run whose outcomes never came back -- see
+    // `run::invalidate_dispatched`. `None` (a fallback run) stays `None`: it has no
+    // explicit IDs, and runs on the primary worker alone, so it cannot lose a
+    // sibling partition's observed results.
+    let dispatched = test_ids.clone();
     let timeout_result =
         tokio::time::timeout(worker_timeout, pool.run_tests(test_ids, &pool_config)).await;
 
@@ -223,7 +239,18 @@ async fn handle_run_with_config(
             // given sibling is really contaminated isn't worth reasoning about
             // per-worker: respawning is cheap and being wrong means reporting one
             // run's results as another's.
-            state.remove(&path);
+            //
+            // Eviction hands back the owned `(pool, graph)`, which is what lets the
+            // cached passes of everything this run dispatched be wiped and persisted
+            // before the graph is discarded -- a pooled run can have received a real
+            // failure from one worker and then been failed by another, and that
+            // observation must not be lost while a stale passing fingerprint
+            // survives. See `run::invalidate_dispatched`. Dropping `_pool` still
+            // kills every process in it.
+            let evicted = state.remove(&path);
+            if let (Some((_pool, mut graph)), Some(ids)) = (evicted, dispatched) {
+                run::invalidate_dispatched(&path, &mut graph, &ids);
+            }
             return ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
             };
@@ -247,7 +274,16 @@ async fn handle_run_with_config(
             // follow-up (the process leaked until the daemon exited), and pooling
             // made it worth closing, since one eviction can now discard several
             // processes at once.
-            state.remove(&path);
+            //
+            // Same cache wipe as the arm above, and for the same reason: a cancelled
+            // pooled run may already have read a real failure out of one worker
+            // before another one hung, and that observation dies with the cancelled
+            // future. Every dispatched test's outcome is unknown here, and unknown
+            // resolves toward running.
+            let evicted = state.remove(&path);
+            if let (Some((_pool, mut graph)), Some(ids)) = (evicted, dispatched) {
+                run::invalidate_dispatched(&path, &mut graph, &ids);
+            }
             return ClientResponse::Error {
                 message: format!(
                     "worker run timed out after {}s -- the nitro_worker process may be wedged",
@@ -267,6 +303,7 @@ async fn handle_run_with_config(
         worker_response,
         scan.scanned_hashes(),
         fallback_reason,
+        cached_ids,
     )
 }
 
@@ -1773,6 +1810,852 @@ mod tests {
         }
         println!("(a ratio below 1.00 here is expected, not a bug: with no real per-test work there is nothing for a");
         println!(" second process to absorb, so the extra pytest invocation is pure overhead. It is why the floor exists.)\n");
+    }
+
+    // --- the result cache: a selected test that is already known to pass on exactly
+    // this content is reported, not executed ---
+    //
+    // Every test below proves "did it really run?" with a side effect, not with a
+    // count in the summary: the fixture's test appends one byte to a counter file
+    // every time its body actually executes. A summary can say "1 passed" either way;
+    // only the counter distinguishes a cache hit from a run.
+    //
+    // The counter lives OUTSIDE the project directory on purpose. Inside it, it would
+    // be an untracked file the graph has no coverage for, so every run would see an
+    // unknown changed file, trip the safety fallback, and never reach the cache at
+    // all -- the tests would pass while proving nothing.
+
+    /// A project with two source modules and one test that touches both, plus a
+    /// counter of its real executions.
+    fn write_fixture_project_with_an_execution_counter(
+        dir: &std::path::Path,
+        counter: &std::path::Path,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            format!(
+                "from foo import add\nfrom bar import mul\n\n\ndef test_math():\n    \
+                 with open({counter:?}, \"a\") as handle:\n        handle.write(\"x\")\n    \
+                 assert add(1, 2) == 3\n    assert mul(2, 3) == 6\n",
+                counter = counter.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        git_init_and_commit(dir);
+    }
+
+    /// How many times the fixture's test has really executed its body.
+    fn executions(counter: &std::path::Path) -> usize {
+        fs::read_to_string(counter)
+            .map(|contents| contents.len())
+            .unwrap_or(0)
+    }
+
+    fn expect_run_result(response: ClientResponse, label: &str) -> RunSummary {
+        match response {
+            ClientResponse::RunResult(summary) => summary,
+            ClientResponse::Error { message } => {
+                panic!("expected a RunResult for {label}, got error: {message}")
+            }
+        }
+    }
+
+    /// THE FEATURE, end to end: an agent applies an edit, runs, reverts it, and runs
+    /// again -- the trial-and-error loop this whole project exists to serve. The
+    /// reverted state is byte-identical to one the test has already passed on, so the
+    /// third run must NOT execute the test, and must still report it as passing.
+    ///
+    /// The counter is the proof. `selected: 1, passed: 1` is what a normal selective
+    /// run reports too; only the counter staying at 2 shows pytest never ran the test
+    /// body a third time.
+    #[tokio::test]
+    async fn a_reverted_edit_reports_the_known_pass_from_cache_without_executing_the_test() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-hit-test-{}",
+            std::process::id()
+        ));
+        let counter =
+            std::env::temp_dir().join(format!("nitrod-cache-hit-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let original = fs::read_to_string(dir.join("foo.py")).unwrap();
+
+        // Run 1: first-ever run, everything unknown, fallback, the test really runs
+        // and passes -- which is what records the pass for this content.
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        assert!(
+            first.fallback_reason.is_some(),
+            "the first-ever run must fall back: {first:?}"
+        );
+        assert_eq!(first.passed, 1);
+        assert_eq!(
+            first.cached, 0,
+            "a fallback run must never serve anything from cache: {first:?}"
+        );
+        assert_eq!(
+            executions(&counter),
+            1,
+            "the fallback run must really have executed the test"
+        );
+
+        // Run 2: the agent's edit. Selective, and the test runs for real again --
+        // this content has never passed before.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        let second = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(
+            second.fallback_reason, None,
+            "foo.py is known, so this is the selective path: {second:?}"
+        );
+        assert_eq!(second.selected, 1);
+        assert_eq!(
+            second.cached, 0,
+            "this content has never passed before, so nothing may be cached: {second:?}"
+        );
+        assert_eq!(
+            executions(&counter),
+            2,
+            "run 2 must really have executed the test"
+        );
+
+        // Run 3: the agent reverts. foo.py differs from the hashes recorded at the end
+        // of run 2, so the test IS selected -- but every file it depends on is now
+        // byte-identical to run 1's state, which passed.
+        fs::write(dir.join("foo.py"), &original).unwrap();
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 3",
+        );
+
+        assert_eq!(
+            third.fallback_reason, None,
+            "the selective path, not a fallback: {third:?}"
+        );
+        assert_eq!(
+            third.selected, 1,
+            "the reverted file still selects its test: {third:?}"
+        );
+        assert_eq!(
+            third.passed, 1,
+            "a cache-skipped test must still be reported as passing: {third:?}"
+        );
+        assert_eq!(third.failed, 0);
+        assert_eq!(
+            third.cached, 1,
+            "the pass must be reported as served from cache, not as a fresh run: {third:?}"
+        );
+        assert_eq!(
+            third.cached_test_ids,
+            vec!["test_foo.py::test_math".to_string()]
+        );
+        assert_eq!(
+            executions(&counter),
+            2,
+            "THE FEATURE: the test must NOT have been executed a third time -- its dependencies are \
+             byte-identical to a state it already passed in"
+        );
+    }
+
+    /// THE FAIL EXCLUSION. A test that failed must always run again, even once its
+    /// files are reverted to content it previously passed on, and a failure must never
+    /// be served from cache either. Caching a failure could report a stale failure for
+    /// a test that something outside the file contents has since fixed; re-running a
+    /// test that did not need it costs only time.
+    #[tokio::test]
+    async fn a_test_that_failed_is_always_re_executed_and_a_failure_is_never_served_from_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-fail-test-{}",
+            std::process::id()
+        ));
+        let counter =
+            std::env::temp_dir().join(format!("nitrod-cache-fail-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let good = fs::read_to_string(dir.join("foo.py")).unwrap();
+        let broken = "def add(a, b):\n    return a + b + 1\n".to_string();
+
+        // Run 1: fallback, the test really runs and passes on `good`.
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(first.passed, 1);
+        assert_eq!(executions(&counter), 1);
+
+        // Run 2: the agent breaks it. The test runs and FAILS.
+        fs::write(dir.join("foo.py"), &broken).unwrap();
+        let second = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(
+            second.failed, 1,
+            "the broken edit must make the test fail: {second:?}"
+        );
+        assert_eq!(second.cached, 0);
+        assert_eq!(executions(&counter), 2);
+
+        // Run 3: the agent reverts to `good` -- content the test DID pass on, back in
+        // run 1. It must still run for real: the test's last recorded outcome is a
+        // failure, and this crate resolves that uncertainty toward running.
+        fs::write(dir.join("foo.py"), &good).unwrap();
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 3",
+        );
+        assert_eq!(
+            third.cached, 0,
+            "a test whose last outcome was a failure must never be cache-skipped: {third:?}"
+        );
+        assert_eq!(third.passed, 1);
+        assert_eq!(
+            executions(&counter),
+            3,
+            "the test must have really re-executed after its failure, not been served a cached pass"
+        );
+
+        // Run 4: the agent re-applies the exact same broken content it already failed
+        // on. A cached failure would be reported here without running anything; there
+        // is no such thing, so it runs and fails for real.
+        fs::write(dir.join("foo.py"), &broken).unwrap();
+        let fourth = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 4",
+        );
+        assert_eq!(
+            fourth.cached, 0,
+            "a failing result must never be served from cache: {fourth:?}"
+        );
+        assert_eq!(fourth.failed, 1);
+        assert_eq!(fourth.failures[0].id, "test_foo.py::test_math");
+        assert_eq!(
+            executions(&counter),
+            4,
+            "the previously-failing content must be re-executed, not cached"
+        );
+    }
+
+    /// The cache compares EVERY file a test depends on, not just the one that
+    /// triggered selection. Here the test depends on `foo.py`, `bar.py` and its own
+    /// file; a run whose only difference is `bar.py` must miss the cache and really
+    /// execute, even though `foo.py` and the test file are in a state that has passed.
+    #[tokio::test]
+    async fn touching_any_single_dependency_invalidates_the_cached_pass() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-dep-test-{}",
+            std::process::id()
+        ));
+        let counter =
+            std::env::temp_dir().join(format!("nitrod-cache-dep-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let original_foo = fs::read_to_string(dir.join("foo.py")).unwrap();
+
+        // Run 1: fallback, real execution, pass recorded for (foo.py, bar.py, test_foo.py).
+        expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(executions(&counter), 1);
+
+        // Run 2: edit foo.py, real execution, second passing state recorded.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(executions(&counter), 2);
+
+        // Run 3: revert foo.py -- a cache hit, establishing that the cache really is
+        // live in this fixture, so run 4's miss below is attributable to bar.py alone.
+        fs::write(dir.join("foo.py"), &original_foo).unwrap();
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 3",
+        );
+        assert_eq!(
+            third.cached, 1,
+            "reverting foo.py must hit the cache: {third:?}"
+        );
+        assert_eq!(executions(&counter), 2);
+
+        // Run 4: a DIFFERENT dependency moves. foo.py and test_foo.py are untouched
+        // and in a state that has passed, but bar.py is not, so the recorded
+        // fingerprint -- which covers all three -- cannot match.
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b + 0\n").unwrap();
+        let fourth = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 4",
+        );
+        assert_eq!(
+            fourth.fallback_reason, None,
+            "bar.py is a known file, so this is the selective path: {fourth:?}"
+        );
+        assert_eq!(fourth.selected, 1);
+        assert_eq!(
+            fourth.cached, 0,
+            "a change to any single dependency must invalidate the cached pass, even when the others match: {fourth:?}"
+        );
+        assert_eq!(fourth.passed, 1);
+        assert_eq!(
+            executions(&counter),
+            3,
+            "the test must really have re-executed after bar.py changed"
+        );
+    }
+
+    /// CONSTRAINT 3: a test pulled in by the safety-invariant fallback must never be
+    /// cache-skipped, however well its own dependencies match a recorded pass. The
+    /// fallback fires precisely because the graph has no coverage data for something
+    /// that changed -- so the unknown file may well affect this test in a way its
+    /// known dependency hashes cannot show. Skipping there would gut the one
+    /// mechanism that exists for the case where confidence is absent.
+    ///
+    /// Constructed so that the cache WOULD hit if it were consulted: the tree is
+    /// reverted to exactly the state of a recorded pass, and only then is an unknown
+    /// file added.
+    #[tokio::test]
+    async fn a_fallback_selected_test_is_never_cache_skipped_even_when_its_dependencies_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-fallback-test-{}",
+            std::process::id()
+        ));
+        let counter = std::env::temp_dir().join(format!(
+            "nitrod-cache-fallback-counter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let original = fs::read_to_string(dir.join("foo.py")).unwrap();
+
+        // Runs 1 and 2 establish two recorded passing states, exactly as in the
+        // cache-hit test above.
+        expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(executions(&counter), 2);
+
+        // Revert to run 1's state -- which on its own would be a cache hit -- and add
+        // a file the graph has never seen, which is what trips the fallback.
+        fs::write(dir.join("foo.py"), &original).unwrap();
+        fs::write(dir.join("helpers.py"), "def helper():\n    return 42\n").unwrap();
+
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 3",
+        );
+        let reason = third.fallback_reason.clone().unwrap_or_else(|| {
+            panic!(
+                "a file with no coverage data must trip the safety-invariant fallback: {third:?}"
+            )
+        });
+        assert!(
+            reason.contains("helpers.py"),
+            "the fallback must name the file that caused it: {reason}"
+        );
+        assert_eq!(
+            third.cached, 0,
+            "a fallback run must never serve a result from cache: {third:?}"
+        );
+        assert_eq!(
+            executions(&counter),
+            3,
+            "the fallback must really execute the test even though its own dependencies are byte-identical \
+             to a recorded pass -- the fallback exists because confidence is absent"
+        );
+        assert_eq!(third.passed, 1);
+    }
+
+    /// A project whose single test depends on `foo.py` AND on a flag file living
+    /// outside the project directory, so the flag is invisible to nitro's content
+    /// scan. That is the whole point: it makes the test's outcome change for a reason
+    /// no fingerprint can see, which is exactly the situation the wipe-on-failure rule
+    /// exists to handle.
+    fn write_fixture_project_with_an_external_flag(
+        dir: &std::path::Path,
+        counter: &std::path::Path,
+        flag: &std::path::Path,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(flag, "ok").unwrap();
+        // Committed as C0, then edited below, so a `--base-ref HEAD` run has a real
+        // git-visible diff to select on.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            format!(
+                "from foo import add\n\n\ndef test_add():\n    \
+                 with open({counter:?}, \"a\") as handle:\n        handle.write(\"x\")\n    \
+                 with open({flag:?}) as handle:\n        assert handle.read().strip() == \"ok\"\n    \
+                 assert add(1, 2) == 3\n",
+                counter = counter.to_string_lossy(),
+                flag = flag.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        git_init_and_commit(dir);
+    }
+
+    /// THE REGRESSION TEST for the invalidation gap found in review.
+    ///
+    /// Cache invalidation used to sit inside the same `if let Some(current) =
+    /// &scanned_hashes` guard as the pass-recording, but only pass-recording needs the
+    /// hashes. A `--base-ref` run -- reachable straight from the CLI, and what the
+    /// correctness-validation harness uses -- never scans them, so a failure observed
+    /// during one left every stale passing fingerprint intact. The next plain run then
+    /// reported a cached PASS for a test that had failed one run earlier on
+    /// byte-identical content: nitro claiming a test passes when it was just watched
+    /// fail, which is precisely the failure mode this project exists to prevent.
+    ///
+    /// The break is deliberately made in the external flag file rather than in a source
+    /// file, so the tree's content hashes are identical to a state that really did pass
+    /// and the stale fingerprint genuinely matches. A break in `foo.py` would change the
+    /// fingerprint and the cache would miss for the wrong reason, proving nothing.
+    #[tokio::test]
+    async fn a_failure_observed_on_a_base_ref_run_invalidates_the_cache_for_later_plain_runs() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-baseref-test-{}",
+            std::process::id()
+        ));
+        let counter = std::env::temp_dir().join(format!(
+            "nitrod-cache-baseref-counter-{}",
+            std::process::id()
+        ));
+        let flag =
+            std::env::temp_dir().join(format!("nitrod-cache-baseref-flag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_external_flag(&dir, &counter, &flag);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        // C1: an uncommitted edit, so `--base-ref HEAD` below has something to report.
+        let c1 = "def add(a, b):\n    return a + b + 0\n".to_string();
+        fs::write(dir.join("foo.py"), &c1).unwrap();
+
+        // Run 1 (plain): fallback, real execution, passes -> fingerprint for the C1 tree.
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(first.passed, 1);
+        assert_eq!(executions(&counter), 1);
+
+        // Run 2 (plain): C2, real execution, passes -> a second fingerprint, and the
+        // recorded baseline moves to the C2 tree.
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b + 0 + 0\n",
+        )
+        .unwrap();
+        let second = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(second.passed, 1);
+        assert_eq!(executions(&counter), 2);
+
+        // Back to C1 -- a tree state whose fingerprint is cached as passing -- and break
+        // the test through the one input no content hash can see.
+        fs::write(dir.join("foo.py"), &c1).unwrap();
+        fs::write(&flag, "broken").unwrap();
+
+        // Run 3 (--base-ref HEAD): git reports foo.py as differing from the commit, so
+        // the test is selected and really runs. It fails, for real.
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, Some("HEAD"), state.clone(), timeout).await,
+            "run 3 (--base-ref)",
+        );
+        assert_eq!(
+            third.failed, 1,
+            "the broken flag must make the base-ref run fail: {third:?}"
+        );
+        assert_eq!(
+            third.cached, 0,
+            "a --base-ref run never serves from cache: {third:?}"
+        );
+        assert_eq!(
+            executions(&counter),
+            3,
+            "the base-ref run must really have executed the test"
+        );
+
+        // Run 4 (plain): the tree is still C1, which differs from the recorded baseline
+        // (C2), so the test is selected again -- and its C1 fingerprint is exactly the
+        // one run 1 recorded as passing. THE BUG: before the fix, run 3's failure never
+        // reached the cache, so this reported `cached: 1, passed: 1` for a test that had
+        // just failed, without running it.
+        let fourth = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 4",
+        );
+        assert_eq!(
+            fourth.cached, 0,
+            "a failure observed on ANY run path must empty that test's cache -- reporting a cached pass \
+             for a test watched failing one run earlier is the exact failure this crate exists to prevent: {fourth:?}"
+        );
+        assert_eq!(
+            executions(&counter),
+            4,
+            "the test must really have re-executed rather than being served from cache"
+        );
+        assert_eq!(
+            fourth.failed, 1,
+            "and it must fail again, because it is still broken: {fourth:?}"
+        );
+        assert_eq!(fourth.passed, 0);
+    }
+
+    /// The second instance of the same root cause, found by code-reading during review
+    /// and pinned here empirically.
+    ///
+    /// `nitro_worker` can report a pytest-level `error` ALONGSIDE results for tests that
+    /// did produce verdicts before it gave up (pytest exit codes 2/3/4 after some tests
+    /// already ran -- see `_run_tests`). `handle_run_with_timeout` returns
+    /// `ClientResponse::Error` on any non-`None` error, so anything placed after that
+    /// return never sees those very real failures.
+    ///
+    /// Driven with a fake worker because producing a genuine "error plus partial
+    /// results" response from real pytest reliably is far harder than the property being
+    /// tested. The assertion is made against the PERSISTED graph, not the in-memory one,
+    /// because this arm returns before the run's normal save: an invalidation that never
+    /// reached disk would be silently undone by the next daemon restart.
+    #[tokio::test]
+    async fn a_failure_reported_alongside_a_worker_error_still_invalidates_the_cache_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-error-test-{}",
+            std::process::id()
+        ));
+        let counter =
+            std::env::temp_dir().join(format!("nitrod-cache-error-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let timeout = std::time::Duration::from_secs(30);
+        let test_id = "test_foo.py::test_math";
+
+        // Run 1, real worker: the test really runs and passes, so a real fingerprint is
+        // recorded and persisted.
+        let first_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, first_state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(first.passed, 1);
+
+        // The precondition, asserted rather than assumed: the graph on disk really does
+        // hold a cached pass for the tree as it stands.
+        let scan = nitro_core::diff::hash_working_tree(&dir).unwrap();
+        let saved = crate::persist::load(&dir);
+        assert!(
+            saved.has_cached_pass(test_id, &saved.dependency_index(), &scan),
+            "the persisted graph must hold a cached pass before the failing run, or this test proves nothing"
+        );
+
+        // A worker that answers normally but reports a failing result TOGETHER with a
+        // pytest-level error -- the shape `_run_tests` produces when pytest gives up
+        // after some tests have already produced verdicts.
+        write_fake_worker(
+            &dir,
+            &format!(
+                "import json\nimport sys\n\nsys.stdin.readline()\n\
+                 print(json.dumps({{\"results\": [{{\"id\": {test_id:?}, \"passed\": False, \
+                 \"duration_ms\": 1, \"failure_detail\": \"boom\", \"executed\": True}}], \
+                 \"coverage\": {{}}, \"error\": \"pytest exited with 2\"}}))\nsys.stdout.flush()\n"
+            ),
+        );
+
+        // A fresh ProjectState so the fake worker is the one that gets spawned.
+        let second_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        match handle_run_with_timeout(&project_path, None, second_state.clone(), timeout).await {
+            ClientResponse::Error { message } => {
+                assert!(
+                    message.contains("worker run failed"),
+                    "expected the worker error to surface: {message}"
+                )
+            }
+            ClientResponse::RunResult(r) => {
+                panic!("expected an Error response for a worker-reported error: {r:?}")
+            }
+        }
+
+        // The failure was real, so the cached pass must be gone -- and gone on DISK, not
+        // just in the memory of a daemon that may be restarted at any moment.
+        let reloaded = crate::persist::load(&dir);
+        assert!(
+            !reloaded.has_cached_pass(test_id, &reloaded.dependency_index(), &scan),
+            "a failure reported alongside a worker error must still empty that test's cache, and the \
+             wipe must be persisted -- this arm returns before the run's normal save"
+        );
+    }
+
+    /// THE REGRESSION TEST for the gap POOLING opens in the invalidation rule.
+    ///
+    /// `apply_run_result`'s invalidation loop only sees results that reach it. A
+    /// pooled run writes a command to every worker and then reads the replies in
+    /// turn, so worker 1 can hand back a `WorkerResponse` containing a real, observed
+    /// FAILURE and worker 2 can then die -- at which point `WorkerPool::run_tests`
+    /// returns `Err` and the already-collected responses are discarded with it. The
+    /// failure was genuinely observed and never reaches the invalidation loop, so
+    /// without `run::invalidate_dispatched` the test's stale passing fingerprint
+    /// survives; the hashes stay stale on an errored run, so the next plain run
+    /// re-selects that test and serves it a cached PASS on content it was just
+    /// watched fail. A single warm worker could not produce this -- one that dies
+    /// delivers no results at all -- so it is new to pooling, and it is the same
+    /// class of bug the unconditional invalidation was written to close.
+    ///
+    /// Driven with a single dead fake worker rather than a real two-worker race: the
+    /// fix is uniform (any dispatched selective run whose outcomes never came back
+    /// wipes them all), so the property is exactly as well pinned, and a test that
+    /// depends on winning a race between two subprocesses would be flaky. The
+    /// assertion is on the PERSISTED graph, because this arm evicts the project from
+    /// `state` -- an in-memory wipe would be thrown away with it.
+    #[tokio::test]
+    async fn a_dispatched_run_that_never_reported_back_still_empties_the_cache_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-dispatch-lost-test-{}",
+            std::process::id()
+        ));
+        let counter = std::env::temp_dir().join(format!(
+            "nitrod-cache-dispatch-lost-counter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        // The fake worker below has to live in the project directory (that is where
+        // `python3 -m nitro_worker` looks first), but a new file there is a file the
+        // graph has no coverage for, which would trip the safety fallback and make
+        // run 2 a fallback rather than the SELECTIVE dispatch this test needs.
+        // Gitignoring it keeps it out of the content scan entirely, and committing
+        // the `.gitignore` with the fixture keeps that file itself from being the
+        // unknown one.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".gitignore"), "nitro_worker.py\n").unwrap();
+        write_fixture_project_with_an_execution_counter(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let timeout = std::time::Duration::from_secs(30);
+        let test_id = "test_foo.py::test_math";
+
+        // Run 1, real worker: fallback, the test really runs and passes, so a real
+        // fingerprint for this tree is recorded and persisted.
+        let first_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, first_state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(first.passed, 1);
+
+        // The state whose cached pass must not survive, captured before anything
+        // else moves. The precondition is asserted, not assumed.
+        let passing_scan = nitro_core::diff::hash_working_tree(&dir).unwrap();
+        let saved = crate::persist::load(&dir);
+        assert!(
+            saved.has_cached_pass(test_id, &saved.dependency_index(), &passing_scan),
+            "the persisted graph must hold a cached pass before the lost run, or this test proves nothing"
+        );
+
+        // Edit a known file so run 2 is a SELECTIVE dispatch (explicit IDs) rather
+        // than a fallback -- a fallback passes no IDs and stays on the primary
+        // worker, where no sibling's results could be lost.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+
+        // A worker that reads its command and dies without answering: exactly the
+        // transport failure that discards whatever siblings had already returned.
+        write_fake_worker(&dir, "import sys\nsys.stdin.readline()\nsys.exit(0)\n");
+
+        let second_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        match handle_run_with_timeout(&project_path, None, second_state.clone(), timeout).await {
+            ClientResponse::Error { message } => assert!(
+                message.contains("worker run failed"),
+                "expected the transport failure to surface: {message}"
+            ),
+            ClientResponse::RunResult(r) => {
+                panic!("expected an Error response for a dead worker: {r:?}")
+            }
+        }
+        assert!(
+            !second_state
+                .lock()
+                .await
+                .contains_key(&PathBuf::from(&project_path)),
+            "the pool must still be evicted -- the cache wipe must not have cost the eviction"
+        );
+
+        // Nothing about run 1's content changed, so its fingerprint would still match
+        // a later run that reverted to it -- only the wipe can stop that being served
+        // as a cached pass.
+        let reloaded = crate::persist::load(&dir);
+        assert!(
+            !reloaded.has_cached_pass(test_id, &reloaded.dependency_index(), &passing_scan),
+            "a dispatched run whose outcomes never came back must empty the cache for every test it \
+             dispatched, and the wipe must be persisted -- this arm evicts the graph from memory"
+        );
+    }
+
+    /// Two independent modules, each with its own test, each recording its own mark
+    /// in the shared counter file whenever it really executes -- so a single run can
+    /// be asked which of the two actually ran.
+    fn write_fixture_project_with_two_counted_tests(
+        dir: &std::path::Path,
+        counter: &std::path::Path,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b\n").unwrap();
+        for (test_file, module, mark, call, expected) in [
+            ("test_foo.py", "foo", 'f', "add(1, 2)", 3),
+            ("test_bar.py", "bar", 'b', "mul(2, 3)", 6),
+        ] {
+            fs::write(
+                dir.join(test_file),
+                format!(
+                    "from {module} import *\n\n\ndef test_{module}():\n    \
+                     with open({counter:?}, \"a\") as handle:\n        handle.write({mark:?})\n    \
+                     assert {call} == {expected}\n",
+                    counter = counter.to_string_lossy(),
+                    mark = mark.to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        git_init_and_commit(dir);
+    }
+
+    /// How many times the test marked `mark` has really executed.
+    fn executions_of(counter: &std::path::Path, mark: char) -> usize {
+        fs::read_to_string(counter)
+            .map(|c| c.matches(mark).count())
+            .unwrap_or(0)
+    }
+
+    /// One run, both outcomes: a selection where some tests are served from cache and
+    /// others really execute. This is the path a real agent session spends its time
+    /// in -- reverting one thing while still working on another -- and it is the only
+    /// path where the summary has to MERGE the two, rather than reporting a batch that
+    /// is entirely one or entirely the other.
+    ///
+    /// Everything about the merged summary is asserted, because it is arithmetic that
+    /// nothing else exercises: the cached test counts toward `selected` and `passed`,
+    /// the executed one contributes its own real failure, and `cached_test_ids` names
+    /// exactly the test that was not run.
+    #[tokio::test]
+    async fn a_run_can_serve_one_test_from_cache_while_really_executing_another() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-cache-mixed-test-{}",
+            std::process::id()
+        ));
+        let counter =
+            std::env::temp_dir().join(format!("nitrod-cache-mixed-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&counter);
+        write_fixture_project_with_two_counted_tests(&dir, &counter);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let original_foo = fs::read_to_string(dir.join("foo.py")).unwrap();
+
+        // Run 1: fallback, both tests really run and pass.
+        let first = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 1",
+        );
+        assert_eq!(
+            first.passed, 2,
+            "the fallback run must run both tests: {first:?}"
+        );
+        assert_eq!(
+            (executions_of(&counter, 'f'), executions_of(&counter, 'b')),
+            (1, 1)
+        );
+
+        // Run 2: edit foo.py. Only foo's test is selected, and it really runs --
+        // giving foo's test a second recorded passing state.
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+        let second = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 2",
+        );
+        assert_eq!(second.selected, 1);
+        assert_eq!(
+            (executions_of(&counter, 'f'), executions_of(&counter, 'b')),
+            (2, 1)
+        );
+
+        // Run 3: revert foo.py to the state run 1 passed on, and independently break
+        // bar.py. Both files changed since run 2, so BOTH tests are selected -- but
+        // only bar's test has anything new to learn.
+        fs::write(dir.join("foo.py"), &original_foo).unwrap();
+        fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b + 1\n").unwrap();
+
+        let third = expect_run_result(
+            handle_run_with_timeout(&project_path, None, state.clone(), timeout).await,
+            "run 3",
+        );
+        assert_eq!(
+            third.fallback_reason, None,
+            "both files are known, so this is the selective path: {third:?}"
+        );
+        assert_eq!(
+            third.selected, 2,
+            "both tests were selected; the cached one still counts as selected: {third:?}"
+        );
+        assert_eq!(
+            third.cached, 1,
+            "exactly one of the two must be served from cache: {third:?}"
+        );
+        assert_eq!(
+            third.cached_test_ids,
+            vec!["test_foo.py::test_foo".to_string()]
+        );
+        assert_eq!(
+            third.passed, 1,
+            "the cached pass must be counted as a pass in the merged summary: {third:?}"
+        );
+        assert_eq!(third.failed, 1);
+        assert_eq!(third.failures.len(), 1);
+        assert_eq!(third.failures[0].id, "test_bar.py::test_bar");
+        assert_eq!(
+            (executions_of(&counter, 'f'), executions_of(&counter, 'b')),
+            (2, 2),
+            "foo's test must not have been executed a third time, and bar's must really have run"
+        );
     }
 
     #[tokio::test]

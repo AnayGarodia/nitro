@@ -9,6 +9,24 @@ pub struct TestResult {
     pub passed: bool,
     pub duration_ms: u64,
     pub failure_detail: Option<String>,
+    /// True only when the test really ran its body to a verdict. False for a test
+    /// that was collected but never executed -- a `skip`, a `skipif`, an
+    /// `importorskip`, an `xfail`. The worker reports such a test with
+    /// `passed: true` (nothing failed), and for the run summary that is the right
+    /// answer, but it is NOT evidence that the test passes on this content.
+    ///
+    /// The result cache needs that distinction: caching a skip as a confirmed pass
+    /// would mean a test that starts running again -- because an optional dependency
+    /// got installed, or an environment variable changed, neither of which a content
+    /// hash can see -- would be reported as passing from cache without ever having
+    /// executed. A skipped test's recorded coverage is also just its import lines, so
+    /// its dependency set does not describe what it really depends on either.
+    ///
+    /// Phrased positively, and defaulting to FALSE on deserialize, so that a response
+    /// from an older worker that doesn't send this field reads as "not known to have
+    /// executed" and is simply never cached. The mismatch costs speed, never safety.
+    #[serde(default)]
+    pub executed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +92,20 @@ pub struct RunSummary {
     /// establish confident coverage -- surfaced to the user/agent so a fallback
     /// run is never silently indistinguishable from a normal selective run.
     pub fallback_reason: Option<String>,
+    /// How many of the `selected` tests were reported from the result cache instead
+    /// of being executed: their dependency files are byte-identical to a state in
+    /// which they have already been observed to pass.
+    ///
+    /// They are counted in `selected` and in `passed`, because from the caller's
+    /// point of view the answer is the same answer. This field exists so that
+    /// "ran and passed" and "already known to pass on exactly this content" are
+    /// still distinguishable -- a tool that silently reports results it did not
+    /// produce is a tool nobody can debug.
+    #[serde(default)]
+    pub cached: usize,
+    /// The IDs behind `cached`, for `--verbose` output. Empty when `cached` is 0.
+    #[serde(default)]
+    pub cached_test_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +151,8 @@ mod tests {
             failed: 0,
             failures: vec![],
             fallback_reason: None,
+            cached: 0,
+            cached_test_ids: vec![],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();
@@ -129,6 +163,33 @@ mod tests {
             }
             ClientResponse::Error { .. } => panic!("expected RunResult"),
         }
+    }
+
+    /// A worker response predating the `executed` field must still parse, and the
+    /// result must come back NOT known to have executed -- so a daemon paired with an
+    /// older worker simply never caches anything rather than caching a skip as a
+    /// confirmed pass. The mismatch costs speed, never safety.
+    #[test]
+    fn a_worker_response_without_the_executed_field_parses_as_not_known_to_have_executed() {
+        let legacy = r#"{"results":[{"id":"test_a","passed":true,"duration_ms":3,"failure_detail":null}],"coverage":{}}"#;
+        let response: WorkerResponse =
+            serde_json::from_str(legacy).expect("an older worker's response must still parse");
+        assert!(response.results[0].passed);
+        assert!(
+            !response.results[0].executed,
+            "absence of the field must not be read as 'it executed'"
+        );
+    }
+
+    /// A `RunSummary` from before the result cache existed must still parse, with no
+    /// cached tests -- the pre-feature meaning of every summary.
+    #[test]
+    fn a_run_summary_without_the_cache_fields_parses_with_nothing_cached() {
+        let legacy = r#"{"selected":2,"total":9,"passed":2,"failed":0,"failures":[],"fallback_reason":null}"#;
+        let summary: RunSummary =
+            serde_json::from_str(legacy).expect("a pre-result-cache summary must still parse");
+        assert_eq!(summary.cached, 0);
+        assert!(summary.cached_test_ids.is_empty());
     }
 
     /// `ClientResponse::RunResult` is exercised above, but `Error` never was --

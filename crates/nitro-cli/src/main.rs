@@ -128,6 +128,23 @@ fn print_response(response: ClientResponse, verbose: bool) {
                 "{} selected, {} passed, {} failed",
                 summary.selected, summary.passed, summary.failed
             );
+            // A cached result is still a real answer, but it is not a fresh
+            // execution, and a tool that reports results it did not just produce
+            // without saying so is one nobody can debug when it's wrong. Always
+            // printed (not only under --verbose) when any test was served this way;
+            // --verbose additionally names them. Identical on both paths, since
+            // `nitro run` and `nitro run --no-daemon` both print through here.
+            if summary.cached > 0 {
+                println!(
+                    "  {} of those not re-executed: unchanged since a recorded pass, reported from cache",
+                    summary.cached
+                );
+                if verbose {
+                    for id in &summary.cached_test_ids {
+                        println!("  CACHED {id} (last known result: pass, dependencies byte-identical since)");
+                    }
+                }
+            }
             if summary.failed > 0 || verbose {
                 for failure in &summary.failures {
                     println!("  FAIL {}", failure.id);

@@ -13,6 +13,15 @@
 //! the other (see `nitrod`'s integration tests, and `nitro-cli`'s
 //! `daemon_and_ci_paths_produce_interchangeable_graphs` test).
 //!
+//! The RESULT CACHE lives here too, and for the same reason. Deciding that a
+//! selected test need not be executed -- because every file it depends on is
+//! byte-identical to a state in which it has already been observed to pass -- is
+//! a decision about WHAT RUNS, not about how it runs, so it belongs on this side
+//! of the split alongside selection rather than in `crate::pool`. Putting it here
+//! also gives it exactly one production call site (`plan`'s final arm) reached by
+//! the daemon and the CI path alike, which is what makes the ordering guarantee
+//! below checkable by reading one function instead of two.
+//!
 //! What is deliberately NOT here: anything about how test IDs actually get
 //! run (spawning a worker, timeouts, retrying/evicting a wedged process). The
 //! daemon keeps a `WarmWorker` alive across many calls under an async lock;
@@ -97,24 +106,95 @@ pub enum RunPlan {
     /// The safety invariant fired: run every known test. Carries the reason,
     /// which callers must surface (`RunSummary::fallback_reason`) rather than
     /// let a fallback run look like an ordinary selective one.
+    ///
+    /// Carries no cached IDs, and cannot: this variant is produced by the arm
+    /// that returns BEFORE the result cache is consulted at all.
     Fallback(String),
-    /// Run exactly these test IDs.
-    Selective(Vec<String>),
+    /// Every selected test was already known to pass on exactly this content.
+    /// There is no worker round trip at all -- not a shorter pytest run, no
+    /// pytest run. See `all_cached` for the response and the graph write.
+    AllCached(Vec<String>),
+    /// Run exactly `to_run` (never empty -- an empty one is `AllCached`), and
+    /// report `cached_ids` as passes that were not re-executed.
+    Selective {
+        to_run: Vec<String>,
+        cached_ids: Vec<String>,
+    },
 }
 
-/// Classifies a `SelectionResult` into what the caller should do. Shared so
-/// "empty selection with no fallback means nothing to run, not run
+/// Classifies a `SelectionResult` into what the caller should do, and -- for a
+/// confidently-selected batch only -- splits it into the tests that must really
+/// execute and the ones the graph already knows the answer for.
+///
+/// Shared so "empty selection with no fallback means nothing to run, not run
 /// everything" and "a fallback reason means run everything, not just the
 /// (possibly empty) `test_ids` list" are decided identically by every caller
 /// -- see `nitro_core::graph::DependencyGraph::impacted_tests`'s own doc for
 /// why those two are different outcomes, not the same one.
-pub fn plan(selection: SelectionResult) -> RunPlan {
+///
+/// # The result cache, and the ordering that makes it safe
+///
+/// The `else` arm below is THE cache split, and the only non-test place in the
+/// whole workspace that calls `DependencyGraph::has_cached_pass` -- both entry
+/// points reach it through here. Every test it sees was
+/// selected by normal, confident, coverage-based selection, because the fallback
+/// arm returned several lines earlier -- so the graph knows the complete set of
+/// files each of them depends on. A test whose whole dependency set is
+/// byte-identical to a state in which it has already been observed to pass cannot
+/// produce a different result by running again, so its execution is skipped and the
+/// known pass is reported instead. That is faster than even a selective run,
+/// because the fastest test is the one that doesn't run.
+///
+/// Three properties are load-bearing, in this order:
+///
+/// - NEVER ON THE FALLBACK PATH. A fallback means the graph could not establish
+///   confident coverage for something that changed, and a cache built on that same
+///   coverage data has nothing trustworthy to say about it -- a test whose known
+///   dependencies are all unchanged may still be affected by the very file the graph
+///   knows nothing about. Suppressing runs on the one path that exists because
+///   confidence is absent would defeat the point of having it. Structural, not
+///   merely observed: `RunPlan::Fallback` is returned from the first arm, so a
+///   fallback-selected test can never reach the cache check at all.
+/// - ONE CALL SITE. `has_cached_pass` is called here and in no other production
+///   code, by the daemon and the CI path alike (both call `plan`). Pooling did not
+///   change that: `crate::pool` receives an already-cache-filtered list of IDs and
+///   has no access to the graph at all, so there is nowhere else a test could be
+///   checked against the cache. A second call site is the shape in which this
+///   feature would regress, so there must not be one.
+/// - GATED ON `scanned_hashes`. A `--base-ref` run asks git's question and never
+///   scans or records content hashes, so there is nothing to compare against and
+///   every selected test runs for real -- exactly as before this feature existed.
+///
+/// Everything about WHICH tests are eligible lives in
+/// `DependencyGraph::has_cached_pass`; the rules above are the ones that must live
+/// here, at the call site.
+pub fn plan(
+    selection: SelectionResult,
+    graph: &DependencyGraph,
+    scanned_hashes: Option<&HashMap<String, String>>,
+) -> RunPlan {
     if let Some(reason) = selection.fallback_reason {
         RunPlan::Fallback(reason)
     } else if selection.test_ids.is_empty() {
         RunPlan::NothingToRun
     } else {
-        RunPlan::Selective(selection.test_ids)
+        let mut to_run = selection.test_ids;
+        let mut cached_ids = Vec::new();
+        if let Some(current) = scanned_hashes {
+            // Built once for the whole request rather than per test: it is derived
+            // from the entire `file_to_tests` map each time.
+            let index = graph.dependency_index();
+            let (cached, rest): (Vec<String>, Vec<String>) = to_run
+                .into_iter()
+                .partition(|id| graph.has_cached_pass(id, &index, current));
+            cached_ids = cached;
+            to_run = rest;
+        }
+        if to_run.is_empty() {
+            RunPlan::AllCached(cached_ids)
+        } else {
+            RunPlan::Selective { to_run, cached_ids }
+        }
     }
 }
 
@@ -149,7 +229,86 @@ pub fn nothing_to_run(
         failed: 0,
         failures: vec![],
         fallback_reason: None,
+        cached: 0,
+        cached_test_ids: vec![],
     })
+}
+
+/// Builds the response for `RunPlan::AllCached`: every selected test was already
+/// known to pass on exactly this content, so no worker is contacted at all.
+///
+/// The hashes are still recorded, on the same terms as `nothing_to_run` and with
+/// the same skip-the-write-if-nothing-moved guard: reaching this means every
+/// changed file was known to the graph and every test it selected has a confirmed
+/// pass for the current contents, so nitro really has reacted to this tree. Leaving
+/// them stale would re-report the same files as changed forever.
+pub fn all_cached(
+    project_path: &Path,
+    graph: &mut DependencyGraph,
+    scanned_hashes: Option<&HashMap<String, String>>,
+    cached_ids: Vec<String>,
+) -> ClientResponse {
+    if let Some(current) = scanned_hashes {
+        if graph.file_hashes() != current {
+            graph.record_file_hashes(current.clone());
+            let _ = crate::persist::save(project_path, graph);
+        }
+    }
+    let cached = cached_ids.len();
+    ClientResponse::RunResult(RunSummary {
+        selected: cached,
+        total: cached.max(graph.known_files().len()),
+        passed: cached,
+        failed: 0,
+        failures: vec![],
+        fallback_reason: None,
+        cached,
+        cached_test_ids: cached_ids,
+    })
+}
+
+/// Wipes the cached passes of every test that was dispatched to a run whose
+/// outcomes never came back -- a transport failure or a timeout -- and persists
+/// that immediately.
+///
+/// This exists because of the pooled dispatch shape specifically. A pooled run
+/// writes a command to every worker and then reads the replies in turn, so worker
+/// 1 can hand back a `WorkerResponse` containing a real, observed FAILURE and
+/// worker 2 can then die or hang, at which point `WorkerPool::run_tests` returns
+/// `Err` and those already-collected responses are discarded with it. The failure
+/// really was observed, but it never reaches `apply_run_result`'s invalidation
+/// loop, so without this the test's stale passing fingerprint would survive -- and
+/// since the hashes deliberately stay stale on an errored run, the next plain run
+/// would re-select that test and serve it a cached PASS on content it was just
+/// watched fail. That is the exact bug the unconditional invalidation in
+/// `apply_run_result` was written to close, reachable again through a seam that
+/// did not exist when it was written. A single warm worker could not produce it:
+/// a worker that dies or wedges delivers no results at all, so there is no
+/// observation to lose.
+///
+/// Deliberately uniform rather than "only when a partition really was lost": after
+/// a transport failure or a timeout the outcome of every dispatched test is
+/// unknown, and unknown resolves toward running. It is therefore stricter than
+/// strictly necessary on the single-worker path, where nothing could have been
+/// observed -- over-invalidation, in the safe direction, costing one real run of a
+/// test that might not have needed one.
+///
+/// Only for a `Selective` dispatch. A fallback run passes no explicit IDs and stays
+/// on the primary worker alone (see `crate::pool::WorkerPool::run_tests`), so it
+/// has no siblings whose results could be discarded.
+///
+/// Records NO file hashes, deliberately: this is an errored run, the hashes stay
+/// stale, and the next run therefore re-selects exactly these tests. That is what
+/// makes wiping their fingerprints sufficient rather than merely tidy.
+pub fn invalidate_dispatched(
+    project_path: &Path,
+    graph: &mut DependencyGraph,
+    dispatched: &[String],
+) {
+    for test_id in dispatched {
+        graph.record_non_pass(test_id);
+    }
+    let _ = crate::persist::save(project_path, graph);
 }
 
 /// Folds a completed `WorkerResponse` into the graph and produces the final
@@ -164,13 +323,19 @@ pub fn nothing_to_run(
 /// respective doc comments for why each is needed here specifically (hash
 /// recording must happen only after a run actually completes; the fallback
 /// reason must reach the final summary even though it played no further part
-/// in running the tests themselves).
+/// in running the tests themselves). `cached_ids` comes from `plan`'s cache split
+/// (`RunPlan::Selective`), and is empty on every path that never reached it.
+///
+/// This function also owns BOTH halves of the result cache's update, and the
+/// order they appear in below is the whole of what makes the cache safe. See the
+/// comments on each.
 pub fn apply_run_result(
     project_path: &Path,
     graph: &mut DependencyGraph,
     worker_response: WorkerResponse,
     scanned_hashes: Option<&HashMap<String, String>>,
     fallback_reason: Option<String>,
+    cached_ids: Vec<String>,
 ) -> ClientResponse {
     // The worker empirically confirmed -- each ID independently, via its own
     // solo `pytest --collect-only <that id>` pass; see nitro_worker's
@@ -190,7 +355,53 @@ pub fn apply_run_result(
         let _ = crate::persist::save(project_path, graph);
     }
 
+    // CACHE INVALIDATION. Deliberately unconditional, and deliberately placed here --
+    // before the error return below and outside any `scanned_hashes` guard.
+    //
+    // Every result in hand is a real, completed observation of a test. Any observation
+    // that is not an executed pass -- a failure, or a test that was only collected and
+    // skipped -- means nitro can no longer claim to know that this test passes on ANY
+    // content, so its whole cache goes. Getting the placement wrong here is the one way
+    // this feature can produce the failure the project exists to prevent: reporting a
+    // pass for a test that was just watched fail.
+    //
+    // Not gated on `scanned_hashes`, because invalidation does not need it. Only
+    // `record_pass` (below) needs content hashes to build a fingerprint; wiping needs
+    // only a test ID. Gating both on the same condition meant a `--base-ref` run -- which
+    // never scans content hashes -- observed a failure and left every stale passing
+    // fingerprint intact, so the next plain run served a cached PASS for a test that had
+    // failed one run earlier on byte-identical content. Reproduced end to end; see
+    // `a_failure_observed_on_a_base_ref_run_invalidates_the_cache_for_later_plain_runs`.
+    //
+    // Above the error return, because the worker can report a pytest-level error
+    // ALONGSIDE results for tests that did produce verdicts before it gave up (see
+    // nitro_worker's `_run_tests`). Those failures are just as real as any other, and
+    // returning before wiping them would preserve stale passing fingerprints for tests
+    // observed failing.
+    //
+    // Pooling changes nothing here: `pool::merge_responses` concatenates every
+    // partition's results into the one `worker_response` this loop walks, so a failure
+    // seen by any worker in the pool invalidates exactly as it would have from a single
+    // sequential worker.
+    let mut invalidated_any = false;
+    for result in &worker_response.results {
+        if !(result.passed && result.executed) {
+            graph.record_non_pass(&result.id);
+            invalidated_any = true;
+        }
+    }
+
     if let Some(err) = worker_response.error {
+        // This arm is the only one that returns between the invalidation above and the
+        // save at the end of a completed run, so it has to persist that invalidation
+        // itself. A wipe held only in memory would be undone by the next daemon restart
+        // reloading the stale fingerprints from `.nitro/graph.json` -- which is the same
+        // bug again, just deferred. Nothing else about the graph is saved here: the
+        // hashes deliberately stay stale on an errored run.
+        if invalidated_any {
+            let _ = crate::persist::save(project_path, graph);
+        }
+
         // The worker process itself is healthy and answered normally -- this
         // is pytest reporting it could not complete a collect-and-run pass at
         // all, not a transport failure. Report it as an error rather than
@@ -207,6 +418,35 @@ pub fn apply_run_result(
         }
     }
 
+    // The constructive half of the cache update -- the half that can only ever make a
+    // future run FASTER, never safer. Unlike the invalidation above it is conditional,
+    // on two things:
+    //
+    // - `scanned_hashes`: a fingerprint is meaningless without the content hashes it is
+    //   computed over, and a `--base-ref` run never scans them. Such a run simply
+    //   records no passes. That direction is free: fewer cache entries means more real
+    //   runs.
+    // - reaching this point at all, i.e. after the error return, so a pass reported by a
+    //   run that pytest could not complete is never cached.
+    //
+    // Placed AFTER the coverage loop above, so a test that just gained a dependency is
+    // fingerprinted against its real, current dependency set rather than a stale smaller
+    // one that would then read as "unchanged" while the new file changed.
+    //
+    // Recorded regardless of how the test got selected -- including on a fallback run,
+    // which is where a test's first-ever pass is recorded in practice. Only the SKIP
+    // side of the cache is gated on confident selection (see `plan`); gating the
+    // recording side too would leave the cache permanently empty for exactly the tests
+    // it should serve.
+    if let Some(current) = scanned_hashes {
+        let index = graph.dependency_index();
+        for result in &worker_response.results {
+            if result.passed && result.executed {
+                graph.record_pass(&result.id, &index, current);
+            }
+        }
+    }
+
     // The run completed: pytest collected and ran, and every result is in
     // hand. Only now is it true that nitro has reacted to these file
     // contents, so only now may their hashes be recorded as the baseline the
@@ -216,8 +456,8 @@ pub fn apply_run_result(
     }
     let _ = crate::persist::save(project_path, graph);
 
-    let passed = worker_response.results.iter().filter(|r| r.passed).count();
-    let failed = worker_response.results.len() - passed;
+    let executed_passed = worker_response.results.iter().filter(|r| r.passed).count();
+    let failed = worker_response.results.len() - executed_passed;
     let failures = worker_response
         .results
         .iter()
@@ -225,12 +465,20 @@ pub fn apply_run_result(
         .cloned()
         .collect();
 
+    // Cache-skipped tests count as selected and as passed: they were selected, and
+    // they are known to pass on this exact content. `cached` is what keeps that
+    // distinguishable from a fresh execution rather than silently identical to one.
+    let cached = cached_ids.len();
+    let selected = worker_response.results.len() + cached;
+
     ClientResponse::RunResult(RunSummary {
-        selected: worker_response.results.len(),
-        total: worker_response.results.len().max(graph.known_files().len()),
-        passed,
+        selected,
+        total: selected.max(graph.known_files().len()),
+        passed: executed_passed + cached,
         failed,
         failures,
         fallback_reason,
+        cached,
+        cached_test_ids: cached_ids,
     })
 }
