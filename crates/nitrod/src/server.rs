@@ -365,6 +365,54 @@ mod tests {
         );
     }
 
+    /// Proves the graph genuinely survives a daemon restart, not just that
+    /// `persist::save`/`persist::load` work in isolation (that's covered by
+    /// `persist.rs`'s own tests). A daemon restart is, from `handle_run_with_timeout`'s
+    /// point of view, exactly "a brand-new, empty `ProjectState`" -- the in-memory
+    /// map is gone, but `.nitro/graph.json` on disk is not. So this constructs two
+    /// *separate* `ProjectState`s against the *same* fixture directory: the second
+    /// one stands in for the daemon process having been killed and relaunched.
+    #[tokio::test]
+    async fn the_graph_survives_a_simulated_daemon_restart() {
+        let dir = std::env::temp_dir().join(format!("nitrod-server-restart-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_a_pending_change(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+
+        // "Daemon instance #1": foo.py is unknown to a fresh graph, so the safety
+        // invariant falls back to running everything -- which also establishes real
+        // coverage for foo.py/test_foo.py and, per this task's wiring, persists it to
+        // `.nitro/graph.json` after the run.
+        let first_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let first =
+            handle_run_with_timeout(&project_path, None, first_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        match &first {
+            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+        }
+
+        // "Daemon instance #2": a brand-new, empty `ProjectState` -- nothing carried
+        // over in memory, simulating the daemon process having been killed and
+        // relaunched. The uncommitted change to foo.py from the fixture setup is
+        // still there (never committed, never reverted), so `changed_files` reports
+        // the same diff again. If the graph did NOT survive the restart, foo.py
+        // would be unknown to this fresh state's graph and this would fall back
+        // again, exactly like the first call did.
+        let second_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let second =
+            handle_run_with_timeout(&project_path, None, second_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        match second {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "the graph should have been reloaded from disk after the simulated restart, so foo.py is a known file and this must take the selective path, not fall back again: {r:?}"
+                );
+                assert!(r.selected >= 1, "expected at least the test covering foo.py to be selected: {r:?}");
+            }
+            ClientResponse::Error { message: e } => panic!("expected a RunResult for the post-restart run, got error: {e}"),
+        }
+    }
+
     /// Sets up a git repo with one committed file plus one *uncommitted*
     /// modification, so `changed_files` reports a real diff. On a fresh
     /// `ProjectState`, that unknown-to-the-graph changed file trips the
