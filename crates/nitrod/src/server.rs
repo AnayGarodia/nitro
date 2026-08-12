@@ -107,14 +107,35 @@ async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectSt
         Some(selection.test_ids.clone())
     };
 
-    let worker_response = match tokio::time::timeout(WORKER_RUN_TIMEOUT, worker.run_tests(test_ids)).await {
+    // Bind the timeout's result before matching on it (rather than matching on
+    // the awaited expression directly) so the `worker`/`graph` borrows end
+    // here, before the timeout arm below needs to mutate `state` again.
+    let timeout_result = tokio::time::timeout(WORKER_RUN_TIMEOUT, worker.run_tests(test_ids)).await;
+
+    let worker_response = match timeout_result {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return ClientResponse::Error(format!("worker run failed: {e}")),
         Err(_) => {
+            // The call was cancelled mid-flight, but the underlying process is
+            // still running and may write its response later. Leaving this
+            // WarmWorker in `state` would let the next request for this
+            // project send a new command and then read that stale response
+            // instead -- silently reporting results for a run that never
+            // happened. Evict it so the next request spawns a fresh worker;
+            // losing this project's accumulated graph coverage is safe, since
+            // the safety invariant just makes the next request over-select
+            // rather than under-select.
+            //
+            // This does NOT kill the wedged `python -m nitro_worker` process
+            // itself -- WarmWorker's `child` field is private with no
+            // `kill_on_drop`, so the process leaks until the OS reaps it or
+            // the daemon exits. Killing it needs a change to worker.rs, which
+            // is out of this file's scope; flagged as a follow-up concern.
+            state.remove(&path);
             return ClientResponse::Error(format!(
                 "worker run timed out after {}s -- the nitro_worker process may be wedged",
                 WORKER_RUN_TIMEOUT.as_secs()
-            ))
+            ));
         }
     };
 
