@@ -144,6 +144,18 @@ def _purge_project_modules():
 
 
 def _run_tests(test_ids):
+    # test_ids is Option<Vec<String>> on the Rust side, and the three states it can
+    # carry are NOT interchangeable: None means "run everything" (no test-id args to
+    # pytest), Some([]) means "the diff affects zero tests, run nothing", and
+    # Some([...]) means "run exactly these". `list(test_ids) if test_ids else []`
+    # collapses the first two into one branch, because Python treats `None` and `[]`
+    # as equally falsy -- an explicit empty list would silently run the *entire*
+    # suite instead of nothing. Once the Rust daemon can determine a diff impacts no
+    # tests, it will send exactly Some(vec![]) for that case, so this has to be
+    # handled correctly, not just for None/non-empty.
+    if test_ids is not None and len(test_ids) == 0:
+        return {"results": [], "coverage": {}}
+
     _purge_project_modules()
     plugin = _CoverageCollectorPlugin()
     # This worker is a long-lived subprocess that the daemon talks to over stdin/stdout,
@@ -153,7 +165,7 @@ def _run_tests(test_ids):
     # with our protocol -- fine for a single request/response `communicate()` call, but
     # it corrupts a persistent line-oriented stdout stream. Disable it so stdout carries
     # nothing but our own JSON line.
-    args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids else [])
+    args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids is not None else [])
     pytest.main(args, plugins=[plugin])
     return {"results": plugin.results, "coverage": plugin.coverage_by_test}
 

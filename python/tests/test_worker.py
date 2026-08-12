@@ -82,6 +82,40 @@ def test_worker_runs_only_specified_test_ids(tmp_path: Path):
     assert response["results"][0]["id"] == "test_two.py::test_a"
 
 
+def test_worker_runs_nothing_when_test_ids_is_explicit_empty_list(tmp_path: Path):
+    """`test_ids: []` (an explicit empty list) must mean "run nothing" -- e.g. the
+    Rust side determined a diff impacts zero tests -- and must NOT be treated the
+    same as `test_ids: null` ("run everything"). Python's `if test_ids:` treats
+    `None` and `[]` as equally falsy, so a naive implementation collapses these two
+    very different meanings into one and silently runs the whole suite instead of
+    nothing.
+
+    To prove pytest never actually ran (not just that the results happened to come
+    back empty), the single test here writes a marker file as a side effect
+    regardless of pass/fail. If the marker file exists afterward, pytest executed
+    it despite test_ids being an explicit empty list.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    marker = project / "marker.txt"
+    (project / "test_marker.py").write_text(
+        textwrap.dedent(
+            f"""
+            def test_leaves_a_marker():
+                with open({str(marker)!r}, "w") as f:
+                    f.write("ran")
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": []})
+
+    assert response["results"] == []
+    assert response["coverage"] == {}
+    assert not marker.exists(), "pytest ran despite test_ids being an explicit empty list"
+
+
 def test_worker_reports_failure_detail_on_failing_test(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()
