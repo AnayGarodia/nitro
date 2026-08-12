@@ -114,17 +114,24 @@ Both findings suggest real follow-up work for `nitro-core`/`nitro_worker`
 graph pruning or "retry without the unresolvable ID" fallback for #2), tracked
 outside this task.
 
-**A known gap in this script's own ground-truth parsing, not yet fixed.**
-`full_suite_failures` (kept verbatim per this task's brief) only matches
-`-ra`'s `"FAILED <id> - ..."` lines. pytest's `-ra` short summary also emits
-`"ERROR <id> - ..."` lines for tests whose setup/collection itself errored
-(distinct from a normal assertion failure) -- those are currently invisible to
-`full_suite_failures`, so they never enter `full_failures` and can never be
-counted as a false negative even if Nitro's selection dropped one. This is the
-dangerous direction for a release gate to be wrong in (too lenient, not too
-strict), and should be fixed alongside the two findings above -- add an
-`"ERROR "`-line branch to `full_suite_failures`'s parsing loop, matching the
-same `[len(prefix):].split(" - ", 1)[0]` extraction already used for `FAILED`.
+**Fixed during review: ground-truth parsing previously missed `ERROR` lines.**
+`full_suite_failures` originally only matched `-ra`'s `"FAILED <id> - ..."`
+lines. pytest's `-ra` short summary also emits `"ERROR <id> - ..."` lines for
+tests whose setup/collection itself errored (distinct from a normal assertion
+failure, e.g. a broken fixture) -- those were invisible to `full_suite_failures`,
+so a test that ERRORs in ground truth but gets dropped by Nitro's selection
+would not have tripped the gate at all. That's the dangerous direction for a
+release gate to be wrong in (too lenient, not too strict) given
+`missed = full_failures - nitro_failures` is the entire pass/fail check, so
+this was fixed rather than deferred: `full_suite_failures` now has a mirrored
+`"ERROR "` branch alongside `"FAILED "`, using the same
+`[len(prefix):].split(" - ", 1)[0]` extraction. Verified against a real
+constructed pytest repo (a test with a fixture that raises `RuntimeError` in
+setup, alongside a normal `assert False` failure) that `-ra`'s output for both
+categories is `"<PREFIX> <test_id> - <reason>"`, identical shape for `FAILED`
+and `ERROR`; see `task-11-report.md` for the exact repro and the synthetic
+gate-logic trace confirming a dropped `ERROR`-category test is now correctly
+caught as a false negative.
 
 The corpus repo actually used for the required Step 3 smoke test was
 `more-itertools/more-itertools`, not the plan's suggested

@@ -29,19 +29,34 @@ def full_suite_failures(repo_dir: Path, env: dict) -> set[str]:
     Nitro's selection logic completely. Must never go through `nitro run` --
     doing so would make ground truth circular with the exact thing under test.
 
-    (`env` is the only addition to this function beyond the original plan's
-    literal text: it carries the PATH pointing at this repo's isolated venv, so
+    (`env` is one addition to this function beyond the original plan's literal
+    text: it carries the PATH pointing at this repo's isolated venv, so
     `python3` here resolves to that venv's interpreter -- with this repo's own
     dependencies and `nitro_worker` installed -- rather than whatever `python3`
-    happens to be first on the ambient PATH.)"""
+    happens to be first on the ambient PATH. The other addition is the
+    "ERROR " branch below, added after code review: ground truth is the ONLY
+    input to `missed = full_failures - nitro_failures`, so any real bug this
+    parsing loop can't see is invisible to the release gate, not just to this
+    function -- silently the opposite direction of what a release gate must
+    never be wrong in.)"""
     result = run(["python3", "-m", "pytest", "--tb=no", "-q", "-ra"], cwd=repo_dir, check=False, env=env)
     failures = set()
     for line in result.stdout.splitlines():
         line = line.strip()
+        # pytest's "-ra" short test summary lines look like:
+        # "FAILED tests/test_foo.py::test_bar - AssertionError: ..."
+        # "ERROR tests/test_foo.py::test_bar - RuntimeError: ..." (setup/collection
+        #   errored rather than a plain assertion failing -- a DIFFERENT report
+        #   category from FAILED, but just as real a bug, and Nitro's worker
+        #   reports both as failures (its coverage-collector hookwrapper brackets
+        #   the whole test protocol, not just the "call" phase). Matching only
+        #   "FAILED " here would make a test that ERRORs in ground truth but gets
+        #   dropped by Nitro's selection invisible to `missed = full_failures -
+        #   nitro_failures` -- exactly the silent gap this script exists to catch.
         if line.startswith("FAILED "):
-            # pytest's "-ra" short test summary lines look like:
-            # "FAILED tests/test_foo.py::test_bar - AssertionError: ..."
             failures.add(line[len("FAILED "):].split(" - ", 1)[0].strip())
+        elif line.startswith("ERROR "):
+            failures.add(line[len("ERROR "):].split(" - ", 1)[0].strip())
     return failures
 
 
