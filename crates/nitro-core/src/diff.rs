@@ -46,7 +46,11 @@ pub fn changed_files(repo_path: &Path, base_ref: Option<&str>) -> anyhow::Result
         .context("failed to run git diff -- is git installed and is this a git repository?")?;
 
     if !output.status.success() {
-        bail!("git diff exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+        bail!(
+            "git diff exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     let files = String::from_utf8_lossy(&output.stdout)
@@ -78,7 +82,9 @@ pub fn changed_files(repo_path: &Path, base_ref: Option<&str>) -> anyhow::Result
 const NEVER_SCANNED_COMPONENTS: &[&str] = &[".git", ".nitro", "__pycache__", ".pytest_cache"];
 
 fn is_never_scanned(rel_path: &str) -> bool {
-    rel_path.split('/').any(|component| NEVER_SCANNED_COMPONENTS.contains(&component))
+    rel_path
+        .split('/')
+        .any(|component| NEVER_SCANNED_COMPONENTS.contains(&component))
 }
 
 /// Recursion limit for nested submodules. Nesting more than a level or two is
@@ -114,7 +120,11 @@ fn repo_root_and_prefix(repo_path: &Path) -> anyhow::Result<(PathBuf, String)> {
         .context("failed to run git rev-parse -- is git installed and is this a git repository?")?;
 
     if !output.status.success() {
-        bail!("git rev-parse exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+        bail!(
+            "git rev-parse exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     // Deliberately `split('\n')` rather than `lines()`: at the repository root the
@@ -122,11 +132,22 @@ fn repo_root_and_prefix(repo_path: &Path) -> anyhow::Result<(PathBuf, String)> {
     // would hand back whatever came after it instead of the empty prefix.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut parts = stdout.split('\n');
-    let root = parts.next().unwrap_or("").trim_end_matches('\r').to_string();
-    let prefix = parts.next().unwrap_or("").trim_end_matches('\r').to_string();
+    let root = parts
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+    let prefix = parts
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
 
     if root.is_empty() {
-        bail!("git rev-parse reported no repository root for {}", repo_path.display());
+        bail!(
+            "git rev-parse reported no repository root for {}",
+            repo_path.display()
+        );
     }
     Ok((PathBuf::from(root), prefix))
 }
@@ -159,21 +180,39 @@ fn project_relative_key(root_relative: &str, prefix: &str) -> String {
     if let Some(inside) = root_relative.strip_prefix(prefix) {
         return inside.to_string();
     }
-    let depth = prefix.split('/').filter(|component| !component.is_empty()).count();
+    let depth = prefix
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .count();
     format!("{}{}", "../".repeat(depth), root_relative)
 }
 
 /// Hashes one git working tree into `out`, keyed by `path_prefix` + the path git
 /// reports. Recurses into submodules; see `scan_gitlink`.
-fn scan_git_tree(dir: &Path, path_prefix: &str, depth: usize, out: &mut HashMap<String, String>) -> anyhow::Result<()> {
+fn scan_git_tree(
+    dir: &Path,
+    path_prefix: &str,
+    depth: usize,
+    out: &mut HashMap<String, String>,
+) -> anyhow::Result<()> {
     let output = Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(dir)
         .output()
         .context("failed to run git ls-files -- is git installed and is this a git repository?")?;
 
     if !output.status.success() {
-        bail!("git ls-files exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+        bail!(
+            "git ls-files exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     // `-z` means NUL-separated and, crucially, unquoted -- git's default output
@@ -323,7 +362,6 @@ fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-
 /// Files whose content differs from what nitro recorded at the end of its own last
 /// run. This is the no-`--base-ref` replacement for `changed_files(repo, None)`.
 ///
@@ -339,7 +377,10 @@ fn hash_bytes(bytes: &[u8]) -> String {
 /// A file in `previous` but missing from `current` (deleted, or newly ignored)
 /// also counts as changed, for the same reason: its disappearance is a real change
 /// to the tree that its covering tests should be re-run for.
-pub fn changed_files_since_hashes(previous: &HashMap<String, String>, current: &HashMap<String, String>) -> Vec<String> {
+pub fn changed_files_since_hashes(
+    previous: &HashMap<String, String>,
+    current: &HashMap<String, String>,
+) -> Vec<String> {
     let mut changed: Vec<String> = Vec::new();
     for (path, hash) in current {
         match previous.get(path) {
@@ -375,8 +416,14 @@ mod tests {
     /// agree on output.
     #[test]
     fn hashes_match_the_published_blake3_test_vectors() {
-        assert_eq!(hash_bytes(b""), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
-        assert_eq!(hash_bytes(b"abc"), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+        assert_eq!(
+            hash_bytes(b""),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(
+            hash_bytes(b"abc"),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
     }
 
     /// The re-keying rules, isolated from git. The `../` form is what guarantees an
@@ -385,10 +432,19 @@ mod tests {
     fn paths_are_rekeyed_relative_to_the_project_directory() {
         assert_eq!(project_relative_key("app.py", ""), "app.py");
         assert_eq!(project_relative_key("backend/app.py", "backend/"), "app.py");
-        assert_eq!(project_relative_key("shared/lib.py", "backend/"), "../shared/lib.py");
-        assert_eq!(project_relative_key("shared/lib.py", "a/b/"), "../../shared/lib.py");
+        assert_eq!(
+            project_relative_key("shared/lib.py", "backend/"),
+            "../shared/lib.py"
+        );
+        assert_eq!(
+            project_relative_key("shared/lib.py", "a/b/"),
+            "../../shared/lib.py"
+        );
         // The trailing slash on the prefix is what stops a sibling whose name merely
         // starts with the project's name from being mistaken for part of it.
-        assert_eq!(project_relative_key("backend2/app.py", "backend/"), "../backend2/app.py");
+        assert_eq!(
+            project_relative_key("backend2/app.py", "backend/"),
+            "../backend2/app.py"
+        );
     }
 }

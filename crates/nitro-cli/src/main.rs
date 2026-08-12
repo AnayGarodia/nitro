@@ -38,7 +38,10 @@ async fn main() -> anyhow::Result<()> {
             let response = daemon::run(&project_path, base_ref.as_deref(), verbose).await?;
             print_response(response, verbose);
         }
-        Commands::Bench { repo_dir, invocations } => {
+        Commands::Bench {
+            repo_dir,
+            invocations,
+        } => {
             let status = run_bench(&repo_dir, invocations)?;
             std::process::exit(status.code().unwrap_or(1));
         }
@@ -59,13 +62,19 @@ async fn main() -> anyhow::Result<()> {
 /// invocation was actually built to, debug or release, whichever they ran)
 /// to the child's PATH, so the nested `nitro run` / `nitrod` calls resolve
 /// to the same build without hardcoding a profile.
-fn run_bench(repo_dir: &std::path::Path, invocations: u32) -> anyhow::Result<std::process::ExitStatus> {
+fn run_bench(
+    repo_dir: &std::path::Path,
+    invocations: u32,
+) -> anyhow::Result<std::process::ExitStatus> {
     let mut cmd = std::process::Command::new("python3");
-    cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/speed/session_simulator.py"))
-        .arg("--repo-dir")
-        .arg(repo_dir)
-        .arg("--invocations")
-        .arg(invocations.to_string());
+    cmd.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../bench/speed/session_simulator.py"
+    ))
+    .arg("--repo-dir")
+    .arg(repo_dir)
+    .arg("--invocations")
+    .arg(invocations.to_string());
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -87,7 +96,10 @@ fn print_response(response: ClientResponse, verbose: bool) {
             if let Some(reason) = &summary.fallback_reason {
                 println!("nitro: {reason}");
             }
-            println!("{} selected, {} passed, {} failed", summary.selected, summary.passed, summary.failed);
+            println!(
+                "{} selected, {} passed, {} failed",
+                summary.selected, summary.passed, summary.failed
+            );
             if summary.failed > 0 || verbose {
                 for failure in &summary.failures {
                     println!("  FAIL {}", failure.id);

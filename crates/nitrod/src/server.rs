@@ -48,7 +48,11 @@ async fn handle_client(stream: UnixStream, state: ProjectState) -> Result<()> {
 
     let request: ClientRequest = serde_json::from_str(line.trim())?;
     let response = match request {
-        ClientRequest::Run { project_path, base_ref, .. } => handle_run(&project_path, base_ref.as_deref(), state).await,
+        ClientRequest::Run {
+            project_path,
+            base_ref,
+            ..
+        } => handle_run(&project_path, base_ref.as_deref(), state).await,
     };
 
     let mut out = serde_json::to_string(&response)?;
@@ -61,11 +65,20 @@ async fn handle_client(stream: UnixStream, state: ProjectState) -> Result<()> {
 /// Delegates to `handle_run_with_timeout`, which takes the timeout as a
 /// parameter so tests can override it with something far shorter than 120s
 /// to exercise the timeout-eviction path without actually waiting 120s.
-async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectState) -> ClientResponse {
+async fn handle_run(
+    project_path: &str,
+    base_ref: Option<&str>,
+    state: ProjectState,
+) -> ClientResponse {
     handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
 }
 
-async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, state: ProjectState, worker_timeout: Duration) -> ClientResponse {
+async fn handle_run_with_timeout(
+    project_path: &str,
+    base_ref: Option<&str>,
+    state: ProjectState,
+    worker_timeout: Duration,
+) -> ClientResponse {
     let path = PathBuf::from(project_path);
 
     // Two different questions, depending on whether the caller named a base ref.
@@ -94,7 +107,11 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     let scanned_hashes = if base_ref.is_none() {
         match nitro_core::diff::hash_working_tree(&path) {
             Ok(h) => Some(h),
-            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
+            Err(e) => {
+                return ClientResponse::Error {
+                    message: format!("failed to compute changed files: {e}"),
+                }
+            }
         }
     } else {
         None
@@ -102,7 +119,11 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     let base_ref_files = if base_ref.is_some() {
         match changed_files(&path, base_ref) {
             Ok(f) => Some(f),
-            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
+            Err(e) => {
+                return ClientResponse::Error {
+                    message: format!("failed to compute changed files: {e}"),
+                }
+            }
         }
     } else {
         None
@@ -112,27 +133,34 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     if !state.contains_key(&path) {
         let worker = match WarmWorker::spawn(&path).await {
             Ok(w) => w,
-            Err(e) => return ClientResponse::Error { message: format!("failed to start worker: {e}") },
+            Err(e) => {
+                return ClientResponse::Error {
+                    message: format!("failed to start worker: {e}"),
+                }
+            }
         };
         state.insert(path.clone(), (worker, crate::persist::load(&path)));
     }
     let (worker, graph) = state.get_mut(&path).unwrap();
 
-    let files = match (&scanned_hashes, base_ref_files) {
-        (Some(current), _) => nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), current),
-        (None, Some(git_files)) => git_files,
-        // Unreachable by construction: exactly one of the two is Some, selected
-        // above on `base_ref.is_none()`. Surfaced as a loud error rather than
-        // defaulted to an empty changed-files list, because an empty list here
-        // means "select nothing" -- if a future refactor ever did reach this arm,
-        // silently running zero tests is precisely the failure this crate must
-        // never produce.
-        (None, None) => {
-            return ClientResponse::Error {
-                message: "internal error: neither a hash scan nor a git diff was computed for this run".to_string(),
+    let files =
+        match (&scanned_hashes, base_ref_files) {
+            (Some(current), _) => {
+                nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), current)
             }
-        }
-    };
+            (None, Some(git_files)) => git_files,
+            // Unreachable by construction: exactly one of the two is Some, selected
+            // above on `base_ref.is_none()`. Surfaced as a loud error rather than
+            // defaulted to an empty changed-files list, because an empty list here
+            // means "select nothing" -- if a future refactor ever did reach this arm,
+            // silently running zero tests is precisely the failure this crate must
+            // never produce.
+            (None, None) => return ClientResponse::Error {
+                message:
+                    "internal error: neither a hash scan nor a git diff was computed for this run"
+                        .to_string(),
+            },
+        };
 
     // NOTE: the brief's reference implementation here also forced test_ids to
     // None (i.e. "run everything") whenever `files.is_empty() &&
@@ -202,7 +230,9 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
             // coverage here is safe, since the safety invariant just makes
             // the next request over-select rather than under-select.
             state.remove(&path);
-            return ClientResponse::Error { message: format!("worker run failed: {e}") };
+            return ClientResponse::Error {
+                message: format!("worker run failed: {e}"),
+            };
         }
         Err(_) => {
             // The call was cancelled mid-flight, but the underlying process is
@@ -267,7 +297,9 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
         // `worker_response.results` being empty would be indistinguishable from
         // "nothing needed to run," silently hiding a broken run behind "0
         // selected, 0 passed, 0 failed".
-        return ClientResponse::Error { message: format!("worker run failed: {err}") };
+        return ClientResponse::Error {
+            message: format!("worker run failed: {err}"),
+        };
     }
 
     for result in &worker_response.results {
@@ -304,7 +336,12 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
 
     let passed = worker_response.results.iter().filter(|r| r.passed).count();
     let failed = worker_response.results.len() - passed;
-    let failures = worker_response.results.iter().filter(|r| !r.passed).cloned().collect();
+    let failures = worker_response
+        .results
+        .iter()
+        .filter(|r| !r.passed)
+        .cloned()
+        .collect();
 
     ClientResponse::RunResult(RunSummary {
         selected: worker_response.results.len(),
@@ -330,7 +367,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
-        fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
         // A git repo with everything committed and nothing modified afterwards.
         // Under the hash-based no-`--base-ref` path this is NOT "nothing changed":
         // nitro has never run here, so there is no `.nitro/graph.json` and no
@@ -341,11 +382,31 @@ mod tests {
         // select nothing" property is asserted on the second request below, where
         // it now lives: once nitro has run and recorded the tree, an untouched
         // tree really does select nothing.
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(&dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&dir).status().unwrap();
-        std::process::Command::new("git").args(["add", "."]).current_dir(&dir).status().unwrap();
-        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&dir).status().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
 
         let socket_path = dir.join("nitrod.sock");
         let socket_path_clone = socket_path.clone();
@@ -362,7 +423,10 @@ mod tests {
                     summary.fallback_reason.is_some(),
                     "nitro has no recorded hashes for this project yet, so every file is unknown and the first run must fall back: {summary:?}"
                 );
-                assert_eq!(summary.passed, 1, "the fallback run should have actually run the one real test: {summary:?}");
+                assert_eq!(
+                    summary.passed, 1,
+                    "the fallback run should have actually run the one real test: {summary:?}"
+                );
             }
             ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
         }
@@ -373,17 +437,28 @@ mod tests {
         // property this test has always been about.
         match send_run_request(&socket_path, &dir).await {
             ClientResponse::RunResult(summary) => {
-                assert_eq!(summary.selected, 0, "nothing changed since the first run, so nothing may be selected: {summary:?}");
+                assert_eq!(
+                    summary.selected, 0,
+                    "nothing changed since the first run, so nothing may be selected: {summary:?}"
+                );
                 assert_eq!(summary.fallback_reason, None);
             }
             ClientResponse::Error { message: e } => panic!("expected RunResult, got error: {e}"),
         }
     }
 
-    async fn send_run_request(socket_path: &std::path::Path, project_dir: &std::path::Path) -> ClientResponse {
-        let mut stream = UnixStream::connect(socket_path).await.expect("should connect to daemon socket");
-        let request =
-            ClientRequest::Run { project_path: project_dir.to_string_lossy().to_string(), base_ref: None, verbose: false };
+    async fn send_run_request(
+        socket_path: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> ClientResponse {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .expect("should connect to daemon socket");
+        let request = ClientRequest::Run {
+            project_path: project_dir.to_string_lossy().to_string(),
+            base_ref: None,
+            verbose: false,
+        };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
         stream.write_all(line.as_bytes()).await.unwrap();
@@ -407,7 +482,8 @@ mod tests {
     /// out of the live server over the wire.
     #[tokio::test]
     async fn a_client_error_request_gets_a_real_error_response_back_over_the_socket() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-error-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-server-error-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         // No `git init` here on purpose -- `changed_files` shells out to `git diff`,
@@ -421,8 +497,14 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-        let mut stream = UnixStream::connect(&socket_path).await.expect("should connect to daemon socket");
-        let request = ClientRequest::Run { project_path: dir.to_string_lossy().to_string(), base_ref: None, verbose: false };
+        let mut stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("should connect to daemon socket");
+        let request = ClientRequest::Run {
+            project_path: dir.to_string_lossy().to_string(),
+            base_ref: None,
+            verbose: false,
+        };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
         stream.write_all(line.as_bytes()).await.unwrap();
@@ -438,8 +520,8 @@ mod tests {
         let n = stream.read(&mut buf).await.unwrap();
         assert!(n > 0, "connection closed with no bytes written -- the server likely failed to serialize its response");
 
-        let response: ClientResponse =
-            serde_json::from_slice(&buf[..n]).expect("the bytes read off the socket must parse as a valid ClientResponse");
+        let response: ClientResponse = serde_json::from_slice(&buf[..n])
+            .expect("the bytes read off the socket must parse as a valid ClientResponse");
 
         match response {
             ClientResponse::Error { message } => {
@@ -462,7 +544,10 @@ mod tests {
     /// `RunResult` -- silently indistinguishable from "nothing needed to run".
     #[tokio::test]
     async fn a_pytest_collection_failure_is_surfaced_as_an_error_not_a_silent_success() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-collect-fail-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-collect-fail-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_a_pending_change(&dir);
 
@@ -474,10 +559,21 @@ mod tests {
         // coverage for foo.py/test_foo.py against the real nitro_worker, needed
         // so the second call below takes the *selective* path instead of another
         // fallback.
-        let first = handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(30)).await;
+        let first = handle_run_with_timeout(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match &first {
-            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}"),
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+            ClientResponse::RunResult(r) => assert!(
+                r.fallback_reason.is_some(),
+                "expected the first run to fall back: {r:?}"
+            ),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the first (fallback) run, got error: {e}")
+            }
         }
 
         // Introduce a genuine SyntaxError in foo.py -- `//` is not a Python
@@ -486,9 +582,19 @@ mod tests {
         // call, so this triggers the *selective* path (worker.run_tests(Some(ids))),
         // not another fallback -- but pytest can't even collect the module that
         // imports it.
-        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n// not a comment\n").unwrap();
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b\n// not a comment\n",
+        )
+        .unwrap();
 
-        let second = handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(30)).await;
+        let second = handle_run_with_timeout(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match second {
             ClientResponse::Error { message: e } => {
                 assert!(e.contains("worker run failed"), "expected the collection failure to be surfaced as an error, got: {e}")
@@ -517,7 +623,8 @@ mod tests {
     /// one stands in for the daemon process having been killed and relaunched.
     #[tokio::test]
     async fn the_graph_survives_a_simulated_daemon_restart() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-restart-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-server-restart-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_a_pending_change(&dir);
         let project_path = dir.to_string_lossy().to_string();
@@ -527,11 +634,21 @@ mod tests {
         // coverage for foo.py/test_foo.py and, per this task's wiring, persists it to
         // `.nitro/graph.json` after the run.
         let first_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
-        let first =
-            handle_run_with_timeout(&project_path, None, first_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        let first = handle_run_with_timeout(
+            &project_path,
+            None,
+            first_daemon_state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match &first {
-            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}"),
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+            ClientResponse::RunResult(r) => assert!(
+                r.fallback_reason.is_some(),
+                "expected the first run to fall back: {r:?}"
+            ),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the first (fallback) run, got error: {e}")
+            }
         }
 
         // Edit foo.py again. Under the hash-based no-`--base-ref` path, run 1
@@ -541,7 +658,11 @@ mod tests {
         // is. (Before the hash-based change, the fixture's original uncommitted
         // edit kept re-appearing in every `git diff` forever, which is the growth
         // bug itself; this test was relying on it.)
-        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0 + 0\n").unwrap();
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b + 0 + 0\n",
+        )
+        .unwrap();
 
         // "Daemon instance #2": a brand-new, empty `ProjectState` -- nothing carried
         // over in memory, simulating the daemon process having been killed and
@@ -549,17 +670,27 @@ mod tests {
         // unknown to this fresh state's graph and this would fall back again,
         // exactly like the first call did.
         let second_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
-        let second =
-            handle_run_with_timeout(&project_path, None, second_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        let second = handle_run_with_timeout(
+            &project_path,
+            None,
+            second_daemon_state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match second {
             ClientResponse::RunResult(r) => {
                 assert_eq!(
                     r.fallback_reason, None,
                     "the graph should have been reloaded from disk after the simulated restart, so foo.py is a known file and this must take the selective path, not fall back again: {r:?}"
                 );
-                assert!(r.selected >= 1, "expected at least the test covering foo.py to be selected: {r:?}");
+                assert!(
+                    r.selected >= 1,
+                    "expected at least the test covering foo.py to be selected: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for the post-restart run, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the post-restart run, got error: {e}")
+            }
         }
     }
 
@@ -574,12 +705,36 @@ mod tests {
     fn write_fixture_project_with_a_pending_change(dir: &std::path::Path) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
-        fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
     }
 
@@ -596,24 +751,38 @@ mod tests {
 
     #[tokio::test]
     async fn a_wedged_worker_is_evicted_from_state_after_a_timeout() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-timeout-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-server-timeout-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_a_pending_change(&dir);
         // Reads exactly one command line (the RunTests command sent by
         // WarmWorker::run_tests) and then goes silent forever without ever
         // writing a response -- this is what a wedged worker process looks
         // like from the daemon's side.
-        write_fake_worker(&dir, "import sys\nimport time\nsys.stdin.readline()\ntime.sleep(30)\n");
+        write_fake_worker(
+            &dir,
+            "import sys\nimport time\nsys.stdin.readline()\ntime.sleep(30)\n",
+        );
 
         let project_path = dir.to_string_lossy().to_string();
         let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
 
-        let response =
-            handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_millis(300)).await;
+        let response = handle_run_with_timeout(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
 
         match response {
-            ClientResponse::Error { message: e } => assert!(e.contains("timed out"), "expected a timeout error, got: {e}"),
-            ClientResponse::RunResult(r) => panic!("expected a timeout Error response, got a RunResult: {r:?}"),
+            ClientResponse::Error { message: e } => assert!(
+                e.contains("timed out"),
+                "expected a timeout error, got: {e}"
+            ),
+            ClientResponse::RunResult(r) => {
+                panic!("expected a timeout Error response, got a RunResult: {r:?}")
+            }
         }
 
         let locked = state.lock().await;
@@ -630,18 +799,46 @@ mod tests {
     /// coverage for both tests against both files).
     fn write_fixture_project_with_two_tests(dir: &std::path::Path) {
         fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n").unwrap();
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n",
+        )
+        .unwrap();
         fs::write(
             dir.join("test_foo.py"),
             "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_sub():\n    assert sub(3, 1) == 2\n",
         )
         .unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
-        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b + 0\n").unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b + 0\n",
+        )
+        .unwrap();
     }
 
     /// Bug 1's real end-to-end proof: `more-itertools`'s real commit history hit
@@ -656,8 +853,12 @@ mod tests {
     /// the mechanism this proves end-to-end here: a real fixture, a real
     /// deleted test, a real `handle_run_with_timeout` call, no fake worker.
     #[tokio::test]
-    async fn a_deleted_test_self_heals_instead_of_hard_erroring_and_the_prune_persists_across_a_restart() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-stale-id-test-{}", std::process::id()));
+    async fn a_deleted_test_self_heals_instead_of_hard_erroring_and_the_prune_persists_across_a_restart(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-stale-id-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_two_tests(&dir);
         let project_path = dir.to_string_lossy().to_string();
@@ -668,13 +869,27 @@ mod tests {
         // test_foo.py (both tests import from foo.py and execute lines in
         // test_foo.py itself).
         let first_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
-        let first = handle_run_with_timeout(&project_path, None, first_state.clone(), std::time::Duration::from_secs(30)).await;
+        let first = handle_run_with_timeout(
+            &project_path,
+            None,
+            first_state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match &first {
             ClientResponse::RunResult(r) => {
-                assert!(r.fallback_reason.is_some(), "expected the first run to fall back: {r:?}");
-                assert_eq!(r.passed, 2, "expected both real tests to pass on the first (fallback) run: {r:?}");
+                assert!(
+                    r.fallback_reason.is_some(),
+                    "expected the first run to fall back: {r:?}"
+                );
+                assert_eq!(
+                    r.passed, 2,
+                    "expected both real tests to pass on the first (fallback) run: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for the first (fallback) run, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the first (fallback) run, got error: {e}")
+            }
         }
 
         // Delete test_sub from the actual codebase, uncommitted. test_foo.py is
@@ -682,13 +897,29 @@ mod tests {
         // coverage against it in the first call), so the next call takes the
         // *selective* path with a batch that includes test_sub's now-nonexistent
         // ID alongside test_add's still-valid one.
-        fs::write(dir.join("test_foo.py"), "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
 
-        let second = handle_run_with_timeout(&project_path, None, first_state.clone(), std::time::Duration::from_secs(30)).await;
+        let second = handle_run_with_timeout(
+            &project_path,
+            None,
+            first_state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match &second {
             ClientResponse::RunResult(r) => {
-                assert_eq!(r.fallback_reason, None, "expected the selective path, not a fallback: {r:?}");
-                assert_eq!(r.selected, 1, "expected only the surviving test_add to be selected/run: {r:?}");
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "expected the selective path, not a fallback: {r:?}"
+                );
+                assert_eq!(
+                    r.selected, 1,
+                    "expected only the surviving test_add to be selected/run: {r:?}"
+                );
                 assert_eq!(r.passed, 1);
                 assert_eq!(r.failed, 0);
             }
@@ -734,8 +965,13 @@ mod tests {
         // is exactly what the direct persisted-graph check above predicts:
         // the selective path, selecting only the one surviving test.
         let second_daemon_state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
-        let third =
-            handle_run_with_timeout(&project_path, None, second_daemon_state.clone(), std::time::Duration::from_secs(30)).await;
+        let third = handle_run_with_timeout(
+            &project_path,
+            None,
+            second_daemon_state.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         match third {
             ClientResponse::RunResult(r) => {
                 assert_eq!(r.fallback_reason, None, "expected the selective path after reload, not a fallback: {r:?}");
@@ -756,14 +992,42 @@ mod tests {
     fn write_fixture_project_with_two_independent_modules(dir: &std::path::Path) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
-        fs::write(dir.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
         fs::write(dir.join("bar.py"), "def mul(a, b):\n    return a * b\n").unwrap();
-        fs::write(dir.join("test_bar.py"), "from bar import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n").unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["add", "."]).current_dir(dir).status().unwrap();
-        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(dir).status().unwrap();
+        fs::write(
+            dir.join("test_bar.py"),
+            "from bar import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
     }
 
     /// THE REGRESSION TEST for the selection-scope growth bug.
@@ -788,7 +1052,10 @@ mod tests {
     /// "the one that ran was bar's" are both proven, not inferred from a count.
     #[tokio::test]
     async fn selection_scope_does_not_grow_across_a_multi_invocation_session_with_no_commits() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-scope-growth-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-scope-growth-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_two_independent_modules(&dir);
         let project_path = dir.to_string_lossy().to_string();
@@ -803,10 +1070,18 @@ mod tests {
         // the coverage the selective invocations below depend on.
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
             ClientResponse::RunResult(r) => {
-                assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}");
-                assert_eq!(r.passed, 2, "the fallback run must have actually run both tests: {r:?}");
+                assert!(
+                    r.fallback_reason.is_some(),
+                    "the first-ever run must fall back: {r:?}"
+                );
+                assert_eq!(
+                    r.passed, 2,
+                    "the fallback run must have actually run both tests: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 1, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for invocation 1, got error: {e}")
+            }
         }
 
         // Invocation 2: edit foo.py only. No `git add`, no commit -- exactly what
@@ -814,11 +1089,19 @@ mod tests {
         fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
             ClientResponse::RunResult(r) => {
-                assert_eq!(r.fallback_reason, None, "foo.py is a known file, so this must take the selective path: {r:?}");
-                assert_eq!(r.selected, 1, "only foo.py changed, so only its test may run: {r:?}");
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "foo.py is a known file, so this must take the selective path: {r:?}"
+                );
+                assert_eq!(
+                    r.selected, 1,
+                    "only foo.py changed, so only its test may run: {r:?}"
+                );
                 assert_eq!(r.passed, 1);
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 2, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for invocation 2, got error: {e}")
+            }
         }
 
         // Invocation 3: edit bar.py only -- and break it, so the test that runs
@@ -836,14 +1119,20 @@ mod tests {
 
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
             ClientResponse::RunResult(r) => {
-                assert_eq!(r.fallback_reason, None, "bar.py is a known file, so this must take the selective path: {r:?}");
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "bar.py is a known file, so this must take the selective path: {r:?}"
+                );
                 assert_eq!(
                     r.selected, 1,
                     "THE BUG: the third invocation must select only what the third invocation changed. \
                      Selecting 2 here means foo.py's edit from invocation 2 is still in the changed set, \
                      i.e. the scope is still growing across the session: {r:?}"
                 );
-                assert_eq!(r.failed, 1, "the deliberately-broken bar test should be the one that ran and failed: {r:?}");
+                assert_eq!(
+                    r.failed, 1,
+                    "the deliberately-broken bar test should be the one that ran and failed: {r:?}"
+                );
                 assert_eq!(r.failures.len(), 1);
                 assert_eq!(
                     r.failures[0].id,
@@ -852,7 +1141,9 @@ mod tests {
                      that was already tested in invocation 2: {r:?}"
                 );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for invocation 3, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for invocation 3, got error: {e}")
+            }
         }
     }
 
@@ -873,7 +1164,10 @@ mod tests {
     /// assertion checks that plain `git diff` does not see it at all.
     #[tokio::test]
     async fn a_file_nitro_has_never_hashed_before_still_trips_the_safety_fallback() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-new-file-fallback-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-new-file-fallback-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_two_independent_modules(&dir);
         let project_path = dir.to_string_lossy().to_string();
@@ -883,18 +1177,31 @@ mod tests {
 
         // Run 1: first-ever run, everything unknown, fallback, hashes recorded.
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
-            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}"),
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 1, got error: {e}"),
+            ClientResponse::RunResult(r) => assert!(
+                r.fallback_reason.is_some(),
+                "the first-ever run must fall back: {r:?}"
+            ),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 1, got error: {e}")
+            }
         }
 
         // Run 2: nothing touched. Establishes that the tree is genuinely settled,
         // so run 3's fallback can only be attributable to the new file.
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
             ClientResponse::RunResult(r) => {
-                assert_eq!(r.selected, 0, "nothing changed, so nothing may be selected: {r:?}");
-                assert_eq!(r.fallback_reason, None, "a settled tree must not fall back: {r:?}");
+                assert_eq!(
+                    r.selected, 0,
+                    "nothing changed, so nothing may be selected: {r:?}"
+                );
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "a settled tree must not fall back: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 2, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 2, got error: {e}")
+            }
         }
 
         // A brand-new file, never `git add`ed -- an agent writing a new helper or a
@@ -917,10 +1224,18 @@ mod tests {
                          unknown, not a reason to skip it: {r:?}"
                     )
                 });
-                assert!(reason.contains("helpers.py"), "the fallback must name the file that caused it: {reason}");
-                assert_eq!(r.passed, 2, "the fallback must actually run every known test: {r:?}");
+                assert!(
+                    reason.contains("helpers.py"),
+                    "the fallback must name the file that caused it: {reason}"
+                );
+                assert_eq!(
+                    r.passed, 2,
+                    "the fallback must actually run every known test: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 3, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 3, got error: {e}")
+            }
         }
     }
 
@@ -936,19 +1251,46 @@ mod tests {
     /// end to end, through the real graph and a real worker.
     #[tokio::test]
     async fn an_edit_outside_the_project_directory_still_trips_the_safety_fallback() {
-        let root = std::env::temp_dir().join(format!("nitrod-server-monorepo-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-monorepo-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&root);
         let project = root.join("backend");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(root.join("shared")).unwrap();
         fs::write(project.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
-        fs::write(project.join("test_foo.py"), "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n").unwrap();
+        fs::write(
+            project.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
         fs::write(root.join("shared").join("lib.py"), "SHARED = 1\n").unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.email", "t@t.com"]).current_dir(&root).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&root).status().unwrap();
-        std::process::Command::new("git").args(["add", "."]).current_dir(&root).status().unwrap();
-        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.com"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
 
         let project_path = project.to_string_lossy().to_string();
         let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
@@ -956,18 +1298,31 @@ mod tests {
 
         // Run 1: first-ever run, everything unknown, fallback, hashes recorded.
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
-            ClientResponse::RunResult(r) => assert!(r.fallback_reason.is_some(), "the first-ever run must fall back: {r:?}"),
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 1, got error: {e}"),
+            ClientResponse::RunResult(r) => assert!(
+                r.fallback_reason.is_some(),
+                "the first-ever run must fall back: {r:?}"
+            ),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 1, got error: {e}")
+            }
         }
 
         // Run 2: nothing touched. Establishes a settled tree, so run 3's fallback is
         // attributable only to the out-of-project edit.
         match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
             ClientResponse::RunResult(r) => {
-                assert_eq!(r.selected, 0, "nothing changed, so nothing may be selected: {r:?}");
-                assert_eq!(r.fallback_reason, None, "a settled tree must not fall back: {r:?}");
+                assert_eq!(
+                    r.selected, 0,
+                    "nothing changed, so nothing may be selected: {r:?}"
+                );
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "a settled tree must not fall back: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 2, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 2, got error: {e}")
+            }
         }
 
         // The edit is entirely outside the project directory nitro was pointed at.
@@ -981,16 +1336,27 @@ mod tests {
                          fallback, exactly as the repository-wide git diff used to make it: {r:?}"
                     )
                 });
-                assert!(reason.contains("shared/lib.py"), "the fallback must name the file that caused it: {reason}");
-                assert_eq!(r.passed, 1, "the fallback must actually run the known test: {r:?}");
+                assert!(
+                    reason.contains("shared/lib.py"),
+                    "the fallback must name the file that caused it: {reason}"
+                );
+                assert_eq!(
+                    r.passed, 1,
+                    "the fallback must actually run the known test: {r:?}"
+                );
             }
-            ClientResponse::Error { message: e } => panic!("expected a RunResult for run 3, got error: {e}"),
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for run 3, got error: {e}")
+            }
         }
     }
 
     #[tokio::test]
     async fn a_dead_worker_is_evicted_from_state_after_a_failed_run() {
-        let dir = std::env::temp_dir().join(format!("nitrod-server-dead-worker-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-dead-worker-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_project_with_a_pending_change(&dir);
         // Reads exactly one command line and then exits immediately, closing
@@ -1004,12 +1370,22 @@ mod tests {
 
         // Generous timeout here: this test is about a fast process death, not
         // slowness, so it must not race with or depend on the timeout path.
-        let response =
-            handle_run_with_timeout(&project_path, None, state.clone(), std::time::Duration::from_secs(10)).await;
+        let response = handle_run_with_timeout(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
 
         match response {
-            ClientResponse::Error { message: e } => assert!(e.contains("worker run failed"), "expected a worker-run-failed error, got: {e}"),
-            ClientResponse::RunResult(r) => panic!("expected an Error response, got a RunResult: {r:?}"),
+            ClientResponse::Error { message: e } => assert!(
+                e.contains("worker run failed"),
+                "expected a worker-run-failed error, got: {e}"
+            ),
+            ClientResponse::RunResult(r) => {
+                panic!("expected an Error response, got a RunResult: {r:?}")
+            }
         }
 
         let locked = state.lock().await;

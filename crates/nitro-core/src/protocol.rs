@@ -56,7 +56,11 @@ pub struct WorkerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientRequest {
-    Run { project_path: String, base_ref: Option<String>, verbose: bool },
+    Run {
+        project_path: String,
+        base_ref: Option<String>,
+        verbose: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,11 +97,16 @@ mod tests {
 
     #[test]
     fn worker_command_round_trips_through_json() {
-        let cmd = WorkerCommand::RunTests { test_ids: Some(vec!["test_a".into(), "test_b".into()]) };
+        let cmd = WorkerCommand::RunTests {
+            test_ids: Some(vec!["test_a".into(), "test_b".into()]),
+        };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: WorkerCommand = serde_json::from_str(&json).unwrap();
         match back {
-            WorkerCommand::RunTests { test_ids } => assert_eq!(test_ids, Some(vec!["test_a".to_string(), "test_b".to_string()])),
+            WorkerCommand::RunTests { test_ids } => assert_eq!(
+                test_ids,
+                Some(vec!["test_a".to_string(), "test_b".to_string()])
+            ),
         }
     }
 
@@ -133,11 +142,16 @@ mod tests {
     /// server via a manual CLI smoke test before fixing this.
     #[test]
     fn client_response_error_round_trips_through_json() {
-        let resp = ClientResponse::Error { message: "worker run failed: something broke".to_string() };
-        let json = serde_json::to_string(&resp).expect("ClientResponse::Error must be serializable");
+        let resp = ClientResponse::Error {
+            message: "worker run failed: something broke".to_string(),
+        };
+        let json =
+            serde_json::to_string(&resp).expect("ClientResponse::Error must be serializable");
         let back: ClientResponse = serde_json::from_str(&json).unwrap();
         match back {
-            ClientResponse::Error { message } => assert_eq!(message, "worker run failed: something broke"),
+            ClientResponse::Error { message } => {
+                assert_eq!(message, "worker run failed: something broke")
+            }
             ClientResponse::RunResult(_) => panic!("expected Error"),
         }
     }

@@ -2,7 +2,11 @@ use std::fs;
 use std::process::Command;
 
 fn run(dir: &std::path::Path, args: &[&str]) {
-    let status = Command::new("git").args(args).current_dir(dir).status().unwrap();
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
     assert!(status.success(), "git {:?} failed", args);
 }
 
@@ -59,7 +63,10 @@ fn base_ref_starting_with_dash_is_rejected() {
 
     // Also test other flag patterns
     let result = nitro_core::diff::changed_files(&dir, Some("-output"));
-    assert!(result.is_err(), "should reject base_ref starting with single dash");
+    assert!(
+        result.is_err(),
+        "should reject base_ref starting with single dash"
+    );
 }
 
 // --- hash-based "changed since nitro's own last run" ---
@@ -95,7 +102,10 @@ fn a_modified_tracked_file_is_reported_as_changed_against_the_recorded_hashes() 
     fs::write(dir.join("a.py"), "x = 2\n").unwrap();
     let after = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
-    assert_eq!(nitro_core::diff::changed_files_since_hashes(&before, &after), vec!["a.py".to_string()]);
+    assert_eq!(
+        nitro_core::diff::changed_files_since_hashes(&before, &after),
+        vec!["a.py".to_string()]
+    );
 }
 
 /// A file with no recorded prior hash counts as changed. This is the safety
@@ -107,8 +117,12 @@ fn a_file_with_no_recorded_hash_at_all_counts_as_changed() {
     let dir = init_repo_with_one_committed_file();
     let current = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
-    let changed = nitro_core::diff::changed_files_since_hashes(&std::collections::HashMap::new(), &current);
-    assert!(changed.contains(&"a.py".to_string()), "an empty baseline must report every file as changed: {changed:?}");
+    let changed =
+        nitro_core::diff::changed_files_since_hashes(&std::collections::HashMap::new(), &current);
+    assert!(
+        changed.contains(&"a.py".to_string()),
+        "an empty baseline must report every file as changed: {changed:?}"
+    );
 }
 
 /// The pre-existing gap in `changed_files(dir, None)`, closed. A brand-new file
@@ -121,7 +135,11 @@ fn a_brand_new_untracked_file_is_invisible_to_git_diff_but_seen_by_the_hash_scan
     let dir = init_repo_with_one_committed_file();
     let before = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
-    fs::write(dir.join("test_brand_new.py"), "def test_new():\n    assert True\n").unwrap();
+    fs::write(
+        dir.join("test_brand_new.py"),
+        "def test_new():\n    assert True\n",
+    )
+    .unwrap();
 
     let git_diff = nitro_core::diff::changed_files(&dir, None).unwrap();
     assert!(
@@ -131,7 +149,10 @@ fn a_brand_new_untracked_file_is_invisible_to_git_diff_but_seen_by_the_hash_scan
 
     let after = nitro_core::diff::hash_working_tree(&dir).unwrap();
     let changed = nitro_core::diff::changed_files_since_hashes(&before, &after);
-    assert!(changed.contains(&"test_brand_new.py".to_string()), "the hash scan must see the new file: {changed:?}");
+    assert!(
+        changed.contains(&"test_brand_new.py".to_string()),
+        "the hash scan must see the new file: {changed:?}"
+    );
 }
 
 #[test]
@@ -142,7 +163,10 @@ fn a_deleted_file_is_reported_as_changed_against_the_recorded_hashes() {
     fs::remove_file(dir.join("a.py")).unwrap();
     let after = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
-    assert_eq!(nitro_core::diff::changed_files_since_hashes(&before, &after), vec!["a.py".to_string()]);
+    assert_eq!(
+        nitro_core::diff::changed_files_since_hashes(&before, &after),
+        vec!["a.py".to_string()]
+    );
 }
 
 /// Nitro's own state directory must never be scanned. `.nitro/graph.json` is
@@ -157,11 +181,18 @@ fn nitros_own_state_directory_is_never_scanned() {
     fs::write(dir.join(".nitro").join("graph.json"), "{}").unwrap();
 
     let first = nitro_core::diff::hash_working_tree(&dir).unwrap();
-    assert!(!first.keys().any(|k| k.starts_with(".nitro/")), "`.nitro` must be excluded from the scan: {first:?}");
+    assert!(
+        !first.keys().any(|k| k.starts_with(".nitro/")),
+        "`.nitro` must be excluded from the scan: {first:?}"
+    );
 
     // Rewriting it, exactly as the daemon does after every run, must not register
     // as a change.
-    fs::write(dir.join(".nitro").join("graph.json"), r#"{"all_tests":["test_a"]}"#).unwrap();
+    fs::write(
+        dir.join(".nitro").join("graph.json"),
+        r#"{"all_tests":["test_a"]}"#,
+    )
+    .unwrap();
     let second = nitro_core::diff::hash_working_tree(&dir).unwrap();
     assert!(nitro_core::diff::changed_files_since_hashes(&first, &second).is_empty());
 }
@@ -173,7 +204,10 @@ fn gitignored_files_are_not_scanned() {
     fs::write(dir.join("ignored.py"), "junk = 1\n").unwrap();
 
     let hashes = nitro_core::diff::hash_working_tree(&dir).unwrap();
-    assert!(!hashes.contains_key("ignored.py"), "gitignored files must stay out of the scan: {hashes:?}");
+    assert!(
+        !hashes.contains_key("ignored.py"),
+        "gitignored files must stay out of the scan: {hashes:?}"
+    );
 }
 
 /// The hash scan must fail the same way the git diff does outside a repository, so
@@ -224,7 +258,11 @@ fn an_edit_inside_a_submodule_is_detected_and_keyed_by_its_path_in_the_outer_rep
         "submodule contents must be hashed under the path the outer repo (and coverage) sees them at: {before:?}"
     );
 
-    fs::write(dir.join("vendor").join("lib.py"), "def lib():\n    return 2\n").unwrap();
+    fs::write(
+        dir.join("vendor").join("lib.py"),
+        "def lib():\n    return 2\n",
+    )
+    .unwrap();
 
     let git_diff = nitro_core::diff::changed_files(&dir, None).unwrap();
     assert!(
@@ -233,7 +271,10 @@ fn an_edit_inside_a_submodule_is_detected_and_keyed_by_its_path_in_the_outer_rep
     );
 
     let after = nitro_core::diff::hash_working_tree(&dir).unwrap();
-    assert_eq!(nitro_core::diff::changed_files_since_hashes(&before, &after), vec!["vendor/lib.py".to_string()]);
+    assert_eq!(
+        nitro_core::diff::changed_files_since_hashes(&before, &after),
+        vec!["vendor/lib.py".to_string()]
+    );
 }
 
 /// The reason submodule state is hashed per file rather than by the cheaper
@@ -247,10 +288,18 @@ fn a_second_edit_to_the_same_submodule_file_is_also_detected() {
     let dir = init_repo_with_one_committed_file();
     add_nested_repo_as_gitlink(&dir, "vendor");
 
-    fs::write(dir.join("vendor").join("lib.py"), "def lib():\n    return 2\n").unwrap();
+    fs::write(
+        dir.join("vendor").join("lib.py"),
+        "def lib():\n    return 2\n",
+    )
+    .unwrap();
     let after_first_edit = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
-    fs::write(dir.join("vendor").join("lib.py"), "def lib():\n    return 3\n").unwrap();
+    fs::write(
+        dir.join("vendor").join("lib.py"),
+        "def lib():\n    return 3\n",
+    )
+    .unwrap();
     let after_second_edit = nitro_core::diff::hash_working_tree(&dir).unwrap();
 
     assert_eq!(
@@ -272,7 +321,10 @@ fn an_uninitialized_submodule_directory_still_gets_an_entry() {
     fs::create_dir_all(dir.join("vendor")).unwrap(); // present but never checked out
 
     let before = nitro_core::diff::hash_working_tree(&dir).unwrap();
-    assert!(before.contains_key("vendor"), "an unscannable gitlink must still be tracked: {before:?}");
+    assert!(
+        before.contains_key("vendor"),
+        "an unscannable gitlink must still be tracked: {before:?}"
+    );
     assert!(!before.contains_key("vendor/lib.py"));
 }
 
@@ -308,8 +360,14 @@ fn an_edit_outside_the_project_directory_but_inside_the_repo_is_still_detected()
     let project = root.join("backend");
 
     let before = nitro_core::diff::hash_working_tree(&project).unwrap();
-    assert!(before.contains_key("app.py"), "in-project files must be keyed relative to the project dir: {before:?}");
-    assert!(before.contains_key("../shared/lib.py"), "the rest of the repo must still be in view: {before:?}");
+    assert!(
+        before.contains_key("app.py"),
+        "in-project files must be keyed relative to the project dir: {before:?}"
+    );
+    assert!(
+        before.contains_key("../shared/lib.py"),
+        "the rest of the repo must still be in view: {before:?}"
+    );
 
     fs::write(root.join("shared").join("lib.py"), "y = 2\n").unwrap();
 
@@ -320,7 +378,10 @@ fn an_edit_outside_the_project_directory_but_inside_the_repo_is_still_detected()
     );
 
     let after = nitro_core::diff::hash_working_tree(&project).unwrap();
-    assert_eq!(nitro_core::diff::changed_files_since_hashes(&before, &after), vec!["../shared/lib.py".to_string()]);
+    assert_eq!(
+        nitro_core::diff::changed_files_since_hashes(&before, &after),
+        vec!["../shared/lib.py".to_string()]
+    );
 }
 
 /// The trailing slash on the computed prefix is load-bearing: without it,
@@ -335,9 +396,18 @@ fn a_sibling_directory_with_a_shared_name_prefix_is_not_treated_as_inside_the_pr
     run(&root, &["commit", "-q", "-m", "sibling"]);
 
     let hashes = nitro_core::diff::hash_working_tree(&root.join("backend")).unwrap();
-    assert!(hashes.contains_key("../backend2/app.py"), "a sibling must be keyed as outside the project: {hashes:?}");
-    assert!(hashes.contains_key("app.py"), "the project's own file must still be keyed project-relative: {hashes:?}");
-    assert!(!hashes.contains_key("2/app.py"), "a naive prefix strip would produce this: {hashes:?}");
+    assert!(
+        hashes.contains_key("../backend2/app.py"),
+        "a sibling must be keyed as outside the project: {hashes:?}"
+    );
+    assert!(
+        hashes.contains_key("app.py"),
+        "the project's own file must still be keyed project-relative: {hashes:?}"
+    );
+    assert!(
+        !hashes.contains_key("2/app.py"),
+        "a naive prefix strip would produce this: {hashes:?}"
+    );
 }
 
 /// A sibling project's `.nitro` must be excluded too. Its own daemon rewrites
@@ -347,10 +417,18 @@ fn a_sibling_directory_with_a_shared_name_prefix_is_not_treated_as_inside_the_pr
 fn a_sibling_projects_nitro_directory_is_excluded_from_a_repo_wide_scan() {
     let root = init_monorepo_with_a_project_subdirectory();
     fs::create_dir_all(root.join("frontend").join(".nitro")).unwrap();
-    fs::write(root.join("frontend").join(".nitro").join("graph.json"), "{}").unwrap();
+    fs::write(
+        root.join("frontend").join(".nitro").join("graph.json"),
+        "{}",
+    )
+    .unwrap();
 
     let before = nitro_core::diff::hash_working_tree(&root.join("backend")).unwrap();
-    fs::write(root.join("frontend").join(".nitro").join("graph.json"), r#"{"all_tests":["t"]}"#).unwrap();
+    fs::write(
+        root.join("frontend").join(".nitro").join("graph.json"),
+        r#"{"all_tests":["t"]}"#,
+    )
+    .unwrap();
     let after = nitro_core::diff::hash_working_tree(&root.join("backend")).unwrap();
 
     assert!(nitro_core::diff::changed_files_since_hashes(&before, &after).is_empty());
@@ -361,7 +439,11 @@ fn tempfile_dir() -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("nitro-diff-test-{}-{}", std::process::id(), counter));
+    let dir = std::env::temp_dir().join(format!(
+        "nitro-diff-test-{}-{}",
+        std::process::id(),
+        counter
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

@@ -8,7 +8,9 @@ pub fn graph_path(project_path: &Path) -> PathBuf {
 pub fn load(project_path: &Path) -> DependencyGraph {
     let path = graph_path(project_path);
     match std::fs::read_to_string(&path) {
-        Ok(contents) => DependencyGraph::from_json(&contents).unwrap_or_else(|_| DependencyGraph::new()),
+        Ok(contents) => {
+            DependencyGraph::from_json(&contents).unwrap_or_else(|_| DependencyGraph::new())
+        }
         Err(_) => DependencyGraph::new(),
     }
 }
@@ -45,7 +47,8 @@ mod tests {
 
     #[test]
     fn loading_a_project_with_no_saved_graph_returns_an_empty_graph() {
-        let dir = std::env::temp_dir().join(format!("nitrod-persist-test-empty-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-persist-test-empty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

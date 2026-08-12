@@ -9,6 +9,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 /// calls -- this is the entire point of the daemon: pay interpreter startup and
 /// import cost once, not on every invocation.
 pub struct WarmWorker {
+    // Kept alive (not read outside of `pid`, which only non-test callers
+    // currently skip) so the child process isn't dropped early. See the
+    // `kill_on_drop` follow-up note in `server.rs` for why this isn't wired
+    // up further yet.
+    #[allow(dead_code)]
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -27,14 +32,24 @@ impl WarmWorker {
         let stdin = child.stdin.take().context("worker stdin was not piped")?;
         let stdout = BufReader::new(child.stdout.take().context("worker stdout was not piped")?);
 
-        Ok(Self { child, stdin, stdout })
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
 
+    // Currently only exercised by tests, to assert the same process is
+    // reused across calls rather than respawned.
+    #[allow(dead_code)]
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
     }
 
-    pub async fn run_tests(&mut self, test_ids: Option<Vec<String>>) -> anyhow::Result<WorkerResponse> {
+    pub async fn run_tests(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+    ) -> anyhow::Result<WorkerResponse> {
         let command = WorkerCommand::RunTests { test_ids };
         let mut line = serde_json::to_string(&command)?;
         line.push('\n');
@@ -73,7 +88,10 @@ mod tests {
         write_fixture_project(&dir);
 
         let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
-        let response = worker.run_tests(None).await.expect("run_tests should succeed");
+        let response = worker
+            .run_tests(None)
+            .await
+            .expect("run_tests should succeed");
 
         assert_eq!(response.results.len(), 1);
         assert!(response.results[0].passed);
@@ -88,9 +106,15 @@ mod tests {
 
         let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
         let pid_first = worker.pid();
-        worker.run_tests(None).await.expect("first run should succeed");
+        worker
+            .run_tests(None)
+            .await
+            .expect("first run should succeed");
         let pid_second = worker.pid();
 
-        assert_eq!(pid_first, pid_second, "the same worker process must be reused, not respawned per call");
+        assert_eq!(
+            pid_first, pid_second,
+            "the same worker process must be reused, not respawned per call"
+        );
     }
 }

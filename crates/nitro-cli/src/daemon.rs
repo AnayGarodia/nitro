@@ -36,7 +36,11 @@ async fn ensure_daemon(project_path: &Path) -> Result<()> {
     anyhow::bail!("nitrod did not become ready in time")
 }
 
-pub async fn run(project_path: &Path, base_ref: Option<&str>, verbose: bool) -> Result<ClientResponse> {
+pub async fn run(
+    project_path: &Path,
+    base_ref: Option<&str>,
+    verbose: bool,
+) -> Result<ClientResponse> {
     ensure_daemon(project_path).await?;
 
     let mut stream = UnixStream::connect(socket_path(project_path)).await?;
