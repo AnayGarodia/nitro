@@ -62,7 +62,10 @@ impl DependencyGraph {
         self.all_tests.insert(test_id.to_string());
         for file in touched_files {
             self.known_files.insert(file.clone());
-            self.file_to_tests.entry(file.clone()).or_default().insert(test_id.to_string());
+            self.file_to_tests
+                .entry(file.clone())
+                .or_default()
+                .insert(test_id.to_string());
         }
     }
 
@@ -102,10 +105,16 @@ impl DependencyGraph {
     /// it must over-select, never under-select.
     pub fn impacted_tests(&self, changed_files: &[String]) -> SelectionResult {
         if changed_files.is_empty() {
-            return SelectionResult { test_ids: vec![], fallback_reason: None };
+            return SelectionResult {
+                test_ids: vec![],
+                fallback_reason: None,
+            };
         }
 
-        let unknown: Vec<&String> = changed_files.iter().filter(|f| !self.known_files.contains(*f)).collect();
+        let unknown: Vec<&String> = changed_files
+            .iter()
+            .filter(|f| !self.known_files.contains(*f))
+            .collect();
         if !unknown.is_empty() {
             let mut ids: Vec<String> = self.all_tests.iter().cloned().collect();
             ids.sort();
@@ -128,7 +137,10 @@ impl DependencyGraph {
         }
         let mut ids: Vec<String> = selected.into_iter().collect();
         ids.sort();
-        SelectionResult { test_ids: ids, fallback_reason: None }
+        SelectionResult {
+            test_ids: ids,
+            fallback_reason: None,
+        }
     }
 
     /// Removes `test_id` from the graph entirely: it's forgotten from
@@ -208,7 +220,10 @@ mod tests {
     #[test]
     fn a_test_covering_multiple_files_is_selected_if_any_of_them_changed() {
         let mut g = DependencyGraph::new();
-        g.record_coverage("test_a", &["src/foo.py".to_string(), "src/shared.py".to_string()]);
+        g.record_coverage(
+            "test_a",
+            &["src/foo.py".to_string(), "src/shared.py".to_string()],
+        );
 
         let result = g.impacted_tests(&["src/shared.py".to_string()]);
         assert_eq!(result.test_ids, vec!["test_a".to_string()]);
@@ -228,7 +243,10 @@ mod tests {
         let mut ids = result.test_ids.clone();
         ids.sort();
         assert_eq!(ids, vec!["test_a".to_string(), "test_b".to_string()]);
-        assert!(result.fallback_reason.is_some(), "must explain why it fell back to running everything");
+        assert!(
+            result.fallback_reason.is_some(),
+            "must explain why it fell back to running everything"
+        );
     }
 
     #[test]
@@ -267,10 +285,16 @@ mod tests {
     fn file_hashes_round_trip_through_json() {
         let mut g = DependencyGraph::new();
         g.record_coverage("test_a", &["src/foo.py".to_string()]);
-        g.record_file_hashes(HashMap::from([("src/foo.py".to_string(), "hash-of-foo".to_string())]));
+        g.record_file_hashes(HashMap::from([(
+            "src/foo.py".to_string(),
+            "hash-of-foo".to_string(),
+        )]));
 
         let g2 = DependencyGraph::from_json(&g.to_json()).unwrap();
-        assert_eq!(g2.file_hashes().get("src/foo.py"), Some(&"hash-of-foo".to_string()));
+        assert_eq!(
+            g2.file_hashes().get("src/foo.py"),
+            Some(&"hash-of-foo".to_string())
+        );
     }
 
     /// A `.nitro/graph.json` written before `file_hashes` existed must still load.
@@ -282,7 +306,8 @@ mod tests {
     #[test]
     fn a_graph_json_written_before_file_hashes_existed_still_loads() {
         let legacy = r#"{"file_to_tests":{"src/foo.py":["test_a"]},"all_tests":["test_a"],"known_files":["src/foo.py"]}"#;
-        let g = DependencyGraph::from_json(legacy).expect("a pre-file_hashes graph.json must still deserialize");
+        let g = DependencyGraph::from_json(legacy)
+            .expect("a pre-file_hashes graph.json must still deserialize");
 
         assert!(g.file_hashes().is_empty());
         // The coverage data it did carry must be intact, not silently dropped.
@@ -302,7 +327,10 @@ mod tests {
             ("src/foo.py".to_string(), "h1".to_string()),
             ("src/deleted.py".to_string(), "h2".to_string()),
         ]));
-        g.record_file_hashes(HashMap::from([("src/foo.py".to_string(), "h1".to_string())]));
+        g.record_file_hashes(HashMap::from([(
+            "src/foo.py".to_string(),
+            "h1".to_string(),
+        )]));
 
         assert_eq!(g.file_hashes().len(), 1);
         assert!(!g.file_hashes().contains_key("src/deleted.py"));
@@ -316,7 +344,10 @@ mod tests {
     fn recording_a_file_hash_does_not_make_the_file_known_to_the_selection_logic() {
         let mut g = DependencyGraph::new();
         g.record_coverage("test_a", &["src/foo.py".to_string()]);
-        g.record_file_hashes(HashMap::from([("src/never_covered.py".to_string(), "h".to_string())]));
+        g.record_file_hashes(HashMap::from([(
+            "src/never_covered.py".to_string(),
+            "h".to_string(),
+        )]));
 
         assert!(!g.known_files().contains("src/never_covered.py"));
         let result = g.impacted_tests(&["src/never_covered.py".to_string()]);
@@ -374,12 +405,22 @@ mod tests {
     #[test]
     fn known_files_reflects_all_recorded_files() {
         let mut g = DependencyGraph::new();
-        g.record_coverage("test_a", &["src/foo.py".to_string(), "src/shared.py".to_string()]);
+        g.record_coverage(
+            "test_a",
+            &["src/foo.py".to_string(), "src/shared.py".to_string()],
+        );
         g.record_coverage("test_b", &["src/bar.py".to_string()]);
 
         let mut known: Vec<String> = g.known_files().into_iter().collect();
         known.sort();
-        assert_eq!(known, vec!["src/bar.py".to_string(), "src/foo.py".to_string(), "src/shared.py".to_string()]);
+        assert_eq!(
+            known,
+            vec![
+                "src/bar.py".to_string(),
+                "src/foo.py".to_string(),
+                "src/shared.py".to_string()
+            ]
+        );
     }
 
     // --- prune_test: bug-1 fix (deleted/renamed tests must not live forever) ---
@@ -414,7 +455,10 @@ mod tests {
         g.prune_test("test_a");
 
         let result = g.impacted_tests(&["src/foo.py".to_string()]);
-        assert!(result.test_ids.is_empty(), "pruned test must not be selected: {result:?}");
+        assert!(
+            result.test_ids.is_empty(),
+            "pruned test must not be selected: {result:?}"
+        );
         assert_eq!(
             result.fallback_reason, None,
             "src/foo.py is still a known file (only its tests were pruned), so this must NOT fall back"
@@ -468,12 +512,22 @@ mod tests {
     #[test]
     fn pruning_removes_the_test_from_every_file_it_covered() {
         let mut g = DependencyGraph::new();
-        g.record_coverage("test_a", &["src/foo.py".to_string(), "src/bar.py".to_string(), "src/baz.py".to_string()]);
+        g.record_coverage(
+            "test_a",
+            &[
+                "src/foo.py".to_string(),
+                "src/bar.py".to_string(),
+                "src/baz.py".to_string(),
+            ],
+        );
         g.prune_test("test_a");
 
         for file in ["src/foo.py", "src/bar.py", "src/baz.py"] {
             let result = g.impacted_tests(&[file.to_string()]);
-            assert!(result.test_ids.is_empty(), "test_a must be gone from {file}: {result:?}");
+            assert!(
+                result.test_ids.is_empty(),
+                "test_a must be gone from {file}: {result:?}"
+            );
             assert_eq!(result.fallback_reason, None);
         }
     }
@@ -523,7 +577,10 @@ mod tests {
         let mut g = DependencyGraph::new();
         g.record_coverage("test_a", &["src/foo.py".to_string()]);
         g.prune_test("test_a");
-        assert!(g.impacted_tests(&["src/foo.py".to_string()]).test_ids.is_empty());
+        assert!(g
+            .impacted_tests(&["src/foo.py".to_string()])
+            .test_ids
+            .is_empty());
 
         g.record_coverage("test_a", &["src/foo.py".to_string()]);
         let result = g.impacted_tests(&["src/foo.py".to_string()]);
