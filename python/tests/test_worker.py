@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -1223,6 +1224,129 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     assert "beta.py" not in alpha_cov
     assert "beta.py" in beta_cov
     assert "alpha.py" not in beta_cov
+
+
+def test_worker_attributes_a_shared_helper_to_every_test_that_uses_it(tmp_path: Path):
+    """Two tests that both call the SAME helper must BOTH report the helper's file.
+
+    Every other coverage-asserting test in this suite gives each test its own exclusive
+    source file, which left this entire bug class unreachable: "the first and only test
+    to touch a file gets credit for it" is a strictly weaker property than "every test
+    that touches a file gets credit for it", and only the weaker one was ever asserted.
+    A shared helper is the overwhelmingly common shape in a real repo.
+
+    The gap was not hypothetical. Per-test attribution is collected via coverage.py's
+    dynamic contexts, and on CPython >= 3.14 coverage.py defaults to `core=sysmon`,
+    which does not support them: `sysmon_line_lines()` records a line and then returns
+    DISABLE, permanently stopping LINE events for it, so the first test to run a line
+    gets credit and every later test running the same line records nothing. On this
+    repo's own dev venv (3.14.6) that made `test_b` below come back WITHOUT `helper.py`
+    while `test_a` had it -- `error` None, nothing logged, 33/33 tests still green.
+
+    That direction is what makes it serious rather than merely inaccurate. The daemon
+    adds every reported file to `known_files`, so the helper is "known" via `test_a`;
+    the graph's "changed file has no coverage data, run everything" fallback therefore
+    never fires, and editing the helper selects only `test_a`. `test_b` is silently
+    dropped from a run reported to the user as a normal selective run.
+
+    The worker now pins the core to a context-capable one and verifies the capability
+    rather than trusting it. This test is what keeps that honest: it is red against the
+    default core on 3.14+ and green with the pin.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "helper.py").write_text(
+        textwrap.dedent(
+            """
+            def shared(x):
+                y = x + 1
+                return y
+            """
+        )
+    )
+    (project / "test_shared.py").write_text(
+        textwrap.dedent(
+            """
+            from helper import shared
+
+            def test_a():
+                assert shared(1) == 2
+
+            def test_b():
+                assert shared(2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None, response
+    assert len(response["results"]) == 2
+    coverage_map = response["coverage"]
+    for nodeid in ("test_shared.py::test_a", "test_shared.py::test_b"):
+        assert "helper.py" in coverage_map[nodeid], (
+            f"{nodeid} did not report the shared helper it calls. Per-test attribution "
+            f"is silently incomplete -- editing helper.py would not select this test: "
+            f"{coverage_map}"
+        )
+
+
+def test_worker_attributes_a_shared_helper_even_if_the_target_env_forces_sysmon(tmp_path: Path):
+    """The context-capable core must win over a target environment that exports
+    `COVERAGE_CORE=sysmon`.
+
+    nitro runs inside whatever environment the target repo is developed in, and
+    `COVERAGE_CORE` is an ordinary thing for a repo to set (it is how you opt into the
+    faster `sys.monitoring` backend on 3.12/3.13, where it is not yet the default). If
+    that variable could still steer nitro's own bookkeeping onto a core that cannot
+    record dynamic contexts, the fix in `_ensure_coverage_started` would hold only for
+    environments that happen not to set it.
+
+    Setting `cov.config.core` after `Coverage()` is constructed is what makes this work:
+    it lands after coverage.py has already read the environment, so it overrides rather
+    than races it. This test pins that ordering, which is otherwise invisible.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "helper.py").write_text("def shared(x):\n    y = x + 1\n    return y\n")
+    (project / "test_shared.py").write_text(
+        textwrap.dedent(
+            """
+            from helper import shared
+
+            def test_a():
+                assert shared(1) == 2
+
+            def test_b():
+                assert shared(2) == 3
+            """
+        )
+    )
+
+    env = dict(os.environ, COVERAGE_CORE="sysmon")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    stdout, stderr = proc.communicate(
+        json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n", timeout=60
+    )
+    lines = [l for l in stdout.strip().splitlines() if l.strip()]
+    assert lines, f"worker produced no stdout output; stderr:\n{stderr}"
+    response = json.loads(lines[-1])
+
+    assert response["error"] is None, response
+    coverage_map = response["coverage"]
+    for nodeid in ("test_shared.py::test_a", "test_shared.py::test_b"):
+        assert "helper.py" in coverage_map[nodeid], (
+            f"COVERAGE_CORE=sysmon in the target environment defeated nitro's core "
+            f"pin, so {nodeid} lost the helper it calls: {coverage_map}"
+        )
 
 
 def test_worker_attributes_coverage_correctly_on_every_command_in_one_process(tmp_path: Path):

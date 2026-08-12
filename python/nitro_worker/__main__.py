@@ -71,7 +71,11 @@ class _CoverageCollectorPlugin:
     over-attribution, never under-attribution: the direction that can only cause a
     test to be re-run when it need not have been, never the silent under-selection
     this project exists to prevent. Measured against the full suites of both
-    fixtures above, it produced zero attribution differences in practice.
+    fixtures above -- under a core that supports dynamic contexts, which
+    `_ensure_coverage_started` now forces and then verifies -- it produced zero
+    attribution differences in practice. That scoping is load-bearing, not a
+    caveat: under a core that does NOT support contexts the same code
+    under-attributes badly, which is why the core is no longer left to default.
     """
 
     def __init__(self):
@@ -80,6 +84,11 @@ class _CoverageCollectorPlugin:
         self._current_reports = []
         self._cov = None
         self._cov_running = False
+        # Set only if coverage.py hands back a core that can't record dynamic
+        # contexts. Read by `_run_tests` so that aborted run surfaces as its own
+        # precise error rather than as the generic "collection likely failed" text
+        # that pytest's INTERNAL_ERROR exit code would otherwise map to.
+        self.core_error = None
 
     @pytest.hookimpl(hookwrapper=True, trylast=True)
     def pytest_runtestloop(self, session):
@@ -130,6 +139,18 @@ class _CoverageCollectorPlugin:
         fired is still measured rather than silently reported as touching nothing.
         """
         if self._cov is not None:
+            # Restart a stopped instance rather than building a new one: `start()`
+            # on an existing `Coverage` keeps the `CoverageData` it already
+            # accumulated, whereas replacing `self._cov` would silently discard
+            # every context recorded so far. Not reachable through pytest's current
+            # control flow (the run-loop wrapper only stops after the last
+            # protocol), but `switch_context()` raises on a stopped instance, so the
+            # guard is one condition away from being complete and is cheap to close.
+            if not self._cov_running:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", category=CoverageWarning)
+                    self._cov.start()
+                self._cov_running = True
             return
         # Restrict measurement to the project directory. Without `source=`, coverage.py
         # traces every Python file that executes while tracing is active -- including
@@ -165,11 +186,70 @@ class _CoverageCollectorPlugin:
         # project's own test semantics, only avoid crashing from its own
         # instrumentation overhead.
         cov = coverage.Coverage(data_file=None, source=[os.getcwd()], config_file=False)
+        # Force a tracer core that can actually record dynamic contexts. This whole
+        # plugin attributes coverage per test via `switch_context()`, and NOT every
+        # coverage.py core supports that.
+        #
+        # On CPython >= 3.14 coverage.py defaults to `core=sysmon`
+        # (`env.SYSMON_DEFAULT = CPYTHON and PYVERSION >= (3, 14)`), the
+        # `sys.monitoring` backend, whose `Core` sets `supports_dynamic_contexts =
+        # False`. Worse than merely ignoring contexts: `sysmon_line_lines()` records a
+        # line and then returns `DISABLE`, which tells `sys.monitoring` to stop
+        # delivering LINE events for that line permanently. So the FIRST test to
+        # execute a given line gets credit and every later test that runs the same
+        # line records nothing. Two tests calling one shared helper -- the
+        # overwhelmingly common shape in a real repo -- come back with the helper
+        # attributed to only one of them.
+        #
+        # That is silent UNDER-attribution, the one failure direction this project
+        # exists to prevent. It defeats the daemon's safety net rather than tripping
+        # it: the helper still lands in `known_files` via the first test, so
+        # `impacted_tests`' "unknown file -> run everything" fallback never fires, and
+        # the second test is silently dropped from a run reported as normal. Confirmed
+        # end to end through the real JSON protocol on this repo's own dev venv
+        # (CPython 3.14.6, coverage 7.15.4): the pre-context implementation reported
+        # the helper for both tests, the context-based one for only the first.
+        #
+        # coverage.py cannot infer the intent for us -- it decides whether contexts
+        # are needed from the `dynamic_context` CONFIG setting and context-switcher
+        # plugins (`dynamic_contexts=(should_start_context is not None)`), neither of
+        # which nitro uses, since it switches contexts through the runtime API. And
+        # `Coverage.__init__` takes no `core` argument, so this has to be set on the
+        # config object after construction -- which also, deliberately, overrides a
+        # target environment that exports `COVERAGE_CORE=sysmon`.
+        #
+        # `ctrace` rather than a hardcoded `pytrace`: coverage.py's own `core.py`
+        # falls back to `pytrace` by itself when the C extension is unavailable, and
+        # both of those support dynamic contexts. So this is correct on any
+        # interpreter, not a 3.14-specific patch.
+        cov.config.core = "ctrace"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=CoverageWarning)
             cov.start()
         self._cov = cov
         self._cov_running = True
+
+        # Verify the capability instead of trusting it. The bug above was a SILENT
+        # capability mismatch, and the only signal coverage.py offers for it is a
+        # `CoverageWarning` that this plugin deliberately swallows (that filter has to
+        # stay -- it is what stops nitro's own instrumentation from crashing a target
+        # repo configured with `filterwarnings = error`). Un-swallowing it would only
+        # be loud for the few targets that turn warnings into errors, so it is not an
+        # adequate substitute for checking directly.
+        #
+        # `_core` is private, hence the defensive getattr: if a future coverage.py
+        # renames it, this reads as "capability not confirmed" and fails loudly rather
+        # than assuming the best. Failing the run is the safe direction -- a hard error
+        # surfaces to the user, whereas under-attributed coverage silently skips tests.
+        core = getattr(cov, "_core", None)
+        if core is None or not getattr(core, "supports_dynamic_contexts", False):
+            self.core_error = (
+                "nitro cannot collect per-test coverage: coverage.py selected a tracer "
+                f"core that does not support dynamic contexts ({core!r}). Per-test "
+                "attribution would be silently incomplete, which can cause tests to be "
+                "skipped, so this run was aborted instead."
+            )
+            raise RuntimeError(self.core_error)
 
     def _stop_coverage(self):
         """Stop tracing, keeping the collected data for `finalize` to query.
@@ -562,6 +642,14 @@ def _run_tests(test_ids):
     # nothing but our own JSON line.
     args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids is not None else [])
     exit_code, plugin = _run_pytest_with_coverage(args)
+
+    # Checked before the exit-code handling below, and before the stale-ID self-heal
+    # in particular. This abort also surfaces as an ERROR exit code, so without this
+    # the run would be misread as "collection failed", sending the self-heal path off
+    # to re-collect every requested ID one at a time and then report a misleading
+    # cause. The real reason is environmental and has nothing to do with the test IDs.
+    if plugin.core_error is not None:
+        return {"results": [], "coverage": {}, "error": plugin.core_error, "missing_test_ids": []}
 
     # pytest.main()'s return value is an ExitCode/int the caller normally ignores --
     # but silently ignoring it here would be exactly the bug this exists to prevent.
