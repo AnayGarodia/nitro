@@ -11,3 +11,4 @@ python/.pytest_cache/
 # pytest/coverage versions (see the coverage>=7.9 floor in pyproject.toml), so one
 # machine's pinned resolution is not a fact about the project.
 python/uv.lock
+.worktrees/
