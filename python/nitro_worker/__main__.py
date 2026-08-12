@@ -3,9 +3,11 @@ import json
 import os
 import shutil
 import sys
+import warnings
 
 import coverage
 import pytest
+from coverage.exceptions import CoverageWarning
 
 # CPython's default .pyc bytecode cache is validated against the source file's mtime
 # truncated to whole seconds (plus size). Two edits to the same file landing in the
@@ -57,12 +59,42 @@ class _CoverageCollectorPlugin:
         # module code. That pollutes per-test coverage with framework files, and worse,
         # with absolute paths outside the project that can never match the Rust side's
         # git-diff-derived relative paths.
-        cov = coverage.Coverage(data_file=None, source=[os.getcwd()])
-        cov.start()
+        #
+        # `config_file=False` is load-bearing, not cosmetic. Without it, coverage.py's
+        # `Coverage()` auto-discovers and loads whatever `.coveragerc`/`pyproject.toml`
+        # `[tool.coverage.*]`/`setup.cfg` config exists in the TARGET repo's own CWD --
+        # a documented coverage.py foot-gun when embedding it as a library inside
+        # another tool. Confirmed empirically against a real fixture (a `.coveragerc`
+        # with `include = foo.py` plus a `pytest.ini` with `filterwarnings = error`,
+        # the same shape found against a real `pytest-dev/pluggy` checkout during
+        # Task 11's corpus smoke test): the target's `include=` conflicts with our
+        # explicit `source=` above, coverage.py reports that via
+        # `warnings.warn(category=CoverageWarning)` from inside `cov.start()`, and the
+        # target's own `filterwarnings = error` (read from ITS OWN pytest.ini, since
+        # `pytest.main()` runs with CWD = the target project) promotes that warning to
+        # a raised exception -- crashing the whole run with `INTERNALERROR` before a
+        # single test even executes. `config_file=False` stops that auto-discovery
+        # outright, so nitro's own coverage bookkeeping can never inherit a conflicting
+        # setting from the project it's instrumenting in the first place.
+        #
+        # The `warnings.catch_warnings()` filters below are defense in depth for the
+        # same class of problem from a different angle: they're scoped narrowly around
+        # `cov.start()`/`cov.stop()` specifically -- nitro's own instrumentation calls,
+        # never around the `yield` that runs the actual test code. That's deliberate:
+        # real warnings from the actual test/project code must stay governed entirely
+        # by the target project's own `filterwarnings` config, exactly as they would
+        # running plain pytest. Nitro must not change a project's own test semantics,
+        # only avoid crashing from its own instrumentation overhead.
+        cov = coverage.Coverage(data_file=None, source=[os.getcwd()], config_file=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=CoverageWarning)
+            cov.start()
         try:
             yield  # runs the real setup/call/teardown protocol and its logreports
         finally:
-            cov.stop()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=CoverageWarning)
+                cov.stop()
             data = cov.get_data()
             touched = set()
             for measured_file in data.measured_files():

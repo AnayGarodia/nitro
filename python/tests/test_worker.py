@@ -411,6 +411,79 @@ def test_worker_error_is_none_on_a_normal_run_with_failures(tmp_path: Path):
     assert response.get("error") is None
 
 
+def test_worker_survives_a_target_repos_strict_filterwarnings_and_coveragerc(tmp_path: Path):
+    """Root-caused (see the fix report) against a real fixture shaped like
+    `pytest-dev/pluggy`'s actual config: a target repo's own `.coveragerc`
+    setting `include=` conflicts with the explicit `source=` this worker's own
+    `_CoverageCollectorPlugin` passes to `coverage.Coverage()`. Without
+    `config_file=False`, coverage.py auto-discovers that `.coveragerc` (since
+    `pytest.main()` runs with CWD = the target project) and warns about the
+    conflict from inside `cov.start()`. The target's own `filterwarnings =
+    error` (read from ITS OWN pytest.ini) then promotes that warning -- which
+    comes from nitro's own instrumentation bookkeeping, not from the test code
+    being measured -- into a raised exception, crashing the entire run with
+    `INTERNALERROR` before a single test executes. This must not happen: nitro's
+    own bookkeeping must be isolated from a target project's strict warning
+    policy.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+    (project / ".coveragerc").write_text("[run]\ninclude = foo.py\n")
+    (project / "pytest.ini").write_text("[pytest]\nfilterwarnings = error\n")
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None, f"nitro's own instrumentation must not crash under the target's strict config: {response}"
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is True
+    assert "foo.py" in response["coverage"]["test_foo.py::test_add"]
+
+
+def test_worker_still_lets_a_real_warning_from_test_code_fail_under_filterwarnings_error(tmp_path: Path):
+    """The fix for the strict-`filterwarnings` crash must not change the target
+    project's own test semantics -- only isolate NITRO's own instrumentation
+    calls (`cov.start()`/`cov.stop()`) from the target's warning policy. A
+    warning genuinely raised by the test code itself, under the project's own
+    `filterwarnings = error`, must still turn into a real test failure, exactly
+    as it would running plain pytest with no nitro involved at all.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pytest.ini").write_text("[pytest]\nfilterwarnings = error\n")
+    (project / "test_warn.py").write_text(
+        textwrap.dedent(
+            """
+            import warnings
+
+            def test_emits_a_warning():
+                warnings.warn("a real warning from test code", UserWarning)
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is False, (
+        "a real warning from the project's own test code under its own filterwarnings=error "
+        "must still fail the test -- nitro must not change the target's test semantics"
+    )
+    assert "UserWarning" in response["results"][0]["failure_detail"]
+
+
 def test_worker_coverage_paths_are_relative(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()
