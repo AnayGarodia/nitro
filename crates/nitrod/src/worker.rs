@@ -143,7 +143,28 @@ impl WarmWorker {
             bail!("nitro_worker process closed its output unexpectedly");
         }
 
-        Ok(serde_json::from_str(response_line.trim())?)
+        // A parse failure here is almost always ONE thing: the `nitro_worker`
+        // installed in the project's environment is a different version from this
+        // daemon. The daemon spawns `python3 -m nitro_worker` out of the target
+        // repo's own interpreter (that is the whole point -- the worker has to
+        // import the project's code), so nothing guarantees the two ship together
+        // on a machine where the package was installed separately, or editable
+        // from another checkout.
+        //
+        // serde's own message for that is `invalid type: sequence, expected a map
+        // at line 1 column 315996`, which tells a user nothing and points at a
+        // column of a JSON blob they will never see. Naming the likely cause and
+        // the fix costs one line and turns a mystery into an action. The raw error
+        // is kept, because the other possible cause -- a worker that printed
+        // something onto the protocol stream -- shows up in it.
+        serde_json::from_str(response_line.trim()).map_err(|e| {
+            anyhow::anyhow!(
+                "could not parse the worker's response ({e}). This usually means the \
+                 `nitro_worker` installed in this project's Python environment is a \
+                 different version from nitrod -- reinstall it (`pip install -e \
+                 <nitro>/python`) so the two match."
+            )
+        })
     }
 
     /// Shuts a worker down cleanly: closes its stdin (which is what
@@ -199,6 +220,60 @@ mod tests {
         assert_eq!(response.results.len(), 1);
         assert!(response.results[0].passed);
         assert!(response.coverage.contains_key("test_foo.py::test_add"));
+    }
+
+    /// A worker whose protocol shape predates the per-test LINE NUMBERS in
+    /// `coverage` must fail LOUDLY and legibly, not silently or cryptically.
+    ///
+    /// This is a real deployment shape, not a hypothetical: the daemon spawns
+    /// `python3 -m nitro_worker` out of the TARGET project's interpreter, so the
+    /// worker is whatever that environment has installed -- which on a machine
+    /// with an editable install pointed at another checkout is a different
+    /// version of this file's counterpart. Hit exactly that way while verifying
+    /// this change.
+    ///
+    /// serde's own message ("invalid type: sequence, expected a map at line 1
+    /// column 315996") names a column of a JSON blob the user will never see. The
+    /// assertion here is on the ACTIONABLE part, since that is the part with any
+    /// value.
+    ///
+    /// The stand-in worker is planted in the project directory itself, which is
+    /// the worker's CWD: `python -m` puts the CWD at the front of `sys.path`,
+    /// ahead of the PYTHONPATH entry these tests use to pin the real worker.
+    #[tokio::test]
+    async fn a_worker_speaking_the_old_coverage_shape_fails_with_an_actionable_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-worker-test-skew-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project(&dir);
+        fs::create_dir_all(dir.join("nitro_worker")).unwrap();
+        fs::write(dir.join("nitro_worker/__init__.py"), "").unwrap();
+        fs::write(
+            dir.join("nitro_worker/__main__.py"),
+            "import json, sys\n\
+             for line in sys.stdin:\n\
+             \x20   if not line.strip():\n\
+             \x20       continue\n\
+             \x20   sys.stdout.write(json.dumps({\n\
+             \x20       \"results\": [{\"id\": \"test_foo.py::test_add\", \"passed\": True,\n\
+             \x20                     \"duration_ms\": 1, \"failure_detail\": None}],\n\
+             \x20       \"coverage\": {\"test_foo.py::test_add\": [\"foo.py\"]},\n\
+             \x20       \"error\": None, \"missing_test_ids\": []}) + \"\\n\")\n\
+             \x20   sys.stdout.flush()\n",
+        )
+        .unwrap();
+
+        let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
+        let err = worker
+            .run_tests(None)
+            .await
+            .expect_err("an old-shape coverage map must not parse")
+            .to_string();
+
+        assert!(
+            err.contains("nitro_worker") && err.contains("different version"),
+            "the error must name the likely cause and the fix, got: {err}"
+        );
     }
 
     #[tokio::test]

@@ -81,9 +81,23 @@ pub struct Block {
 
 #[derive(Debug, Clone)]
 pub struct FileBlocks {
+    /// In file order, non-overlapping -- which is what lets a line be resolved to
+    /// its block by binary search.
     pub blocks: Vec<Block>,
     /// BLAKE3 over the ordered header lines of every block.
     pub shape_hash: String,
+    /// ONE hash standing for everything EVERY test covering this file depends on:
+    /// the shape, plus every module-level block, in order.
+    ///
+    /// Semantically this is just clauses 2 and 3 of the module comment folded
+    /// together, and folding them is safe because a test depends on all of them
+    /// or none: the combined value differs exactly when at least one component
+    /// does. It exists for size. Stored per test per file, those clauses are
+    /// identical for all of a file's tests, and `arrow/parser.py` alone has 749 --
+    /// carrying ~30 repeated hashes for each of them grew `.nitro/graph.json`
+    /// from 764 KB to 5.2 MB, and the daemon rewrites that file after every run,
+    /// which showed up directly as several seconds added to every full run.
+    pub preamble_hash: String,
 }
 
 impl FileBlocks {
@@ -91,13 +105,17 @@ impl FileBlocks {
     /// is "still present" exactly when it appears here.
     pub fn available_hashes(&self) -> HashSet<String> {
         let mut set: HashSet<String> = self.blocks.iter().map(|b| b.hash.clone()).collect();
-        set.insert(self.shape_hash.clone());
+        set.insert(self.preamble_hash.clone());
         set
     }
 
     /// The dependency set to RECORD for a test that executed `covered_lines` in
-    /// this file -- clauses 1, 2 and 3 of the module comment, deduplicated and
-    /// sorted so the stored form is deterministic.
+    /// this file: the preamble (clauses 2 and 3 of the module comment) plus the
+    /// definition blocks the test actually executed in (clause 1). Deduplicated
+    /// and sorted, so the stored form is deterministic.
+    ///
+    /// A covered line inside a MODULE-LEVEL block adds nothing -- that block is
+    /// already inside `preamble_hash`, which every test depends on regardless.
     ///
     /// `None` when a covered line falls outside every block. That should be
     /// impossible (executable lines always live inside a top-level construct, and
@@ -108,22 +126,35 @@ impl FileBlocks {
     /// every test covering it.
     pub fn dependency_for(&self, covered_lines: &[u32]) -> Option<Vec<String>> {
         let mut deps: HashSet<String> = HashSet::new();
-        deps.insert(self.shape_hash.clone());
-        for block in &self.blocks {
-            if !block.is_definition {
+        deps.insert(self.preamble_hash.clone());
+        for line in covered_lines {
+            let block = self.block_containing(*line)?;
+            if block.is_definition {
                 deps.insert(block.hash.clone());
             }
-        }
-        for line in covered_lines {
-            let block = self
-                .blocks
-                .iter()
-                .find(|b| b.start_line <= *line && *line <= b.end_line)?;
-            deps.insert(block.hash.clone());
         }
         let mut deps: Vec<String> = deps.into_iter().collect();
         deps.sort();
         Some(deps)
+    }
+
+    /// Binary search, not a scan. A full run on a real repo resolves every covered
+    /// line of every test -- hundreds of thousands of lookups against files with
+    /// hundreds of blocks -- and a linear scan there is measurable.
+    fn block_containing(&self, line: u32) -> Option<&Block> {
+        let idx = self
+            .blocks
+            .binary_search_by(|b| {
+                if b.end_line < line {
+                    std::cmp::Ordering::Less
+                } else if b.start_line > line {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        self.blocks.get(idx)
     }
 }
 
@@ -350,8 +381,18 @@ pub fn analyze(source: &[u8]) -> Option<FileBlocks> {
         headers.push(lines[start]);
     }
 
+    let shape_hash = hash_with_tag("shape", &headers);
+    let mut preamble: Vec<&str> = vec![&shape_hash];
+    for block in &blocks {
+        if !block.is_definition {
+            preamble.push(&block.hash);
+        }
+    }
+    let preamble_hash = hash_with_tag("preamble", &preamble);
+
     Some(FileBlocks {
-        shape_hash: hash_with_tag("shape", &headers),
+        shape_hash,
+        preamble_hash,
         blocks,
     })
 }
@@ -466,9 +507,13 @@ mod tests {
             before.blocks.iter().all(|b| after_set.contains(&b.hash)),
             "the surviving duplicate keeps every block hash present"
         );
+        assert_ne!(
+            before.shape_hash, after.shape_hash,
+            "the ordered shape is what makes the deletion visible"
+        );
         assert!(
-            !after_set.contains(&before.shape_hash),
-            "so the shape hash is what makes the deletion visible"
+            !after_set.contains(&before.preamble_hash),
+            "and the preamble carries the shape, so the recorded dependency stops being satisfied"
         );
     }
 
@@ -654,19 +699,56 @@ mod tests {
     // --- dependency_for ---
 
     #[test]
-    fn a_dependency_covers_the_blocks_touched_plus_every_module_level_block_and_the_shape() {
+    fn a_dependency_is_the_preamble_plus_only_the_definitions_the_test_executed() {
         let fb = blocks_of(TWO_FUNCS);
         // A test that only ever executed `add`.
         let deps = fb.dependency_for(&[4, 5]).unwrap();
-        assert!(deps.contains(&fb.shape_hash));
         assert!(
-            deps.contains(&fb.blocks[0].hash),
-            "the import runs at import time"
+            deps.contains(&fb.preamble_hash),
+            "the shape and every module-level block, folded into one value"
         );
-        assert!(deps.contains(&fb.blocks[1].hash));
+        assert!(
+            deps.contains(&fb.blocks[1].hash),
+            "the function it executed"
+        );
         assert!(
             !deps.contains(&fb.blocks[2].hash),
             "a function this test never executed is not a dependency"
+        );
+        assert!(
+            !deps.contains(&fb.blocks[0].hash),
+            "the module-level import is inside the preamble, not listed a second time"
+        );
+        assert_eq!(deps.len(), 2, "two entries, not one per module-level block");
+    }
+
+    /// The preamble really does stand for its parts: change any one of them and it
+    /// changes. Proven for a module-level statement's BODY -- which the shape hash
+    /// alone cannot see, since the header line is unchanged -- as well as for the
+    /// shape, and proven NOT to move for a change confined to a function body.
+    #[test]
+    fn the_preamble_changes_when_any_module_level_block_or_the_shape_changes() {
+        let src = "CONFIG = {\n    \"k\": 1,\n}\n\n\ndef alpha():\n    return CONFIG\n";
+        let base = blocks_of(src);
+
+        let body_edited = blocks_of(&src.replace("\"k\": 1", "\"k\": 2"));
+        assert_ne!(
+            base.preamble_hash, body_edited.preamble_hash,
+            "a module-level statement's body is part of the preamble"
+        );
+        assert_eq!(
+            base.shape_hash, body_edited.shape_hash,
+            "and the shape hash alone would NOT have caught it -- the header is unchanged"
+        );
+
+        let reordered =
+            blocks_of("def alpha():\n    return CONFIG\n\n\nCONFIG = {\n    \"k\": 1,\n}\n");
+        assert_ne!(base.preamble_hash, reordered.preamble_hash);
+
+        let fn_edited = blocks_of(&src.replace("    return CONFIG", "    return dict(CONFIG)"));
+        assert_eq!(
+            base.preamble_hash, fn_edited.preamble_hash,
+            "a change confined to a function body must not disturb the preamble"
         );
     }
 
