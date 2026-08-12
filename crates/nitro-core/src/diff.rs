@@ -7,6 +7,12 @@ use std::process::Command;
 /// extra native-linked dependency for a project whose whole pitch is being fast and
 /// frictionless to build and install.
 pub fn changed_files(repo_path: &Path, base_ref: Option<&str>) -> anyhow::Result<Vec<String>> {
+    if let Some(base) = base_ref {
+        if base.starts_with('-') {
+            bail!("base_ref cannot start with '-' to prevent argument injection into git command");
+        }
+    }
+
     let mut args = vec!["diff", "--name-only"];
     if let Some(base) = base_ref {
         args.push(base);

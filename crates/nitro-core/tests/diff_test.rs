@@ -43,6 +43,25 @@ fn no_base_ref_diffs_against_working_tree_head() {
     assert_eq!(files, vec!["a.py".to_string()]);
 }
 
+#[test]
+fn base_ref_starting_with_dash_is_rejected() {
+    let dir = tempfile_dir();
+    run(&dir, &["init", "-q"]);
+    run(&dir, &["config", "user.email", "test@test.com"]);
+    run(&dir, &["config", "user.name", "test"]);
+    fs::write(dir.join("a.py"), "x = 1\n").unwrap();
+    run(&dir, &["add", "."]);
+    run(&dir, &["commit", "-q", "-m", "initial"]);
+
+    // Attempt to inject git flags via base_ref starting with dash
+    let result = nitro_core::diff::changed_files(&dir, Some("--output=/tmp/pwned"));
+    assert!(result.is_err(), "should reject base_ref starting with dash");
+
+    // Also test other flag patterns
+    let result = nitro_core::diff::changed_files(&dir, Some("-output"));
+    assert!(result.is_err(), "should reject base_ref starting with single dash");
+}
+
 fn tempfile_dir() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
