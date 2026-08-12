@@ -1,8 +1,8 @@
+use crate::run::{self, RunPlan};
 use crate::worker::WarmWorker;
 use anyhow::Result;
-use nitro_core::diff::changed_files;
 use nitro_core::graph::DependencyGraph;
-use nitro_core::protocol::{ClientRequest, ClientResponse, RunSummary};
+use nitro_core::protocol::{ClientRequest, ClientResponse};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +19,10 @@ type ProjectState = Arc<Mutex<HashMap<PathBuf, (WarmWorker, DependencyGraph)>>>;
 /// timeout of its own (see Task 6), so a wedged Python subprocess would
 /// otherwise hang a client's `Run` request forever with no way to know
 /// anything went wrong. This bounds that at the server boundary instead.
-const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+///
+/// `pub` so `nitro-cli`'s one-shot CI path (`nitro run --no-daemon`) applies
+/// the same ceiling to its own worker call instead of picking its own number.
+pub const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub async fn serve(socket_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
@@ -65,47 +68,39 @@ async fn handle_run(project_path: &str, base_ref: Option<&str>, state: ProjectSt
     handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
 }
 
+/// Runs one request through the real daemon-path logic
+/// (`handle_run_with_timeout`) against a brand-new, empty in-memory
+/// `ProjectState` -- i.e. exactly as if this were the first request a freshly
+/// started (or just-restarted) daemon received for this project, loading
+/// whatever `.nitro/graph.json` already exists on disk via `persist::load`
+/// the same way `handle_run_with_timeout` always has (see
+/// `the_graph_survives_a_simulated_daemon_restart` below for the same
+/// pattern used in-crate).
+///
+/// `pub` -- not test-gated -- specifically so OTHER crates can call the real
+/// daemon path in-process without a Unix socket. Its one known caller today
+/// is `nitro-cli`'s interchangeability test, which needs to prove that a
+/// `.nitro/graph.json` produced by the one-shot `nitro run --no-daemon` path
+/// is read and interpreted identically by this path, and vice versa -- see
+/// `nitrod::run`'s module doc for why that must hold.
+pub async fn run_once_for_interop_testing(project_path: &str, base_ref: Option<&str>) -> ClientResponse {
+    let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+    handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
+}
+
 async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, state: ProjectState, worker_timeout: Duration) -> ClientResponse {
     let path = PathBuf::from(project_path);
 
-    // Two different questions, depending on whether the caller named a base ref.
-    //
-    // `--base-ref <ref>` means "what changed since that commit?" -- git's
-    // question, answered by git, unchanged. This is what the correctness
-    // validation harness and CI-style usage ask.
-    //
-    // No `--base-ref` is the agent loop: many runs, no commits between them. Asking
-    // git there means asking "what changed since the index", and the index never
-    // advances without a commit, so the answer only ever grows across a session and
-    // nitro selects more and more tests the longer the agent works. Instead, compare
-    // the working tree against the per-file hashes nitro recorded at the end of its
-    // OWN last run (see `crate::diff`'s module comment).
-    //
     // The scan happens here, before the state lock and before any worker is
     // spawned, for two reasons. It needs no graph, so there's no reason to hold the
     // lock across it; and it keeps the "not a git repository" failure landing in the
-    // same place, with the same message, as it did when `changed_files` was the only
-    // path -- git fails for `ls-files` outside a repo exactly as it does for `diff`.
-    //
-    // Capturing the hashes BEFORE the run (rather than re-scanning after it) is
-    // deliberate: these are the contents the run actually reacted to. A post-run
-    // re-scan would absorb any edit the agent made *while* the tests were running
-    // and record it as already-handled, silently skipping it next time.
-    let scanned_hashes = if base_ref.is_none() {
-        match nitro_core::diff::hash_working_tree(&path) {
-            Ok(h) => Some(h),
-            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
-        }
-    } else {
-        None
-    };
-    let base_ref_files = if base_ref.is_some() {
-        match changed_files(&path, base_ref) {
-            Ok(f) => Some(f),
-            Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
-        }
-    } else {
-        None
+    // same place, with the same message, as it did before this was factored out into
+    // `run::scan_changes` -- git fails for `ls-files` outside a repo exactly as it
+    // does for `diff`. See `run`'s module doc for why this scan/select split is
+    // shared with `nitro-cli`'s one-shot CI path rather than reimplemented there.
+    let scan = match run::scan_changes(&path, base_ref) {
+        Ok(s) => s,
+        Err(e) => return ClientResponse::Error { message: format!("failed to compute changed files: {e}") },
     };
 
     let mut state = state.lock().await;
@@ -118,22 +113,6 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     }
     let (worker, graph) = state.get_mut(&path).unwrap();
 
-    let files = match (&scanned_hashes, base_ref_files) {
-        (Some(current), _) => nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), current),
-        (None, Some(git_files)) => git_files,
-        // Unreachable by construction: exactly one of the two is Some, selected
-        // above on `base_ref.is_none()`. Surfaced as a loud error rather than
-        // defaulted to an empty changed-files list, because an empty list here
-        // means "select nothing" -- if a future refactor ever did reach this arm,
-        // silently running zero tests is precisely the failure this crate must
-        // never produce.
-        (None, None) => {
-            return ClientResponse::Error {
-                message: "internal error: neither a hash scan nor a git diff was computed for this run".to_string(),
-            }
-        }
-    };
-
     // NOTE: the brief's reference implementation here also forced test_ids to
     // None (i.e. "run everything") whenever `files.is_empty() &&
     // graph.known_files().is_empty()`, framed as covering "the very first run
@@ -143,44 +122,18 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
     // state (see nitro-core's own
     // `no_changed_files_at_all_selects_nothing_and_does_not_fall_back` test),
     // and the safety invariant's fallback path is already fully handled by
-    // `selection.fallback_reason.is_some()` below (an empty graph plus a real
-    // changed file trips the graph's own unknown-file fallback). The extra
-    // clause made a fresh project's first *no-op* request (zero git diff)
-    // run the whole suite anyway, which is exactly what this task's own test
+    // `RunPlan::Fallback` below (an empty graph plus a real changed file trips
+    // the graph's own unknown-file fallback). The extra clause made a fresh
+    // project's first *no-op* request (zero git diff) run the whole suite
+    // anyway, which is exactly what this task's own test
     // (`a_client_run_request_gets_a_run_result_back`) asserts must NOT
     // happen: `selected` must be 0 with no fallback when nothing changed.
     // Dropped for that reason.
-    let selection = graph.impacted_tests(&files);
-    let test_ids = if selection.fallback_reason.is_some() {
-        None // run everything: the safety invariant fired inside the graph
-    } else if selection.test_ids.is_empty() {
-        // Nothing to run. Still record the scan: reaching this arm means every
-        // changed file was already in `known_files` (an unknown one would have set
-        // `fallback_reason` above and taken the branch before this), so nitro has
-        // confident coverage information for all of them and simply knows that no
-        // currently-known test covers them. Leaving their hashes stale would keep
-        // re-reporting those files as changed on every future run -- the same
-        // never-resetting set this fix exists to eliminate.
-        //
-        // Skip the disk write when nothing actually moved, which is the common
-        // case here (a run with no changes at all), so an idle agent loop isn't
-        // rewriting `.nitro/graph.json` on every invocation.
-        if let Some(current) = &scanned_hashes {
-            if graph.file_hashes() != current {
-                graph.record_file_hashes(current.clone());
-                let _ = crate::persist::save(&path, graph);
-            }
-        }
-        return ClientResponse::RunResult(RunSummary {
-            selected: 0,
-            total: graph.known_files().len(),
-            passed: 0,
-            failed: 0,
-            failures: vec![],
-            fallback_reason: None,
-        });
-    } else {
-        Some(selection.test_ids.clone())
+    let selection = run::select(&scan, graph);
+    let (test_ids, fallback_reason) = match run::plan(selection) {
+        RunPlan::NothingToRun => return run::nothing_to_run(&path, graph, scan.scanned_hashes()),
+        RunPlan::Fallback(reason) => (None, Some(reason)),
+        RunPlan::Selective(ids) => (Some(ids), None),
     };
 
     // Bind the timeout's result before matching on it (rather than matching on
@@ -230,90 +183,11 @@ async fn handle_run_with_timeout(project_path: &str, base_ref: Option<&str>, sta
         }
     };
 
-    // The worker empirically confirmed -- each ID independently, via its own
-    // solo `pytest --collect-only <that id>` pass; see nitro_worker's
-    // `_run_tests` and `_check_single_id` -- that these specific requested IDs
-    // no longer exist in the codebase: a test deleted or renamed since the
-    // graph last recorded coverage for it. An ID reaches this list only on
-    // positive evidence that pytest really did look for it and not find it;
-    // anything that merely fails to prove an ID is gone (a broken
-    // `conftest.py`, a `SyntaxError`, a collection that never started) is
-    // reported as an error instead and never pruned, because a wrong prune
-    // here silently stops a real test from ever being selected again.
-    // Prune the confirmed ones from the persisted graph and
-    // re-save immediately, matching Task 9's existing save-after-run wiring
-    // below, so this heals durably across daemon restarts, not just once in
-    // memory. This runs regardless of whether `worker_response.error` ends up
-    // set below (the worker may have successfully retried with only the
-    // still-valid IDs, in which case `error` is `None` and this is the whole
-    // fix -- or the retry itself may have hit a separate real problem, in
-    // which case `error` is still `Some` and a hard error still surfaces, but
-    // the confirmed-stale IDs are just as genuinely gone either way, so
-    // there's no reason to withhold pruning them).
-    if !worker_response.missing_test_ids.is_empty() {
-        for stale_id in &worker_response.missing_test_ids {
-            graph.prune_test(stale_id);
-        }
-        let _ = crate::persist::save(&path, graph);
-    }
-
-    if let Some(err) = worker_response.error {
-        // The worker process itself is healthy and answered normally -- this is
-        // pytest reporting it could not complete a collect-and-run pass at all
-        // (see nitro_worker's `_run_tests`), not a transport failure. Don't evict:
-        // the same warm process can serve the next request just fine once
-        // whatever's broken in the project (e.g. a SyntaxError) is fixed. Report
-        // it as an error rather than falling through to a RunResult -- otherwise
-        // `worker_response.results` being empty would be indistinguishable from
-        // "nothing needed to run," silently hiding a broken run behind "0
-        // selected, 0 passed, 0 failed".
-        return ClientResponse::Error { message: format!("worker run failed: {err}") };
-    }
-
-    for result in &worker_response.results {
-        if let Some(files) = worker_response.coverage.get(&result.id) {
-            graph.record_coverage(&result.id, files);
-        }
-    }
-
-    // The run completed: pytest collected and ran, and every result is in hand.
-    // Only now is it true that nitro has reacted to these file contents, so only
-    // now may their hashes be recorded as the baseline the NEXT run measures
-    // against. Placement is load-bearing on three counts:
-    //
-    // - After the `worker_response.error` check above, and after every eviction /
-    //   timeout / dead-worker early return. Those all leave the hashes stale on
-    //   purpose, so the next run still sees those files as changed and re-selects
-    //   their tests. Recording on a failed run would silently drop the very edit
-    //   the failed run never got to test.
-    // - Not in the stale-ID prune block further up, which deliberately runs even
-    //   when the run itself went on to error.
-    // - Recording `scanned_hashes` -- the pre-run scan -- and never a fresh one,
-    //   so an edit landing while the tests were running stays unrecorded and gets
-    //   picked up by the next run.
-    //
-    // This is also why the hashes are stored separately from `known_files` rather
-    // than derived from it: a file can be recorded here (nitro has seen this
-    // content) without any test having coverage for it, and `impacted_tests`'s
-    // unknown-file fallback keys only on `known_files`, so it stays exactly as
-    // sensitive as it was.
-    if let Some(current) = &scanned_hashes {
-        graph.record_file_hashes(current.clone());
-    }
-    let _ = crate::persist::save(&path, graph);
-
-    let passed = worker_response.results.iter().filter(|r| r.passed).count();
-    let failed = worker_response.results.len() - passed;
-    let failures = worker_response.results.iter().filter(|r| !r.passed).cloned().collect();
-
-    ClientResponse::RunResult(RunSummary {
-        selected: worker_response.results.len(),
-        total: worker_response.results.len().max(graph.known_files().len()),
-        passed,
-        failed,
-        failures,
-        fallback_reason: selection.fallback_reason,
-    })
+    // Prune, record, persist, and build the final response -- exactly the same
+    // way `nitro-cli`'s one-shot CI path does for its own `WorkerResponse`. See
+    // `run::apply_run_result`'s doc for why this is factored out rather than
+    // inlined here a second time.
+    run::apply_run_result(&path, graph, worker_response, scan.scanned_hashes(), fallback_reason)
 }
 
 #[cfg(test)]

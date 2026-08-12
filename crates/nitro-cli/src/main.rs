@@ -1,3 +1,4 @@
+mod ci;
 mod daemon;
 
 use clap::{Parser, Subcommand};
@@ -13,12 +14,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run tests impacted by the current changes, against a warm daemon.
+    /// Run tests impacted by the current changes.
     Run {
         #[arg(long)]
         verbose: bool,
         #[arg(long)]
         base_ref: Option<String>,
+        /// Select and run impacted tests without a background `nitrod` daemon
+        /// or its Unix socket: load `.nitro/graph.json` from disk, spawn a
+        /// single one-shot `nitro_worker` subprocess, run the selected tests,
+        /// and save the updated graph back to disk. No process is left
+        /// running afterwards.
+        ///
+        /// Intended for CI: a runner is a fresh, one-shot environment with no
+        /// long-lived daemon to stay warm across invocations, but it can
+        /// still restore `.nitro/graph.json` from a CI cache (e.g. GitHub
+        /// Actions' `actions/cache`) before this runs and save it back
+        /// after, getting the same impact-analysis test selection the warm
+        /// daemon path gives a local session -- just without the
+        /// warm-process speed benefit, which doesn't apply to a job that
+        /// only runs once anyway. `--base-ref` works exactly as it does
+        /// against the daemon, and is the more common CI usage (comparing
+        /// against the PR's base branch). See `ci.rs`'s module doc for the
+        /// full usage pattern and design rationale.
+        #[arg(long)]
+        no_daemon: bool,
     },
     /// Run the benchmark harness against a fixture repo.
     Bench {
@@ -33,9 +53,13 @@ enum Commands {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { verbose, base_ref } => {
+        Commands::Run { verbose, base_ref, no_daemon } => {
             let project_path = PathBuf::from(".");
-            let response = daemon::run(&project_path, base_ref.as_deref(), verbose).await?;
+            let response = if no_daemon {
+                ci::run(&project_path, base_ref.as_deref()).await?
+            } else {
+                daemon::run(&project_path, base_ref.as_deref(), verbose).await?
+            };
             print_response(response, verbose);
         }
         Commands::Bench { repo_dir, invocations } => {

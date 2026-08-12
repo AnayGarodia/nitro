@@ -1,6 +1,4 @@
-mod persist;
-mod server;
-mod worker;
+use nitrod::server;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

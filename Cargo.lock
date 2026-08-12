@@ -231,6 +231,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nitro-core",
+ "nitrod",
  "serde",
  "serde_json",
  "tokio",

@@ -49,6 +49,23 @@ impl WarmWorker {
 
         Ok(serde_json::from_str(response_line.trim())?)
     }
+
+    /// Shuts a worker down cleanly: closes its stdin (which is what
+    /// `nitro_worker`'s `for line in sys.stdin: ...` loop is waiting on --
+    /// closing the pipe delivers EOF, and the process exits its loop and
+    /// exits normally, no signal needed) and waits for it to actually exit.
+    ///
+    /// Intended for one-shot (non-daemon) callers -- `nitro-cli`'s
+    /// `nitro run --no-daemon` spawns exactly one `WarmWorker`, sends exactly
+    /// one `run_tests` command, and calls this instead of keeping the process
+    /// alive for further calls the way the daemon does. Consumes `self`
+    /// because a worker that has been shut down cannot be sent another
+    /// command.
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        drop(self.stdin);
+        self.child.wait().await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +109,26 @@ mod tests {
         let pid_second = worker.pid();
 
         assert_eq!(pid_first, pid_second, "the same worker process must be reused, not respawned per call");
+    }
+
+    /// Proves the one-shot shutdown path actually terminates the subprocess --
+    /// not just that closing stdin doesn't hang forever (the timeout on the
+    /// whole test does that), but that `child.wait()` genuinely observes the
+    /// process exit rather than e.g. deadlocking on a pipe nobody drains. If
+    /// `nitro_worker`'s `for line in sys.stdin: ...` loop did NOT exit cleanly
+    /// on EOF, `shutdown()` would hang and this test would time out.
+    #[tokio::test]
+    async fn shutdown_closes_stdin_and_the_worker_process_exits() {
+        let dir = std::env::temp_dir().join(format!("nitrod-worker-test-shutdown-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project(&dir);
+
+        let mut worker = WarmWorker::spawn(&dir).await.expect("worker should spawn");
+        worker.run_tests(None).await.expect("run_tests should succeed");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), worker.shutdown())
+            .await
+            .expect("shutdown must not hang -- closing stdin should let the worker's stdin loop exit")
+            .expect("shutdown's child.wait() should succeed");
     }
 }
