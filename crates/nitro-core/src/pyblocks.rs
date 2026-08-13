@@ -94,6 +94,12 @@ pub struct Block {
     /// by every test covering the file (see the module comment). A `class` is
     /// never itself a definition block; it is split into its parts.
     pub is_definition: bool,
+    /// The `def`'s name, for definition blocks whose header parses as one.
+    /// Purely presentational -- selection and hashing never read it; it exists so
+    /// a failure can be attributed to "your change to `parse_config`" rather than
+    /// to an opaque block hash. `None` for non-definition blocks and for any
+    /// header this cannot be confidently read from.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +199,53 @@ impl FileBlocks {
         let mut regions: Vec<String> = regions.into_iter().collect();
         regions.sort();
         Some(regions)
+    }
+
+    /// The names of the definition blocks that `covered_lines` executed in and
+    /// that a previously recorded dependency set does NOT account for -- i.e. the
+    /// functions whose current text differs from anything `old_regions` was
+    /// recorded against. This is the "your change to X" half of failure
+    /// attribution: a test that just failed executed these lines against THIS
+    /// content, and each named block is one the test's pre-edit record has never
+    /// seen, so it is new or edited since the test last had its dependencies
+    /// recorded.
+    ///
+    /// Named blocks only. A changed definition whose header could not be read
+    /// (`Block::name` is `None`) falls back to a `"line N"` label rather than
+    /// being dropped -- an unnamed suspect is still a suspect. Deduplicated and
+    /// sorted for deterministic output.
+    pub fn changed_definitions(
+        &self,
+        covered_lines: &[u32],
+        old_regions: &[String],
+    ) -> Vec<String> {
+        let old: HashSet<&String> = old_regions.iter().collect();
+        let mut names: HashSet<String> = HashSet::new();
+        for line in covered_lines {
+            let Some(block) = self.block_containing(*line) else {
+                continue;
+            };
+            if block.is_definition && !old.contains(&block.hash) {
+                names.insert(
+                    block
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("line {}", block.start_line)),
+                );
+            }
+        }
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    /// Whether this file's module-level code differs from what `old_regions` was
+    /// recorded against. The preamble hash covers every non-definition block plus
+    /// the file's shape, so its absence from the recorded set means "something
+    /// outside any single function changed" -- the other half of attribution when
+    /// no changed definition can be named.
+    pub fn preamble_changed(&self, old_regions: &[String]) -> bool {
+        !old_regions.iter().any(|r| r == &self.preamble_hash)
     }
 
     /// Binary search, not a scan. A full run on a real repo resolves every covered
@@ -406,7 +459,30 @@ fn push_block(
         end_line: (end + 1) as u32,
         hash: hash_with_tag("block", &body),
         is_definition,
+        name: if is_definition {
+            definition_name(lines[start])
+        } else {
+            None
+        },
     });
+}
+
+/// The name of the `def`/`async def` a definition block's header declares.
+/// `None` rather than a guess when the header does not read as one -- a wrong
+/// name in a failure attribution is worse than no name.
+fn definition_name(header: &str) -> Option<String> {
+    let (word, rest) = first_word(header);
+    let rest = if word == "async" { rest } else { header };
+    let (word, rest) = first_word(rest);
+    if word != "def" {
+        return None;
+    }
+    let (name, _) = first_word(rest);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
 }
 
 /// Emits the blocks for ONE construct spanning `[start, end]`.
@@ -1060,5 +1136,52 @@ mod tests {
     fn a_covered_line_outside_every_block_taints_the_record() {
         let fb = blocks_of(TWO_FUNCS);
         assert!(fb.dependency_for(&[999]).is_none());
+    }
+
+    #[test]
+    fn a_definition_block_carries_its_def_name_and_nothing_else_does() {
+        let fb = blocks_of("import os\n\n\ndef add(a, b):\n    return a + b\n\n\nasync def fetch(url):\n    return url\n");
+        assert_eq!(fb.blocks[0].name, None, "an import block has no name");
+        assert_eq!(fb.blocks[1].name.as_deref(), Some("add"));
+        assert_eq!(fb.blocks[2].name.as_deref(), Some("fetch"));
+    }
+
+    /// The attribution question end to end at the block level: a test recorded
+    /// its dependencies against the OLD content, one function's body was then
+    /// edited, and `changed_definitions` must name exactly that function --
+    /// from the lines the test executed in the NEW content -- while an
+    /// untouched function names nothing.
+    #[test]
+    fn changed_definitions_names_the_edited_function_and_only_it() {
+        let old = blocks_of(TWO_FUNCS);
+        // A test that ran through BOTH functions, recorded against old content --
+        // attribution always compares a test's fresh coverage against that same
+        // test's own record.
+        let recorded = old.dependency_for(&[4, 5, 8, 9]).unwrap();
+
+        let edited = TWO_FUNCS.replace("return a + b", "return a + b + 1");
+        let new = blocks_of(&edited);
+        assert_eq!(
+            new.changed_definitions(&[4, 5, 8, 9], &recorded),
+            vec!["add".to_string()],
+            "the edited function must be named; the untouched one it also ran must not"
+        );
+        assert!(
+            !new.preamble_changed(&recorded),
+            "a body-only edit leaves module-level code out of it"
+        );
+    }
+
+    #[test]
+    fn a_module_level_edit_reads_as_a_preamble_change_not_a_named_function() {
+        let old = blocks_of(TWO_FUNCS);
+        let recorded = old.dependency_for(&[4, 5]).unwrap();
+        let edited = TWO_FUNCS.replace("import os", "import os, sys");
+        let new = blocks_of(&edited);
+        assert!(
+            new.changed_definitions(&[4, 5], &recorded).is_empty(),
+            "no function changed"
+        );
+        assert!(new.preamble_changed(&recorded));
     }
 }

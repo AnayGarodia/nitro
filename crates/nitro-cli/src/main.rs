@@ -188,6 +188,17 @@ fn print_response(response: ClientResponse, verbose: bool) {
             if summary.failed > 0 || verbose {
                 for failure in &summary.failures {
                     println!("  FAIL {}", failure.id);
+                    // Attribution first, detail second: "did I just break this"
+                    // is the question the reader answers before reading a
+                    // traceback, so it goes where it is read first.
+                    if failure.previously_failing {
+                        println!("       already failing before this change");
+                    } else if !failure.suspect_changes.is_empty() {
+                        println!(
+                            "       appeared with your change to: {}",
+                            failure.suspect_changes.join(", ")
+                        );
+                    }
                     if verbose {
                         if let Some(detail) = &failure.failure_detail {
                             println!("{detail}");

@@ -3795,3 +3795,97 @@ def test_genuinely_broken():
         );
     }
 }
+
+#[cfg(test)]
+mod failure_attribution_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    /// End to end through the real daemon path, real worker, real coverage:
+    /// the two answers `attribute_failures` (see `run.rs`) exists to give.
+    ///
+    /// Run 1 records a green baseline. Run 2 breaks ONE function's body; its
+    /// test's failure must name exactly that function -- `foo.py::add` -- and
+    /// must not be marked previously-failing. Run 3 changes nothing; the same
+    /// failure is re-selected as standing business and must now carry
+    /// `previously_failing` with NO suspects, because pinning the still-broken
+    /// state on "the change since last run" (there is none) would be the exact
+    /// misdirection the flag exists to prevent.
+    #[tokio::test]
+    async fn a_new_failure_names_the_edited_function_and_a_standing_one_says_so() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-failure-attribution-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let good = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n";
+        fs::write(dir.join("foo.py"), good).unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "import foo\n\n\ndef test_add():\n    assert foo.add(1, 2) == 3\n\n\ndef test_mul():\n    assert foo.mul(2, 3) == 6\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+        }
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(60);
+        let run = |state: ProjectState| {
+            let path = dir.to_string_lossy().to_string();
+            async move { handle_run_with_timeout(&path, None, state, timeout).await }
+        };
+        let expect = |response: ClientResponse, label: &str| match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("{label} errored: {message}"),
+        };
+
+        let first = expect(run(state.clone()).await, "run 1");
+        assert_eq!(first.passed, 2, "green baseline: {first:?}");
+
+        // Break `add`'s body only -- header untouched, `mul` untouched.
+        fs::write(
+            dir.join("foo.py"),
+            good.replace("return a + b", "return a + b + 1"),
+        )
+        .unwrap();
+        let second = expect(run(state.clone()).await, "run 2");
+        assert_eq!(second.failed, 1, "{second:?}");
+        let failure = &second.failures[0];
+        assert_eq!(failure.id, "test_foo.py::test_add");
+        assert!(
+            !failure.previously_failing,
+            "this failure is NEW: {failure:?}"
+        );
+        assert_eq!(
+            failure.suspect_changes,
+            vec!["foo.py::add".to_string()],
+            "the edited function the failing test executed must be named, and \
+             nothing else: {failure:?}"
+        );
+
+        // No edit at all: the standing failure runs again and must say it was
+        // already failing rather than blame a nonexistent change.
+        let third = expect(run(state.clone()).await, "run 3");
+        assert_eq!(third.failed, 1, "{third:?}");
+        let failure = &third.failures[0];
+        assert_eq!(failure.id, "test_foo.py::test_add");
+        assert!(failure.previously_failing, "{failure:?}");
+        assert!(
+            failure.suspect_changes.is_empty(),
+            "no change happened, so nothing may be blamed: {failure:?}"
+        );
+    }
+}

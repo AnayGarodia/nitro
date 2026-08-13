@@ -397,6 +397,87 @@ pub fn invalidate_dispatched(
 /// and gets exactly the same self-healing behavior (see the stale-ID pruning
 /// below) no matter which one produced it.
 ///
+/// Answers, for every failure in `worker_response`, the first question an agent
+/// asks a red test run: "did I just break this, or was it broken when I got
+/// here?" -- writing the answer onto the results themselves
+/// (`TestResult::previously_failing` / `TestResult::suspect_changes`, see their
+/// field docs for the exact meaning of each).
+///
+/// A test already in the graph's standing-failure set gets `previously_failing`
+/// and nothing more: its failure predates this edit, and naming this edit's
+/// changes as suspects would be exactly the misdirection the flag exists to
+/// prevent. A NEW failure gets suspects derived from three things this run
+/// actually observed: the files that changed since the last run (old hashes vs.
+/// this scan), the lines the failing test executed THIS run (its coverage), and
+/// the dependency regions recorded for it BEFORE this run. A definition block
+/// the test ran through whose hash the old record has never seen is an edited
+/// or new function on the test's own execution path -- as close to "your change
+/// did this" as static evidence gets.
+///
+/// Best-effort by design: a `--base-ref` run has no scan, a first-ever failure
+/// has no old record, a non-Python file has no blocks. Every such gap degrades
+/// to a coarser suspect (whole file) or to silence, never to a wrong name.
+/// Nothing here feeds selection, caching, or the graph -- it annotates the
+/// report and stops.
+fn attribute_failures(
+    graph: &DependencyGraph,
+    worker_response: &mut WorkerResponse,
+    scan: Option<&WorkingTreeScan>,
+) {
+    let previously_failing: HashSet<&String> = graph.known_failing().collect();
+    let changed_files: HashSet<String> = scan
+        .map(|s| {
+            nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &s.hashes)
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default();
+    for result in &mut worker_response.results {
+        if result.passed || !result.executed {
+            continue;
+        }
+        if previously_failing.contains(&result.id) {
+            result.previously_failing = true;
+            continue;
+        }
+        let Some(scan) = scan else {
+            continue;
+        };
+        let Some(covered) = worker_response.coverage.get(&result.id) else {
+            continue;
+        };
+        let mut suspects: Vec<String> = Vec::new();
+        for (file, lines) in covered {
+            if !changed_files.contains(file) {
+                continue;
+            }
+            match (
+                scan.blocks.get(file),
+                graph.recorded_regions(file, &result.id),
+            ) {
+                (Some(blocks), Some(old)) => {
+                    let names = blocks.changed_definitions(lines, old);
+                    if !names.is_empty() {
+                        suspects.extend(names.into_iter().map(|n| format!("{file}::{n}")));
+                    } else if blocks.preamble_changed(old) {
+                        suspects.push(format!("{file} (module-level code)"));
+                    } else {
+                        // The file changed and the test covers it, but every
+                        // block the test ran is one its record already knew.
+                        // Say so at file granularity rather than guessing a
+                        // function.
+                        suspects.push(file.clone());
+                    }
+                }
+                _ => suspects.push(file.clone()),
+            }
+        }
+        suspects.sort();
+        suspects.dedup();
+        result.suspect_changes = suspects;
+    }
+}
+
 /// `scanned_hashes` and `fallback_reason` are threaded through from the
 /// `ChangeScan`/`SelectionResult` this run was computed from -- see their
 /// respective doc comments for why each is needed here specifically (hash
@@ -411,7 +492,7 @@ pub fn invalidate_dispatched(
 pub fn apply_run_result(
     project_path: &Path,
     graph: &mut DependencyGraph,
-    worker_response: WorkerResponse,
+    mut worker_response: WorkerResponse,
     scan: Option<&WorkingTreeScan>,
     fallback_reason: Option<String>,
     cached_ids: Vec<String>,
@@ -420,6 +501,14 @@ pub fn apply_run_result(
     // nothing else -- deliberately left exactly as reviewed. See this module's
     // note above `record_pass`'s call below.
     let scanned_hashes = scan.map(|s| &s.hashes);
+    // FAILURE ATTRIBUTION, computed before anything below mutates the graph.
+    // Both of its inputs describe the state of the world BEFORE this run --
+    // which tests were already failing, and what each test's dependencies
+    // looked like when they were last recorded -- and both are overwritten
+    // further down this function (`record_verdict` moves the failing set,
+    // `record_covered_regions` replaces the region records, `record_file_hashes`
+    // moves the changed-files baseline). Read them first or read them wrong.
+    attribute_failures(graph, &mut worker_response, scan);
     // The worker empirically confirmed -- each ID independently, via its own
     // solo `pytest --collect-only <that id>` pass; see nitro_worker's
     // `_run_tests` and `_check_single_id` -- that these specific requested IDs

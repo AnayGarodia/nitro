@@ -25,6 +25,23 @@ pub struct TestResult {
     /// flake again, and a cached pass would report it without running).
     #[serde(default)]
     pub flaky: bool,
+    /// Set by the DAEMON, never by the worker: this test was already failing
+    /// before the current change -- it entered this run's selection from the
+    /// standing-failure set, not because the edit touched it. The distinction
+    /// an agent needs from a failure report is "did I just break this or was
+    /// it broken when I got here", and this is the second half of that answer.
+    #[serde(default)]
+    pub previously_failing: bool,
+    /// Set by the DAEMON, never by the worker: for a NEW failure, the places
+    /// this run's edit touched that the failing test actually executed through
+    /// -- `"file.py::function_name"` for an edited/new `def` the test ran,
+    /// `"file.py (module-level code)"` when the change was outside any single
+    /// function, bare `"file.py"` when nothing finer can be said. Empty when
+    /// attribution has nothing confident to say (no scan, test was already
+    /// failing, or its failure predates any recorded dependencies). Best-effort
+    /// context for the agent, never an input to selection or caching.
+    #[serde(default)]
+    pub suspect_changes: Vec<String>,
     /// True only when the test really ran its body to a verdict. False for a test
     /// that was collected but never executed -- a `skip`, a `skipif`, an
     /// `importorskip`, an `xfail`. The worker reports such a test with

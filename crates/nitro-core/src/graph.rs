@@ -521,8 +521,11 @@ impl DependencyGraph {
         self.baseline_established
     }
 
-    /// The still-failing set, filtered to tests that still exist.
-    fn known_failing(&self) -> impl Iterator<Item = &String> {
+    /// The still-failing set, filtered to tests that still exist. `pub` for one
+    /// read-only consumer: failure attribution (`nitrod::run`), which needs
+    /// "was this test already failing BEFORE this run" -- everything else
+    /// reaches this set only through selection.
+    pub fn known_failing(&self) -> impl Iterator<Item = &String> {
         self.failing_tests
             .iter()
             .filter(|t| self.all_tests.contains(*t))
@@ -642,6 +645,16 @@ impl DependencyGraph {
             test_ids: ids,
             fallback_reason: None,
         }
+    }
+
+    /// The region hashes recorded for one (file, test) pair, exactly as
+    /// `record_covered_regions` last stored them. Read-only; exists so failure
+    /// attribution can compare a failing test's freshly-executed blocks against
+    /// what its dependencies looked like BEFORE this run's records overwrite it.
+    pub fn recorded_regions(&self, file: &str, test_id: &str) -> Option<&Vec<String>> {
+        self.file_test_regions
+            .get(file)
+            .and_then(|per_test| per_test.get(test_id))
     }
 
     /// Removes `test_id` from the graph entirely: it's forgotten from
