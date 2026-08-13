@@ -23,14 +23,24 @@ pub fn run(project_path: &Path) -> Result<()> {
     if !project_path.join(".git").exists() {
         println!("note: this directory is not a git repository -- nitro's change detection needs one (git init)");
     }
-    let pytest_present = std::process::Command::new("python3")
-        .args(["-c", "import pytest"])
-        .current_dir(project_path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !pytest_present {
-        println!("note: `python3 -c 'import pytest'` failed here -- install pytest in this project's environment before running tests");
+    match nitrod::worker::detect_worker_kind(project_path) {
+        nitrod::worker::WorkerKind::Python => {
+            let pytest_present = std::process::Command::new("python3")
+                .args(["-c", "import pytest"])
+                .current_dir(project_path)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !pytest_present {
+                println!("note: `python3 -c 'import pytest'` failed here -- install pytest in this project's environment before running tests");
+            }
+        }
+        nitrod::worker::WorkerKind::Vitest => {
+            println!("detected a vitest project (JS/TS)");
+            if !project_path.join("node_modules").exists() {
+                println!("note: node_modules is missing -- run your package manager's install before running tests");
+            }
+        }
     }
 
     let hook_path = project_path.join(HOOK_RELATIVE_PATH);
