@@ -281,35 +281,58 @@ class _CoverageCollectorPlugin:
         # that pytest's INTERNAL_ERROR exit code would otherwise map to.
         self.core_error = None
 
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_load_initial_conftests(self, early_config, parser, args):
+        """Start tracing BEFORE any conftest.py loads, so a project module a
+        conftest imports at its own module level is measured too.
+
+        `pytest_load_initial_conftests` is the hook pytest's own core plugin
+        uses to actually import every `conftest.py` under the rootdir, and it
+        fires before `pytest_configure`, which fires before `pytest_sessionstart`
+        -- where this tracer used to start (see the historical note on that hook
+        below). A `conftest.py` that does `import lib` at module level -- an
+        ordinary way to expose a fixture built from project code -- runs `lib`'s
+        module-level statements right there, before collection, before
+        `pytest_sessionstart`, and (previously) before tracing had even started.
+        Nothing recorded that execution, so `lib` never got an entry in
+        `file_import_regions`, and absence there is deliberately treated as
+        "uncertain" (see `graph.rs`'s `impacted_tests_with_regions`): every test
+        covering `lib` fell back to full-file granularity on every future edit to
+        it, forever, even a no-op trailing comment. Confirmed end to end against
+        a real fixture (`arrow`, whose `tests/conftest.py` imports `arrow.arrow`
+        at module level): before this fix, appending a trailing comment to
+        `arrow/arrow.py` reselected all 306 tests that cover it, even though the
+        file's own block/preamble hashes were verified byte-identical
+        before and after. That is over-selection, not the unsafe direction this
+        project exists to prevent, but it defeats nitro's own selectivity for
+        every project whose conftest imports its own source at module level --
+        an extremely ordinary shape, not a corner case.
+
+        `tryfirst=True` on this specific hook, not a hookwrapper and not plain:
+        pytest-cov (7.1.0) registers its own `pytest_load_initial_conftests` as
+        `tryfirst=True` too, and starts ITS collector synchronously inside it
+        (`CovPlugin.__init__` -> `self.start(...)`) before returning -- so by the
+        time nitro's own tryfirst hookimpl runs, pytest-cov's collector, if
+        present, is already active and on top of coverage.py's collector stack.
+        Nitro's `_ensure_coverage_started()` call here then becomes the new top,
+        pausing pytest-cov's -- the same "nitro nested inside any other
+        collector" invariant `pytest_runtestloop` below relies on for the rest
+        of the run, just established one hook earlier. A plain (non-tryfirst)
+        hookimpl here would run AFTER pytest's own core conftest-loading
+        implementation on this same hook (which is unprioritized, i.e. strictly
+        later than any `tryfirst`), which is exactly the too-late timing this
+        fix exists to move away from.
+        """
+        self._ensure_coverage_started()
+
     def pytest_sessionstart(self, session):
-        """Start tracing BEFORE collection, so import-time code is measured.
-
-        Collection is when pytest imports the test modules, which is when the
-        project's own modules are imported, which is when every module-level and
-        class-level statement runs -- including any function those statements
-        CALL. That code executes inside no test's coverage context, so if tracing
-        only started at `pytest_runtestloop` (where it used to) it was never
-        recorded at all, and nothing in the graph depended on it. Changing a
-        function called by a module-level assignment then selected no tests while
-        real pytest failed.
-
-        Starting here rather than in `__init__` keeps the nesting requirement in
-        `pytest_runtestloop`'s docstring intact. coverage.py keeps one global stack
-        of collectors and `stop()` asserts the instance being stopped is on top, so
-        nitro's has to be strictly inside any other. pytest-cov (7.1.0) normally
-        starts its own collector earlier still, from `CovPlugin.__init__` via
-        `pytest_load_initial_conftests`, so nitro's plain hook here still lands
-        inside it. Under xdist, pytest-cov instead starts from its own
-        `pytest_sessionstart`, the same hook nitro uses here, with no defined
-        ordering between two plain hooks on the same name -- verified live that
-        nitro still lands on top in that case too, but that's incidental, not
-        guaranteed by the hook choice. Verified against the real pytest-cov
-        coexistence test.
-
-        Not a hookwrapper and not `trylast`: this only needs to happen before
-        collection, and a plain hook that starts an idempotent, already-guarded
-        tracer has no ordering requirement of its own against hooks that aren't
-        also targeting `pytest_sessionstart`.
+        """Fallback start, for the case this plugin was not passed to
+        `pytest.main()` early enough for `pytest_load_initial_conftests` to
+        fire on it -- see that hook (above) for where tracing now starts in the
+        ordinary case, and for why: it needs to run before conftest.py loads,
+        which is before this hook fires. `_ensure_coverage_started` is
+        idempotent (guarded by `self._cov is not None`), so calling it again
+        here when the earlier hook already ran is a no-op, not a double-start.
         """
         self._ensure_coverage_started()
 
@@ -534,7 +557,39 @@ class _CoverageCollectorPlugin:
         self._cov_running = False
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=CoverageWarning)
-            self._cov.stop()
+            try:
+                self._cov.stop()
+            except AssertionError:
+                # Some OTHER coverage.py collector -- started after nitro's own,
+                # e.g. a target project's hand-rolled `coverage.Coverage()`, or an
+                # unusual pytest-cov timing this worker does not otherwise expect
+                # -- took over the top of coverage.py's collector stack and never
+                # yielded it back before this call. `Collector.stop()` asserts the
+                # instance being stopped is on top and raises a plain
+                # `AssertionError` otherwise (see `coverage/collector.py`).
+                #
+                # Starting nitro's own tracer at `pytest_load_initial_conftests`
+                # (see that hook above) is what makes this reachable: it is now
+                # nitro's OWN tracer that starts first, before conftest.py loads,
+                # so any target collector that starts later -- at
+                # `pytest_configure` or after -- becomes the new top and pauses
+                # nitro's for the rest of the run, the mirror image of the
+                # nesting `pytest_runtestloop` above otherwise guarantees against
+                # pytest-cov specifically (which starts at this SAME early hook,
+                # so the ordinary case is unaffected).
+                #
+                # Per-test coverage recorded while paused is missing, not merely
+                # imprecise -- exactly the silent-under-selection failure mode
+                # this project exists to prevent, so this aborts the whole run
+                # rather than letting `finalize` report incomplete data as if it
+                # were a normal result.
+                self.core_error = (
+                    "nitro's coverage collector was no longer the active one when "
+                    "it tried to stop -- another coverage.py collector in this "
+                    "process started after it and never yielded control back. "
+                    "Per-test coverage recorded during that window cannot be "
+                    "trusted, so this run was aborted instead of reporting it."
+                )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):
@@ -561,7 +616,12 @@ class _CoverageCollectorPlugin:
         """
         self._stop_coverage()
         cov, self._cov = self._cov, None
-        if cov is None:
+        if cov is None or self.core_error is not None:
+            # `_stop_coverage` can set `core_error` (a collector-stack conflict --
+            # see its own comment) on its way through above. `cov.get_data()`
+            # against a collector that was paused mid-run by something else is
+            # exactly the untrustworthy state that error exists to abort, so this
+            # must not proceed to extract and report it as if it were normal.
             return
         data = cov.get_data()
         # Hoisted out of the per-test loop deliberately: measured_files() is NOT

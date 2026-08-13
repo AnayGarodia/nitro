@@ -1178,11 +1178,13 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     strictly nested inside any other coverage instance alive in the same pytest
     session -- started after it, stopped before it.
 
-    A target repo measuring its own coverage during its test run is ordinary (`--cov`
-    in its `addopts` makes pytest-cov do exactly this: start at configure time, stop
-    from its own `pytest_runtestloop` hookwrapper). The conftest below reproduces that
-    shape directly with plain coverage.py, so this regression is pinned without
-    needing pytest-cov installed.
+    Nitro's own tracer now starts at `pytest_load_initial_conftests` (see that hook's
+    docstring in the worker), so this test's target starts its OWN coverage from that
+    same early hook too, `tryfirst=True` like nitro's -- matching real pytest-cov
+    (7.1.0), which registers its own `pytest_load_initial_conftests` impl the same way
+    and starts its collector synchronously inside it. That is the realistic shape this
+    test exists to pin: a target repo running `--cov` (or an equally early hand-rolled
+    setup) at the same time as nitro.
 
     The failure mode this actually pins, reproduced by mutating the worker and rerunning
     this test: stopping nitro's instance too late -- after `pytest.main()` returns rather
@@ -1196,9 +1198,15 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     nitro's PAUSED beneath it so every test comes back touching no files -- is the reason
     this test asserts on per-test coverage CONTENT and not just on `error is None`: that
     one is silent by construction, so an outcome-only assertion would sail straight past
-    it. It is guarded against rather than currently reproducible; with today's plugin
-    registration order nitro already starts innermost (see the `trylast=True` note in the
-    worker, which is labelled as insurance for the same reason).
+    it. It is guarded against rather than currently reproducible: both this conftest and
+    real pytest-cov register their early hookimpl before nitro's own plugin object is
+    even constructed by `pytest.main(plugins=[plugin])`, and empirically (both here and
+    against real pytest-cov 7.1.0) nitro's tryfirst impl still lands after theirs, which
+    is what keeps nitro nested inside rather than the other way around. A target that
+    instead starts its own collector LATER than this hook (e.g. from `pytest_configure`)
+    is a different, now-unsupported shape -- see
+    `test_worker_aborts_cleanly_rather_than_silently_reporting_incomplete_coverage`
+    for what happens to it, deliberately.
     """
     project = tmp_path / "proj"
     project.mkdir()
@@ -1210,7 +1218,8 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
 
             _target_own_cov = coverage.Coverage(data_file=None, config_file=False)
 
-            def pytest_configure(config):
+            @pytest.hookimpl(tryfirst=True)
+            def pytest_load_initial_conftests(early_config, parser, args):
                 _target_own_cov.start()
 
             @pytest.hookimpl(hookwrapper=True)
@@ -1253,6 +1262,67 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     assert "beta.py" not in alpha_cov
     assert "beta.py" in beta_cov
     assert "alpha.py" not in beta_cov
+
+
+def test_worker_aborts_cleanly_rather_than_silently_reporting_incomplete_coverage(tmp_path: Path):
+    """A target that starts its OWN coverage.py collector LATER than
+    `pytest_load_initial_conftests` -- from `pytest_configure`, here -- becomes the
+    new top of coverage.py's collector stack and pauses nitro's, which started
+    earlier (see that hook's docstring in the worker for why nitro now starts there).
+    Nitro's own `.stop()` call at the end of the run then finds it is no longer on
+    top and gets a plain `AssertionError` from `Collector.stop()`, which
+    `_stop_coverage` catches and turns into `core_error` rather than letting it
+    propagate into an opaque INTERNALERROR.
+
+    The whole run must abort with a clear message, not report per-test coverage as if
+    it were complete: the tests still ran and passed, but everything nitro would have
+    measured while paused is simply missing, which is the exact silent
+    under-attribution this project exists to prevent, so it is surfaced as `error`
+    rather than as (wrong) `coverage`/`results` data.
+
+    This is a real, intentional trade-off from moving nitro's tracer earlier to fix
+    conftest-imported modules (`test_worker_reports_import_time_code_a_conftest_module_import_executes`):
+    a target with its own EARLY (pytest-cov-shaped) coverage setup still coexists fine
+    (the test above); one with a LATER, unusual setup now gets a clean abort instead of
+    silent data loss.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import coverage
+            import pytest
+
+            _target_own_cov = coverage.Coverage(data_file=None, config_file=False)
+
+            def pytest_configure(config):
+                _target_own_cov.start()
+
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_runtestloop(session):
+                yield
+                _target_own_cov.stop()
+            """
+        )
+    )
+    (project / "test_iso.py").write_text(
+        textwrap.dedent(
+            """
+            def test_passes():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is not None, (
+        f"a later-starting external collector must abort the run, not silently "
+        f"report incomplete coverage: {response}"
+    )
+    assert response["results"] == []
+    assert response["coverage"] == {}
 
 
 def test_worker_reports_import_time_code_in_import_coverage(tmp_path: Path):
@@ -1299,6 +1369,69 @@ def test_worker_reports_import_time_code_in_import_coverage(tmp_path: Path):
     )
     # Line 2 is `return 1 + 1`, inside `compute()` -- only reachable if tracing
     # was active before collection ran `RESULT = compute()`.
+    assert 2 in import_coverage["helper.py"], (
+        f"compute()'s body must be measured as import-time-executed: {import_coverage}"
+    )
+
+
+def test_worker_reports_import_time_code_a_conftest_module_import_executes(tmp_path: Path):
+    """Pins the `pytest_load_initial_conftests` fix: tracing must start before
+    conftest.py itself loads, not merely before collection.
+
+    `conftest.py` importing project code at its own module level -- to build a
+    fixture from it, here -- is an ordinary shape, and pytest loads every
+    conftest.py via `pytest_load_initial_conftests`, which fires BEFORE
+    `pytest_configure`/`pytest_sessionstart`. Before this fix, nitro's tracer
+    started at `pytest_sessionstart`, so `helper.py`'s module-level `compute()`
+    call -- executed while `conftest.py` itself is being imported -- ran with no
+    tracer active at all, and `import_coverage` for `helper.py` came back
+    without it, or absent entirely: the exact shape that made a real fixture
+    (arrow) reselect all 306 tests covering `arrow/arrow.py` on a no-op trailing
+    comment, because `file_import_regions` absence is treated as "uncertain"
+    (see `graph.rs`), forcing full-file-granularity fallback forever.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "helper.py").write_text(
+        textwrap.dedent(
+            """
+            def compute():
+                return 1 + 1
+
+            RESULT = compute()  # runs while conftest.py is being imported
+            """
+        )
+    )
+    (project / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+            import helper
+
+            @pytest.fixture
+            def result():
+                return helper.RESULT
+            """
+        )
+    )
+    (project / "test_uses_result.py").write_text(
+        textwrap.dedent(
+            """
+            def test_result(result):
+                assert result == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is True
+    import_coverage = response["import_coverage"]
+    assert "helper.py" in import_coverage, (
+        f"helper.py's import-time execution via conftest.py was not recorded: {import_coverage}"
+    )
     assert 2 in import_coverage["helper.py"], (
         f"compute()'s body must be measured as import-time-executed: {import_coverage}"
     )
