@@ -230,6 +230,17 @@ pub fn plan(
             "last run could not complete ({broken}); running everything until a run completes"
         ))
     } else if selection.test_ids.is_empty() {
+        if !graph.baseline_established() {
+            // First contact with this project: nothing has ever actually run,
+            // so "0 selected" would be an assertion with zero evidence behind
+            // it. One discovery run establishes the baseline (and is the run
+            // an agent would expect from a test tool it just pointed at a
+            // repo anyway).
+            return RunPlan::Fallback(
+                "nitro has never completed a run in this project; running everything to establish a baseline"
+                    .to_string(),
+            );
+        }
         RunPlan::NothingToRun
     } else {
         let mut to_run = selection.test_ids;
@@ -710,5 +721,30 @@ mod broken_run_gate {
                 std::mem::discriminant(&other)
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod first_run_baseline {
+    use super::*;
+    use nitro_core::graph::DependencyGraph;
+
+    /// A graph that has never completed a run may not answer "nothing to
+    /// run", however empty the diff -- the claim has no evidence behind it
+    /// (OSS soak: fresh clone at a merge commit + env-broken suite =
+    /// silent green). One completed run establishes the baseline and
+    /// restores the ordinary nothing-to-run answer.
+    #[test]
+    fn an_empty_selection_before_any_completed_run_forces_a_baseline_run() {
+        let mut graph = DependencyGraph::new();
+        match plan(graph.impacted_tests(&[]), &graph, None) {
+            RunPlan::Fallback(reason) => assert!(reason.contains("baseline"), "{reason}"),
+            _ => panic!("an untested project must run everything once, not report 0 selected"),
+        }
+        graph.record_run_completed();
+        assert!(matches!(
+            plan(graph.impacted_tests(&[]), &graph, None),
+            RunPlan::NothingToRun
+        ));
     }
 }

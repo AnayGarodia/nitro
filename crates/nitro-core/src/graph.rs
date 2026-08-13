@@ -182,6 +182,16 @@ pub struct DependencyGraph {
     /// by the next invocation that completes without a worker error.
     #[serde(default)]
     last_run_broken: Option<String>,
+    /// False until this project has completed one real pytest invocation.
+    /// A first-ever `nitro run` whose diff happens to be empty (a fresh
+    /// clone at a merge commit, a brand-new project) must not answer
+    /// "0 selected, 0 failed" from a graph that has never observed anything
+    /// -- the OSS soak produced exactly that: an env-broken suite reported
+    /// green because nitro had no baseline and no diff. Until this is true,
+    /// an empty selection forces the discovery fallback; one completed run
+    /// (even one that collects zero tests) establishes the baseline.
+    #[serde(default)]
+    baseline_established: bool,
     /// True when in-memory state has diverged from what `to_json` last
     /// described at load/save time. Set by every mutator that actually
     /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
@@ -500,6 +510,15 @@ impl DependencyGraph {
             self.last_run_broken = None;
             self.dirty = true;
         }
+        if !self.baseline_established {
+            self.baseline_established = true;
+            self.dirty = true;
+        }
+    }
+
+    /// See the `baseline_established` field.
+    pub fn baseline_established(&self) -> bool {
+        self.baseline_established
     }
 
     /// The still-failing set, filtered to tests that still exist.
