@@ -2522,3 +2522,91 @@ def test_worker_sysmon_and_ctrace_tracers_attribute_identically(tmp_path: Path):
     # (the exact under-attribution failure DISABLE-without-restart would cause).
     for test_id in ("test_x.py::test_a", "test_x.py::test_b"):
         assert "shared.py" in fast["coverage"][test_id], fast["coverage"]
+
+
+def _two_commands_one_worker(project: Path, edit=None, timeout: int = 60):
+    """Send run_tests twice to ONE worker process, applying `edit()` between
+    them, and return both parsed responses."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_worker_env(),
+    )
+    command = json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n"
+    proc.stdin.write(command)
+    proc.stdin.flush()
+    first = json.loads(proc.stdout.readline())
+    if edit is not None:
+        edit()
+    proc.stdin.write(command)
+    proc.stdin.flush()
+    second = json.loads(proc.stdout.readline())
+    proc.stdin.close()
+    proc.wait(timeout=timeout)
+    return first, second
+
+
+def test_unchanged_project_modules_stay_imported_across_commands(tmp_path: Path):
+    """The point of the hash-gated purge: a project module whose file did NOT
+    change between two commands keeps its imported module object, so the second
+    run pays no re-import for it. Observable from outside the process because
+    import-time code runs once per actual import: the module appends a line to
+    a side file at import, and two no-edit runs must leave exactly ONE line --
+    under the old blanket purge this file ends with two.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    marker = project / "imports.log"
+    (project / "lib.py").write_text(
+        "with open('imports.log', 'a') as f:\n    f.write('imported\\n')\n\nVALUE = 1\n"
+    )
+    (project / "test_lib.py").write_text(
+        "import lib\n\ndef test_value():\n    assert lib.VALUE == 1\n"
+    )
+
+    first, second = _two_commands_one_worker(project)
+
+    assert first["error"] is None and second["error"] is None
+    assert first["results"][0]["passed"] and second["results"][0]["passed"]
+    imports = marker.read_text().splitlines()
+    assert len(imports) == 1, (
+        f"lib.py was re-imported on the second, no-edit command -- the warm worker "
+        f"is not actually warm: {len(imports)} import(s) recorded"
+    )
+
+
+def test_editing_a_module_also_evicts_its_from_import_importers(tmp_path: Path):
+    """THE case a naive hash-gated purge gets wrong: `from lib import helper`
+    binds the function object directly into mid.py's namespace, so evicting
+    only the changed lib.py would leave an UNCHANGED mid.py holding the old
+    function -- a stale result reported as fresh, the unsafe direction. The
+    reverse-import closure must evict mid.py too. The assertion is on observed
+    BEHAVIOR after the edit, end to end, not on which modules were evicted.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "lib.py").write_text("def helper():\n    return 1\n")
+    (project / "mid.py").write_text(
+        "from lib import helper\n\ndef through():\n    return helper()\n"
+    )
+    (project / "test_mid.py").write_text(
+        "import mid\n\ndef test_through():\n    assert mid.through() == 1\n"
+    )
+
+    def edit():
+        (project / "lib.py").write_text("def helper():\n    return 2\n")
+
+    first, second = _two_commands_one_worker(project, edit=edit)
+
+    assert first["error"] is None and first["results"][0]["passed"] is True
+    assert second["error"] is None
+    assert second["results"][0]["passed"] is False, (
+        "after editing lib.py, mid.py's `from lib import helper` binding must be "
+        "re-imported too -- a passing second run means the worker served the "
+        f"pre-edit function through an unevicted importer: {second}"
+    )
+    assert "assert 2 == 1" in (second["results"][0]["failure_detail"] or ""), second["results"][0]

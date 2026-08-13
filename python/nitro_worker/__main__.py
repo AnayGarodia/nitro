@@ -11,7 +11,7 @@ import coverage
 import pytest
 from coverage.exceptions import CoverageWarning
 
-from nitro_worker import _sysmon_tracer
+from nitro_worker import _module_cache, _sysmon_tracer
 
 # CPython's default .pyc bytecode cache is validated against the source file's mtime
 # truncated to whole seconds (plus size). Two edits to the same file landing in the
@@ -661,6 +661,7 @@ class _CoverageCollectorPlugin:
                 self.coverage_by_test[result["id"]] = {
                     rel_file: sorted(lines) for rel_file, lines in context.items() if lines
                 }
+            self._reconcile_warm_import_coverage()
             return
         cov, self._cov = self._cov, None
         if cov is None or self.core_error is not None:
@@ -717,6 +718,24 @@ class _CoverageCollectorPlugin:
                 if lines:
                     touched[_relativize(measured_file)] = sorted(lines)
             self.coverage_by_test[nodeid] = touched
+        self._reconcile_warm_import_coverage()
+
+    def _reconcile_warm_import_coverage(self):
+        """Two halves of keeping `import_coverage` truthful under the module
+        cache (`_module_cache`'s doc has the full argument). Freshly measured
+        entries are REMEMBERED, keyed to the imported content's hash, so a
+        later run that keeps the module warm can still answer for it. And
+        modules that stayed warm THIS run -- imported earlier, unchanged, no
+        import-time code re-executed for the tracer to see -- get their
+        remembered lines merged back in, because to the daemon an absent entry
+        means "never measured", which erases this file's selectivity for every
+        future edit. `setdefault`, never overwrite: a fresh measurement always
+        beats a memory."""
+        root = os.getcwd()
+        for rel_file, lines in self.import_coverage.items():
+            _module_cache.remember_import_lines(os.path.join(root, rel_file), lines)
+        for abs_file, lines in _module_cache.warm_import_lines(root).items():
+            self.import_coverage.setdefault(_relativize(abs_file), list(lines))
 
     def pytest_runtest_logreport(self, report):
         self._current_reports.append(report)
@@ -984,7 +1003,7 @@ def _collect_tests():
     missing line would leave the daemon blocked on a read until its own timeout
     fired -- turning a speed feature into a stall.
     """
-    _purge_project_modules()
+    _purge_stale_project_modules()
     plugin = _WholeSuiteCollectPlugin()
     try:
         exit_code = pytest.main(
@@ -1133,7 +1152,7 @@ def _check_single_id(test_id):
       to be skipped without pytest reporting a failure -- landing on the hard
       error rather than on a wrong prune.
     """
-    _purge_project_modules()
+    _purge_stale_project_modules()
     plugin = _SingleIdCollectPlugin()
     try:
         pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", test_id], plugins=[plugin])
@@ -1173,6 +1192,17 @@ def _relativize(path):
     if path.startswith(cwd):
         return os.path.relpath(path, cwd)
     return path
+
+
+def _purge_stale_project_modules():
+    """Evict only project modules whose file content changed since import (plus
+    their reverse-import closure and, always, test/conftest modules) -- or fall
+    back to `_purge_project_modules` whenever the selective answer cannot be
+    trusted. See `_module_cache`'s module doc for the safety argument and the
+    deliberately changed semantics (module state in unchanged files persists
+    across invocations); `NITRO_MODULE_CACHE=off` restores the blanket purge.
+    """
+    _module_cache.purge_stale(os.getcwd(), _purge_project_modules)
 
 
 def _purge_project_modules():
@@ -1249,7 +1279,7 @@ def _run_tests(test_ids):
     if test_ids is not None and len(test_ids) == 0:
         return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": []}
 
-    _purge_project_modules()
+    _purge_stale_project_modules()
     # This worker is a long-lived subprocess that the daemon talks to over stdin/stdout,
     # one JSON response per line, possibly across many commands in the same process
     # lifetime. pytest's built-in terminal reporter writes its banner/progress/summary
@@ -1337,7 +1367,7 @@ def _run_tests(test_ids):
                 # `Some([])` "run nothing" case above).
                 return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
 
-            _purge_project_modules()
+            _purge_stale_project_modules()
             retry_args = ["-p", "no:terminalreporter"] + valid_ids
             retry_exit_code, retry_plugin = _run_pytest_with_coverage(retry_args)
             retry_error = None
@@ -1444,6 +1474,10 @@ def _ensure_pycache_dir():
 
 def main():
     _ensure_pycache_dir()
+    # Before ANY project code can be imported: the import-edge/provenance
+    # recording `_purge_stale_project_modules` relies on has to see every
+    # project import from the very first command onward.
+    _module_cache.install()
     for line in sys.stdin:
         line = line.strip()
         if not line:
