@@ -436,3 +436,150 @@ fn a_graph_json_written_before_region_records_existed_still_loads() {
         "an upgraded graph over-selects once and then settles"
     );
 }
+
+// --- class-level code: the under-selection bug found in review ---
+//
+// A class BODY runs at class-definition time, i.e. at import, i.e. during pytest
+// collection. No test is ever attributed those lines. When a class was one
+// definition block, that made class-level code depend on NOTHING: not on its own
+// block (no test covers it) and not on the preamble (definition blocks are
+// excluded from it by construction). A class constant, an `Enum` member or a
+// `dataclass` field default could change and select zero tests -- silent green.
+//
+// Reproduced end to end by the reviewer against a real worker: `MAX_RETRIES = 3
+// -> 99` gave "0 selected, 0 passed" while real pytest gave
+// `FAILED test_lib.py::test_fetch - assert 99 == 3`.
+//
+// These three tests are the regression guard. Each models the shape that makes
+// the bug reachable: a test that reads a class attribute from OUTSIDE the class
+// (so it executes no line inside the class body) while still covering the file.
+// Run against `pyblocks.rs` as of 0c0be0b they all fail with an empty selection;
+// they pass once class bodies are split.
+
+/// A test's coverage of a file that defines a class, where the test only ever
+/// executes lines OUTSIDE the class body -- the shape that makes class-level code
+/// invisible.
+fn class_fixture(source: &str, covered_lines: &[u32]) -> DependencyGraph {
+    let blocks = pyblocks::analyze(source.as_bytes()).expect("fixture must be scannable");
+    let mut graph = DependencyGraph::new();
+    graph.record_coverage(TEST, &[FILE.to_string()]);
+    graph.record_covered_regions(TEST, FILE, blocks.dependency_for(covered_lines));
+    graph
+}
+
+fn selected_after(graph: &DependencyGraph, after: &str) -> Vec<String> {
+    graph
+        .impacted_tests_with_regions(&[FILE.to_string()], Some(&available(after)))
+        .test_ids
+}
+
+/// 1  class Client:
+/// 2      MAX_RETRIES = 3
+/// 3
+/// 4      def fetch(self):
+/// 5          return "data"
+/// 6
+/// 7
+/// 8  def default_retries():
+/// 9      return Client.MAX_RETRIES
+const WITH_CLASS_CONSTANT: &str = "class Client:\n    MAX_RETRIES = 3\n\n    def fetch(self):\n        return \"data\"\n\n\ndef default_retries():\n    return Client.MAX_RETRIES\n";
+
+#[test]
+fn changing_a_class_constant_selects_the_test_that_reads_it() {
+    // The test calls `default_retries()`, which READS the class attribute without
+    // executing any line inside the class body.
+    let graph = class_fixture(WITH_CLASS_CONSTANT, &[9]);
+
+    let unchanged = selected_after(&graph, WITH_CLASS_CONSTANT);
+    assert!(
+        unchanged.is_empty(),
+        "sanity: an unchanged file selects nothing"
+    );
+
+    let edited = WITH_CLASS_CONSTANT.replace("MAX_RETRIES = 3", "MAX_RETRIES = 99");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a class constant the test's code reads must select it -- this returned an \
+         empty selection before class bodies were split"
+    );
+    // The method the test never calls is still not a dependency: correctness here
+    // did not cost the precision the whole change exists for.
+    let method_edited =
+        WITH_CLASS_CONSTANT.replace("        return \"data\"", "        return \"other\"");
+    assert!(
+        selected_after(&graph, &method_edited).is_empty(),
+        "an unrelated method body must still select nothing"
+    );
+}
+
+/// 1  from enum import Enum
+/// 2
+/// 3
+/// 4  class Color(Enum):
+/// 5      RED = "red"
+/// 6      BLUE = "blue"
+/// 7
+/// 8
+/// 9  def favourite():
+/// 10     return Color.RED.value
+const WITH_ENUM: &str = "from enum import Enum\n\n\nclass Color(Enum):\n    RED = \"red\"\n    BLUE = \"blue\"\n\n\ndef favourite():\n    return Color.RED.value\n";
+
+#[test]
+fn changing_an_enum_member_selects_the_test_that_reads_it() {
+    let graph = class_fixture(WITH_ENUM, &[10]);
+    assert!(selected_after(&graph, WITH_ENUM).is_empty(), "sanity");
+
+    let edited = WITH_ENUM.replace("RED = \"red\"", "RED = \"crimson\"");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "an Enum member is class-level code and must be depended on"
+    );
+}
+
+/// 1  from dataclasses import dataclass
+/// 2
+/// 3
+/// 4  @dataclass
+/// 5  class Config:
+/// 6      timeout: int = 30
+/// 7
+/// 8
+/// 9  def build():
+/// 10     return Config()
+const WITH_DATACLASS: &str = "from dataclasses import dataclass\n\n\n@dataclass\nclass Config:\n    timeout: int = 30\n\n\ndef build():\n    return Config()\n";
+
+#[test]
+fn changing_a_dataclass_field_default_selects_the_test_that_builds_it() {
+    let graph = class_fixture(WITH_DATACLASS, &[10]);
+    assert!(selected_after(&graph, WITH_DATACLASS).is_empty(), "sanity");
+
+    let edited = WITH_DATACLASS.replace("timeout: int = 30", "timeout: int = 90");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a dataclass field default is class-level code and must be depended on"
+    );
+}
+
+/// The counterpart precision check, so the fix above is not just "make everything
+/// depend on the whole class again": a test that executes ONE method must not be
+/// selected when a SIBLING method changes.
+#[test]
+fn a_test_covering_one_method_is_not_selected_when_a_sibling_method_changes() {
+    let source = "class Service:\n    def alpha(self):\n        return 1\n\n    def beta(self):\n        return 2\n";
+    let graph = class_fixture(source, &[3]);
+
+    let beta_edited = source.replace("        return 2", "        return 22");
+    assert!(
+        selected_after(&graph, &beta_edited).is_empty(),
+        "editing beta must not select a test that only ever ran alpha"
+    );
+
+    let alpha_edited = source.replace("        return 1", "        return 11");
+    assert_eq!(
+        selected_after(&graph, &alpha_edited),
+        vec![TEST.to_string()]
+    );
+}

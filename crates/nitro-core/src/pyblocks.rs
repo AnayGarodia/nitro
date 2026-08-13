@@ -23,24 +23,37 @@
 // but the whole region those lines live in, because anything inserted into that
 // region executes too.
 //
-// A block here is a top-level construct: a line at column 0 that starts a logical
-// line, plus every line up to (not including) the next such line, with trailing
-// blank/comment lines trimmed off. So one `def`, one `class` (including its
-// methods), or one module-level statement is one block. That is the same unit
-// pytest-testmon fingerprints, arrived at without an AST because this side of
-// nitro is Rust and must not depend on being able to import the project.
+// A block is one construct: a line that starts a logical line, plus every line up
+// to (not including) the next construct at the same indentation, with trailing
+// blank/comment lines trimmed off. So one `def` (nested functions and all), or one
+// module-level statement, is one block. That is the same unit pytest-testmon
+// fingerprints, arrived at without an AST because this side of nitro is Rust and
+// must not depend on being able to import the project.
+//
+// A `class` is the one construct that is NOT one block. Its body runs at
+// class-definition time -- at import, i.e. during pytest collection -- so it is
+// module-level code that happens to be indented, and it is split exactly the way
+// the module is: the class's own statements (field defaults, `Enum` members,
+// method decorators, the header itself) become module-level blocks, and each
+// method becomes its own definition block. Treating a class as a single definition
+// block was a real under-selection bug, found in review: class-level code was then
+// attributed to NOTHING -- no test executes those lines, and definition blocks are
+// excluded from the preamble by construction -- so a class constant could change
+// and select zero tests.
 //
 // WHAT A TEST DEPENDS ON, per file it covers (see `FileBlocks::dependency_for`):
 //
-//   1. Every block containing at least one line the test executed. Anything
-//      inserted into, deleted from, or edited in that block changes its hash.
-//   2. EVERY module-level block -- every top-level construct that is not a `def`
-//      or a `class`, including decorator lines and `if __name__ == ...` guards.
-//      Module-level code runs at import, which for most projects happens during
-//      pytest COLLECTION, before any test's coverage context is open, so no test
-//      is ever attributed those lines. Without this clause, editing a module
-//      constant would select nothing -- silent under-selection, and a regression
-//      against the whole-file comparison this replaces.
+//   1. Every DEFINITION block containing at least one line the test executed.
+//      Anything inserted into, deleted from, or edited in that block changes its
+//      hash.
+//   2. EVERY module-level block -- everything that is not a `def`, at any
+//      indentation: top-level statements, decorator lines, `if __name__ == ...`
+//      guards, and every statement in every class body. This code runs at import,
+//      which for most projects happens during pytest COLLECTION, before any test's
+//      coverage context is open, so no test is ever attributed those lines.
+//      Without this clause, editing a module or class constant would select
+//      nothing -- silent under-selection, and a regression against the whole-file
+//      comparison this replaces.
 //   3. The file's SHAPE: the ordered sequence of block header lines. This catches
 //      what a set comparison structurally cannot -- a block being ADDED (a new
 //      `def add` at the end of the file shadowing the one a test calls), removed,
@@ -62,7 +75,9 @@
 
 use std::collections::HashSet;
 
-/// One top-level construct.
+/// One construct: a `def`, a module-level statement, or one statement of a class
+/// body. See the module comment for why a `class` is several of these rather than
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// 1-based, inclusive. The header line.
@@ -73,9 +88,11 @@ pub struct Block {
     /// BLAKE3 over the block's own text. Position-independent by construction:
     /// nothing about where the block sits in the file is hashed.
     pub hash: String,
-    /// `def`/`async def`/`class`. Everything else -- plain statements, imports,
-    /// decorator lines, `if __name__` guards -- is module-level, and every test
-    /// covering the file depends on all of those (see the module comment).
+    /// `def`/`async def` only. Everything else -- plain statements, imports,
+    /// decorator lines, `if __name__` guards, and every statement of a class body
+    /// including the class header -- runs at import and is therefore depended on
+    /// by every test covering the file (see the module comment). A `class` is
+    /// never itself a definition block; it is split into its parts.
     pub is_definition: bool,
 }
 
@@ -87,7 +104,8 @@ pub struct FileBlocks {
     /// BLAKE3 over the ordered header lines of every block.
     pub shape_hash: String,
     /// ONE hash standing for everything EVERY test covering this file depends on:
-    /// the shape, plus every module-level block, in order.
+    /// the shape, plus every module-level block (including every class body's own
+    /// statements), in order.
     ///
     /// Semantically this is just clauses 2 and 3 of the module comment folded
     /// together, and folding them is safe because a test depends on all of them
@@ -183,6 +201,12 @@ struct StringState {
 struct LineState {
     starts_in_string: bool,
     starts_continued: bool,
+    /// Blank or a comment, and not the continuation of anything.
+    inert: bool,
+    /// This line begins a logical line of code, at any indentation.
+    logical_start: bool,
+    /// Leading-whitespace character count. Only meaningful for a logical start.
+    indent: usize,
 }
 
 /// True when this line is inert: blank, or a comment, and not the continuation of
@@ -203,6 +227,10 @@ fn first_word(line: &str) -> (&str, &str) {
         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     (&rest[..end], &rest[end..])
+}
+
+fn is_class_header(header: &str) -> bool {
+    first_word(header).0 == "class"
 }
 
 fn is_definition_header(header: &str) -> bool {
@@ -309,7 +337,106 @@ fn scan_line(
     true
 }
 
-/// Splits Python source into top-level blocks. `None` means "this file cannot be
+/// How deep class nesting may go before the file is treated as unclassifiable.
+/// Nothing legitimate approaches this; it exists so a pathological file cannot
+/// recurse without bound.
+const MAX_NESTING: usize = 20;
+
+/// Trims trailing blank/comment lines off a range, so appending a comment after
+/// something never changes it.
+fn trim_trailing_inert(states: &[LineState], start: usize, end: usize) -> usize {
+    let mut end = end;
+    while end > start && states[end].inert {
+        end -= 1;
+    }
+    end
+}
+
+fn push_block(
+    lines: &[&str],
+    states: &[LineState],
+    start: usize,
+    end: usize,
+    is_definition: bool,
+    out: &mut Vec<Block>,
+) {
+    let end = trim_trailing_inert(states, start, end);
+    let body: Vec<&str> = lines[start..=end].to_vec();
+    out.push(Block {
+        start_line: (start + 1) as u32,
+        end_line: (end + 1) as u32,
+        hash: hash_with_tag("block", &body),
+        is_definition,
+    });
+}
+
+/// Emits the blocks for ONE construct spanning `[start, end]`.
+///
+/// A `def` becomes one block, nested functions and all: a nested function only
+/// runs when its enclosing function does, so it is part of what that function
+/// means and there is nothing to gain by separating them.
+///
+/// A `class` is different, and getting it wrong was a real under-selection bug.
+/// A class BODY runs at class-definition time -- i.e. at import, i.e. during
+/// pytest collection -- exactly like module-level code. Treating the whole class
+/// as one definition block made class-level code invisible to selection: no test
+/// is attributed those lines (they never run inside a test's coverage context),
+/// and a definition block is excluded from the preamble by construction, so
+/// nobody depended on it at all. A class constant, an `Enum` member or a
+/// `dataclass` field default could change and select nothing.
+///
+/// So a class is split the same way the module is: its own statements (the header,
+/// field defaults, `Enum` members, method decorators -- everything that runs at
+/// definition time) become NON-definition blocks that land in the preamble, and
+/// each method becomes its own definition block that only the tests executing it
+/// depend on. Nested classes recurse. That is both correct and finer-grained than
+/// treating the class as one unit: editing one method no longer selects every test
+/// that touches any part of the class.
+fn emit_construct(
+    lines: &[&str],
+    states: &[LineState],
+    start: usize,
+    end: usize,
+    depth: usize,
+    out: &mut Vec<Block>,
+) -> Option<()> {
+    if depth > MAX_NESTING {
+        return None;
+    }
+    let end = trim_trailing_inert(states, start, end);
+    let header = lines[start];
+
+    if !is_class_header(header) {
+        push_block(lines, states, start, end, is_definition_header(header), out);
+        return Some(());
+    }
+
+    // The class body's own indentation level: the shallowest logical line inside
+    // it. Everything at exactly that level is a statement of the class body.
+    let body_indent = ((start + 1)..=end)
+        .filter(|&i| states[i].logical_start)
+        .map(|i| states[i].indent)
+        .min();
+    let Some(body_indent) = body_indent else {
+        // `class Foo: pass`, or a class whose body is only a docstring: nothing to
+        // split, and all of it runs at definition time.
+        push_block(lines, states, start, end, false, out);
+        return Some(());
+    };
+    let members: Vec<usize> = ((start + 1)..=end)
+        .filter(|&i| states[i].logical_start && states[i].indent == body_indent)
+        .collect();
+
+    // The header, plus anything before the first member.
+    push_block(lines, states, start, members[0] - 1, false, out);
+    for (n, &member) in members.iter().enumerate() {
+        let member_end = members.get(n + 1).map(|next| next - 1).unwrap_or(end);
+        emit_construct(lines, states, member, member_end, depth + 1, out)?;
+    }
+    Some(())
+}
+
+/// Splits Python source into blocks. `None` means "this file cannot be
 /// confidently split", which callers must treat as having no block data at all.
 pub fn analyze(source: &[u8]) -> Option<FileBlocks> {
     let text = std::str::from_utf8(source).ok()?;
@@ -328,6 +455,9 @@ pub fn analyze(source: &[u8]) -> Option<FileBlocks> {
         states.push(LineState {
             starts_in_string: string_state.is_some(),
             starts_continued: depth > 0 || continued,
+            inert: false,
+            logical_start: false,
+            indent: 0,
         });
         if !scan_line(line, &mut string_state, &mut depth, &mut continued) {
             return None;
@@ -340,47 +470,53 @@ pub fn analyze(source: &[u8]) -> Option<FileBlocks> {
         return None;
     }
 
-    let mut starts: Vec<usize> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        let state = &states[idx];
-        if state.starts_in_string || state.starts_continued {
-            continue;
-        }
-        if is_inert(line, state) {
-            continue;
-        }
-        if line.starts_with(|c: char| c.is_whitespace()) {
-            // An indented logical line that is not inside brackets or a string,
-            // before any top-level construct has opened one, cannot be classified.
-            if starts.is_empty() {
+        let state = &mut states[idx];
+        state.inert = is_inert(line, state);
+        state.logical_start = !state.starts_in_string && !state.starts_continued && !state.inert;
+        if !state.starts_in_string && !state.inert {
+            let leading: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            // Indentation is compared as a character count, which is only a valid
+            // ordering while one line's leading whitespace is a prefix-extension of
+            // a shallower one's. Python requires that of any file it will run, with
+            // one exception this cannot see through: a tab and a run of spaces can
+            // denote the same level while counting differently. Rather than guess
+            // at a tab width -- and get block boundaries wrong, which is how a test
+            // silently stops being selected -- a tab in leading whitespace taints
+            // the file, and it falls back to selecting every test covering it.
+            if leading.contains('\t') {
                 return None;
             }
-            continue;
+            state.indent = leading.chars().count();
         }
-        starts.push(idx);
     }
 
-    let mut blocks = Vec::with_capacity(starts.len());
-    let mut headers: Vec<&str> = Vec::with_capacity(starts.len());
-    for (n, &start) in starts.iter().enumerate() {
-        let raw_end = starts
+    let top: Vec<usize> = (0..lines.len())
+        .filter(|&i| states[i].logical_start && states[i].indent == 0)
+        .collect();
+    // An indented logical line before any top-level construct has opened one is
+    // not classifiable -- and is not valid Python either.
+    if let Some(first) = top.first() {
+        if (0..*first).any(|i| states[i].logical_start) {
+            return None;
+        }
+    } else if (0..lines.len()).any(|i| states[i].logical_start) {
+        return None;
+    }
+
+    let mut blocks: Vec<Block> = Vec::with_capacity(top.len());
+    for (n, &start) in top.iter().enumerate() {
+        let end = top
             .get(n + 1)
             .map(|next| next - 1)
             .unwrap_or(lines.len() - 1);
-        let mut end = raw_end;
-        while end > start && is_inert(lines[end], &states[end]) {
-            end -= 1;
-        }
-        let body: Vec<&str> = lines[start..=end].to_vec();
-        blocks.push(Block {
-            start_line: (start + 1) as u32,
-            end_line: (end + 1) as u32,
-            hash: hash_with_tag("block", &body),
-            is_definition: is_definition_header(lines[start]),
-        });
-        headers.push(lines[start]);
+        emit_construct(&lines, &states, start, end, 0, &mut blocks)?;
     }
 
+    let headers: Vec<&str> = blocks
+        .iter()
+        .map(|b| lines[b.start_line as usize - 1])
+        .collect();
     let shape_hash = hash_with_tag("shape", &headers);
     let mut preamble: Vec<&str> = vec![&shape_hash];
     for block in &blocks {
@@ -517,13 +653,133 @@ mod tests {
         );
     }
 
+    /// A class body runs at class-definition time -- i.e. at import, i.e. during
+    /// pytest collection -- so it is module-level code that happens to be indented,
+    /// and it is split the same way the module is: the class's own statements
+    /// become NON-definition blocks (which land in the preamble every test depends
+    /// on) and each method becomes its own definition block.
     #[test]
-    fn a_class_and_its_methods_are_one_block() {
+    fn a_class_splits_into_its_own_statements_plus_one_block_per_method() {
         let src = "class Foo:\n    X = 1\n\n    def m(self):\n        return self.X\n\n\ndef free():\n    return 2\n";
         let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 4);
+
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 1));
+        assert!(
+            !fb.blocks[0].is_definition,
+            "the class header runs at import"
+        );
+
+        assert_eq!((fb.blocks[1].start_line, fb.blocks[1].end_line), (2, 2));
+        assert!(
+            !fb.blocks[1].is_definition,
+            "a class-level assignment runs at import and must reach the preamble"
+        );
+
+        assert_eq!((fb.blocks[2].start_line, fb.blocks[2].end_line), (4, 5));
+        assert!(fb.blocks[2].is_definition, "the method is a definition");
+
+        assert_eq!((fb.blocks[3].start_line, fb.blocks[3].end_line), (8, 9));
+        assert!(fb.blocks[3].is_definition);
+    }
+
+    /// THE UNDER-SELECTION BUG THIS SPLIT EXISTS TO FIX. When a class was one
+    /// definition block, class-level code was attributed to NOTHING: no test
+    /// executes those lines (they run at import), and a definition block is
+    /// excluded from the preamble by construction. So a class constant could
+    /// change and no test depended on it.
+    #[test]
+    fn a_class_level_constant_is_part_of_the_preamble() {
+        let src = "class Client:\n    MAX_RETRIES = 3\n\n    def fetch(self):\n        return 1\n";
+        let base = blocks_of(src);
+        let edited = blocks_of(&src.replace("MAX_RETRIES = 3", "MAX_RETRIES = 99"));
+
+        assert_ne!(
+            base.preamble_hash, edited.preamble_hash,
+            "a class constant must reach the preamble, or nothing depends on it"
+        );
+        // And the method is untouched, so precision is not lost to get correctness.
+        assert_eq!(base.blocks[2].hash, edited.blocks[2].hash);
+    }
+
+    /// The precision this split buys back: editing one method leaves the rest of
+    /// the class -- and the preamble -- alone, where previously any edit anywhere
+    /// in a class changed the one block every test covering it depended on.
+    #[test]
+    fn editing_one_method_leaves_the_other_methods_and_the_preamble_alone() {
+        let src = "class Foo:\n    def a(self):\n        return 1\n\n    def b(self):\n        return 2\n";
+        let base = blocks_of(src);
+        let edited = blocks_of(&src.replace("        return 1", "        return 11"));
+
+        assert_eq!(base.preamble_hash, edited.preamble_hash);
+        assert_ne!(
+            base.blocks[1].hash, edited.blocks[1].hash,
+            "method a changed"
+        );
+        assert_eq!(
+            base.blocks[2].hash, edited.blocks[2].hash,
+            "method b did not"
+        );
+    }
+
+    /// A method's decorator runs at class-definition time, exactly like a
+    /// module-level decorator, so it belongs to the preamble rather than to the
+    /// method it decorates.
+    #[test]
+    fn a_method_decorator_is_class_level_code() {
+        let src = "class Foo:\n    @property\n    def x(self):\n        return 1\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 3);
+        assert!(!fb.blocks[1].is_definition, "@property runs at import");
+        assert_eq!((fb.blocks[1].start_line, fb.blocks[1].end_line), (2, 2));
+        assert!(fb.blocks[2].is_definition);
+    }
+
+    #[test]
+    fn a_nested_class_is_split_the_same_way() {
+        let src = "class Outer:\n    class Inner:\n        Y = 2\n\n        def m(self):\n            return self.Y\n";
+        let fb = blocks_of(src);
+        let inner_constant = fb
+            .blocks
+            .iter()
+            .find(|b| b.start_line == 3)
+            .expect("the nested class's constant must be its own block");
+        assert!(
+            !inner_constant.is_definition,
+            "a nested class's body runs at import too"
+        );
+        assert!(fb
+            .blocks
+            .iter()
+            .any(|b| b.start_line == 5 && b.is_definition));
+    }
+
+    /// A class with nothing to split stays one block -- and a NON-definition one,
+    /// since all of it runs at definition time.
+    #[test]
+    fn a_class_with_no_members_is_one_module_level_block() {
+        let fb = blocks_of("class Empty:\n    pass\n");
         assert_eq!(fb.blocks.len(), 2);
-        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 5));
+        assert!(fb.blocks.iter().all(|b| !b.is_definition));
+    }
+
+    /// A function is NOT split: a nested function only runs when its enclosing
+    /// function does, so it is part of what that function means.
+    #[test]
+    fn a_nested_function_stays_inside_its_enclosing_function() {
+        let src = "def outer():\n    def inner():\n        return 1\n    return inner()\n";
+        let fb = blocks_of(src);
+        assert_eq!(fb.blocks.len(), 1);
         assert!(fb.blocks[0].is_definition);
+        assert_eq!((fb.blocks[0].start_line, fb.blocks[0].end_line), (1, 4));
+    }
+
+    /// Tab-indented source cannot be ordered against space-indented source by
+    /// character count without guessing a tab width, and a wrong guess moves block
+    /// boundaries -- which is how a test silently stops being selected. Taint.
+    #[test]
+    fn tab_indentation_taints_the_file() {
+        assert!(analyze(b"def f():\n\treturn 1\n").is_none());
     }
 
     #[test]
