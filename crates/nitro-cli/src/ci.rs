@@ -114,8 +114,7 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // one-shot path), but keeping the same two-phase shape (scan, then
     // select) is what makes this literally the same code as the daemon path
     // rather than a lookalike.
-    let scan =
-        run::scan_changes(project_path, base_ref).context("failed to compute changed files")?;
+    let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
     let selection = run::select(&scan, &graph);
     // Including the result cache, which `run::plan` owns -- see its doc. A CI job
     // re-running the same commit's tests (a flaky-retry re-run, a re-queued job on
@@ -153,9 +152,9 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // diff costs exactly what it did before: one interpreter. `nitro_worker`
     // exits on its own once stdin closes (see `WarmWorker::shutdown`), so
     // there's nothing left running once this function returns.
-    let mut pool = WorkerPool::spawn(project_path)
+    let mut pool = WorkerPool::spawn(project_path, "nitro")
         .await
-        .context("failed to start worker")?;
+        .context(run::WORKER_START_ERROR)?;
 
     // Kept for the error arms below, which have to know exactly which tests were
     // dispatched into a run whose outcomes never came back -- see

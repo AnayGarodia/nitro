@@ -23,20 +23,35 @@
 //! below checkable by reading one function instead of two.
 //!
 //! What is deliberately NOT here: anything about how test IDs actually get
-//! run (spawning a worker, timeouts, retrying/evicting a wedged process). The
-//! daemon keeps a `WarmWorker` alive across many calls under an async lock;
-//! the CI path spawns a fresh one-shot `WarmWorker` and shuts it down after
-//! one call. Those orchestration shapes are different enough, for different
-//! enough reasons, that forcing them through one shared function would just
-//! push the daemon's async-lock/timeout/eviction concerns onto the one-shot
-//! path for no benefit. Everything upstream (what changed, what that
-//! selects) and downstream (how a `WorkerResponse` updates the graph) of that
-//! split IS shared, via this module.
+//! run (spawning workers, timeouts, retrying/evicting a wedged process). Both
+//! the daemon and the CI path now dispatch through `crate::pool`'s
+//! `WorkerPool`, which itself may run a selection on a single `WarmWorker` or
+//! spread it across several, depending on how large the selection is (see
+//! `pool`'s module doc for the sizing rules). What differs between the two
+//! callers is only the pool's lifecycle: the daemon keeps one pool per
+//! project alive across requests under an async lock, while the CI path
+//! spawns a pool, runs one batch, and shuts it down. Those lifecycle shapes
+//! are different enough, for different enough reasons, that forcing them
+//! through one shared function would just push the daemon's
+//! async-lock/timeout/eviction concerns onto the one-shot path for no
+//! benefit. Everything upstream (what changed, what that selects) and
+//! downstream (how a `WorkerResponse` updates the graph) of that split IS
+//! shared, via this module.
 
 use nitro_core::graph::{DependencyGraph, SelectionResult};
 use nitro_core::protocol::{ClientResponse, RunSummary, WorkerResponse};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// The two error-message prefixes `server::handle_run_with_config` (the
+/// daemon path) and `nitro-cli`'s one-shot `ci::run` each report when the
+/// same underlying step fails -- git-facing change detection, and starting
+/// the worker pool. Defined once here, alongside the rest of what those two
+/// callers share (see this module's doc), so the wording can't silently
+/// drift between the socket-facing `ClientResponse::Error` the daemon builds
+/// and the `anyhow::Context` the one-shot path attaches.
+pub const CHANGED_FILES_SCAN_ERROR: &str = "failed to compute changed files";
+pub const WORKER_START_ERROR: &str = "failed to start worker";
 
 /// What "changed" means for one invocation. See `nitro_core::diff`'s module
 /// comment for why there are two different questions depending on whether the

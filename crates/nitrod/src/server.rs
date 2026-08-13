@@ -146,18 +146,18 @@ async fn handle_run_with_config(
         Ok(s) => s,
         Err(e) => {
             return ClientResponse::Error {
-                message: format!("failed to compute changed files: {e}"),
+                message: format!("{}: {e}", run::CHANGED_FILES_SCAN_ERROR),
             }
         }
     };
 
     let mut state = state.lock().await;
     if !state.contains_key(&path) {
-        let pool = match WorkerPool::spawn(&path).await {
+        let pool = match WorkerPool::spawn(&path, "nitrod").await {
             Ok(p) => p,
             Err(e) => {
                 return ClientResponse::Error {
-                    message: format!("failed to start worker: {e}"),
+                    message: format!("{}: {e}", run::WORKER_START_ERROR),
                 }
             }
         };

@@ -9,8 +9,10 @@
 //! selection is EXECUTED (across several warm workers when the batch is big
 //! enough to earn them), and the CI path benefits from that exactly as the
 //! daemon path does, so both drive the same pool rather than only the daemon
-//! having one. `worker` stays public because both paths also need the
-//! single-worker primitive the pool is built out of.
+//! having one. `worker` stays public because `pool` is built out of the
+//! single-worker `WarmWorker` primitive -- but neither the daemon nor the CI
+//! path talks to a `WarmWorker` directly anymore; both are consumed through
+//! `pool`, which is now the only in-tree caller of `worker`.
 
 pub mod persist;
 pub mod pool;

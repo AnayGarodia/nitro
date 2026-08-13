@@ -272,6 +272,13 @@ pub fn merge_responses(responses: Vec<WorkerResponse>) -> WorkerResponse {
 pub struct WorkerPool {
     project_path: PathBuf,
     workers: Vec<WarmWorker>,
+    /// Prefix for the best-effort warm-up warnings `grow_to` prints to
+    /// stderr. This module is shared by two different binaries -- the
+    /// `nitrod` daemon and the `nitro` CLI's one-shot `--no-daemon` path
+    /// (see this module's doc) -- so a hardcoded `"nitrod:"` would misname
+    /// itself when a warning actually fires from inside a `nitro` process.
+    /// Each caller passes the name of the binary it's actually running as.
+    log_prefix: &'static str,
 }
 
 impl WorkerPool {
@@ -290,11 +297,17 @@ impl WorkerPool {
     /// invocation: a cold CI cache falls back and runs everything on the
     /// primary, and a warm one runs a selection that only grows the pool if it
     /// is large enough to pay for the extra interpreters.
-    pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
+    ///
+    /// `log_prefix` names the binary this call is running inside of (e.g.
+    /// `"nitrod"` for the daemon, `"nitro"` for the CLI's one-shot path) --
+    /// see the `log_prefix` field doc for why a hardcoded prefix would be
+    /// wrong for one of the two callers.
+    pub async fn spawn(project_path: &Path, log_prefix: &'static str) -> anyhow::Result<Self> {
         let primary = WarmWorker::spawn(project_path).await?;
         Ok(Self {
             project_path: project_path.to_path_buf(),
             workers: vec![primary],
+            log_prefix,
         })
     }
 
@@ -349,7 +362,10 @@ impl WorkerPool {
         for _ in self.workers.len()..target {
             match WarmWorker::spawn(&self.project_path).await {
                 Ok(worker) => fresh.push(worker),
-                Err(e) => eprintln!("nitrod: could not spawn an additional pool worker, continuing with a smaller pool: {e}"),
+                Err(e) => eprintln!(
+                    "{}: could not spawn an additional pool worker, continuing with a smaller pool: {e}",
+                    self.log_prefix
+                ),
             }
         }
 
@@ -359,7 +375,10 @@ impl WorkerPool {
         for mut worker in fresh {
             match worker.send_run_tests(Some(vec![])).await {
                 Ok(()) => pending.push(worker),
-                Err(e) => eprintln!("nitrod: a pool worker failed its warm-up, dropping it: {e}"),
+                Err(e) => eprintln!(
+                    "{}: a pool worker failed its warm-up, dropping it: {e}",
+                    self.log_prefix
+                ),
             }
         }
         for mut worker in pending {
@@ -367,11 +386,14 @@ impl WorkerPool {
                 Ok(response) if response.error.is_none() => self.workers.push(worker),
                 Ok(response) => {
                     eprintln!(
-                        "nitrod: a pool worker reported an error during warm-up, dropping it: {:?}",
-                        response.error
+                        "{}: a pool worker reported an error during warm-up, dropping it: {:?}",
+                        self.log_prefix, response.error
                     )
                 }
-                Err(e) => eprintln!("nitrod: a pool worker failed its warm-up, dropping it: {e}"),
+                Err(e) => eprintln!(
+                    "{}: a pool worker failed its warm-up, dropping it: {e}",
+                    self.log_prefix
+                ),
             }
         }
     }

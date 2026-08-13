@@ -22,9 +22,10 @@ enum Commands {
         base_ref: Option<String>,
         /// Select and run impacted tests without a background `nitrod` daemon
         /// or its Unix socket: load `.nitro/graph.json` from disk, spawn a
-        /// single one-shot `nitro_worker` subprocess, run the selected tests,
-        /// and save the updated graph back to disk. No process is left
-        /// running afterwards.
+        /// one-shot pool of `nitro_worker` subprocesses (one, or several in
+        /// parallel if the selection is large enough to earn it -- see
+        /// `nitrod::pool`), run the selected tests, and save the updated
+        /// graph back to disk. No process is left running afterwards.
         ///
         /// Intended for CI: a runner is a fresh, one-shot environment with no
         /// long-lived daemon to stay warm across invocations, but it can
