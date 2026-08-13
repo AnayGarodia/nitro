@@ -161,6 +161,16 @@ pub struct DependencyGraph {
     /// over-selects once.
     #[serde(default)]
     file_import_regions: HashMap<String, Vec<String>>,
+    /// Test IDs whose LAST real execution failed and that have not passed
+    /// since. Every selection includes them until they pass again -- the
+    /// testmon contract, and a correctness requirement, not a convenience:
+    /// without it a failure is reported exactly once and then silently
+    /// vanishes from every later run whose diff doesn't happen to touch it
+    /// (found by the 10-repo soak as a real false negative against the
+    /// release gate: full suite failing, nitro selecting 0). Persisted, so a
+    /// daemon restart cannot forget a known failure either.
+    #[serde(default)]
+    failing_tests: HashSet<String>,
     /// True when in-memory state has diverged from what `to_json` last
     /// described at load/save time. Set by every mutator that actually
     /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
@@ -445,6 +455,29 @@ impl DependencyGraph {
         }
     }
 
+    /// A real execution verdict for `test_id`: failed -> it joins every
+    /// future selection until it passes; passed -> it leaves that set. Only
+    /// callers holding an actual executed result may call this -- a cached
+    /// pass is already barred from failing tests (`has_cached_pass` is never
+    /// consulted for them), and a skipped test carries no verdict.
+    pub fn record_verdict(&mut self, test_id: &str, passed: bool) {
+        let changed = if passed {
+            self.failing_tests.remove(test_id)
+        } else {
+            self.failing_tests.insert(test_id.to_string())
+        };
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// The still-failing set, filtered to tests that still exist.
+    fn known_failing(&self) -> impl Iterator<Item = &String> {
+        self.failing_tests
+            .iter()
+            .filter(|t| self.all_tests.contains(*t))
+    }
+
     /// Selects tests impacted by `changed_files`. If every changed file is one the
     /// graph has coverage data for, only the tests covering those files are
     /// selected. If ANY changed file is unknown to the graph -- or the graph has no
@@ -484,8 +517,16 @@ impl DependencyGraph {
         available: Option<&HashMap<String, HashSet<String>>>,
     ) -> SelectionResult {
         if changed_files.is_empty() {
+            // Even a no-change invocation re-selects every known-failing test:
+            // a failure that has not been observed to pass yet is standing
+            // business, not consumed news. Without this, a failure was
+            // reported exactly once and then vanished from every later run
+            // whose diff didn't touch it -- a real false negative against the
+            // release gate, found by the OSS soak.
+            let mut ids: Vec<String> = self.known_failing().cloned().collect();
+            ids.sort();
             return SelectionResult {
-                test_ids: vec![],
+                test_ids: ids,
                 fallback_reason: None,
             };
         }
@@ -508,7 +549,7 @@ impl DependencyGraph {
             };
         }
 
-        let mut selected: HashSet<String> = HashSet::new();
+        let mut selected: HashSet<String> = self.known_failing().cloned().collect();
         for file in changed_files {
             let Some(tests) = self.file_to_tests.get(file) else {
                 continue;
@@ -574,6 +615,7 @@ impl DependencyGraph {
     /// exists to prevent.
     pub fn prune_test(&mut self, test_id: &str) {
         self.dirty = true;
+        self.failing_tests.remove(test_id);
         self.all_tests.remove(test_id);
         for tests in self.file_to_tests.values_mut() {
             tests.remove(test_id);
@@ -1389,5 +1431,54 @@ mod tests {
         let result = g.impacted_tests(&["src/foo.py".to_string()]);
         assert_eq!(result.test_ids, vec!["test_a".to_string()]);
         assert_eq!(result.fallback_reason, None);
+    }
+}
+
+#[cfg(test)]
+mod failing_test_reselection {
+    use super::*;
+
+    /// The testmon contract, found missing by the 10-repo OSS soak as a real
+    /// false negative: a test whose last execution FAILED joins every later
+    /// selection -- including a run with no relevant change at all -- until a
+    /// real execution observes it passing. Pruning it (deleted test) also
+    /// forgets it, and the set survives a JSON round trip so a daemon restart
+    /// cannot forget a known failure.
+    #[test]
+    fn a_failing_test_stays_selected_until_it_passes_and_survives_persistence() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["foo.py".to_string()]);
+        g.record_coverage("test_b", &["bar.py".to_string()]);
+        g.record_verdict("test_a", false);
+
+        // No changed files at all: the standing failure is still selected.
+        let none_changed = g.impacted_tests(&[]);
+        assert_eq!(none_changed.test_ids, vec!["test_a".to_string()]);
+        assert!(none_changed.fallback_reason.is_none());
+
+        // An unrelated file's change selects its own tests PLUS the failure.
+        let unrelated = g.impacted_tests(&["bar.py".to_string()]);
+        assert_eq!(
+            unrelated.test_ids,
+            vec!["test_a".to_string(), "test_b".to_string()]
+        );
+
+        // Restart: the failure must not be forgotten.
+        let mut reloaded = DependencyGraph::from_json(&g.to_json()).unwrap();
+        assert_eq!(
+            reloaded.impacted_tests(&[]).test_ids,
+            vec!["test_a".to_string()]
+        );
+
+        // A real pass clears it; nothing is selected for no changes again.
+        reloaded.record_verdict("test_a", true);
+        assert!(reloaded.impacted_tests(&[]).test_ids.is_empty());
+
+        // A failing test that gets DELETED must not haunt selections forever.
+        let mut g2 = DependencyGraph::new();
+        g2.record_coverage("test_gone", &["foo.py".to_string()]);
+        g2.record_verdict("test_gone", false);
+        g2.prune_test("test_gone");
+        assert!(g2.impacted_tests(&[]).test_ids.is_empty());
     }
 }

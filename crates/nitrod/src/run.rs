@@ -448,6 +448,12 @@ pub fn apply_run_result(
             graph.record_non_pass(&result.id);
             invalidated_any = true;
         }
+        // Verdicts feed the standing-failure set: a failed test joins every
+        // future selection until it passes for real; a skip carries no
+        // verdict either way (executed=false, passed=true reads as skipped).
+        if result.executed {
+            graph.record_verdict(&result.id, result.passed);
+        }
     }
 
     if let Some(err) = worker_response.error {
