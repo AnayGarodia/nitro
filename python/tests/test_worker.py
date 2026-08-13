@@ -2691,3 +2691,57 @@ def test_module_cache_leak_canary_mutated_state_in_unchanged_files(tmp_path: Pat
     assert response["results"][0]["passed"] is True, (
         f"an edited library file must be re-imported fresh, resetting its module state: {response}"
     )
+
+
+def test_fork_isolation_gives_each_run_a_pristine_process(tmp_path: Path):
+    """NITRO_ISOLATE=fork: the library-module state that PERSISTS across
+    commands by design in warm mode (see the leak-canary test above) must NOT
+    persist in fork mode -- every command runs in a fresh copy of a parent
+    that has imported no project code, so `ITEMS` starts empty every time.
+
+    The assertion is the strict `== 1` the warm mode cannot satisfy on its
+    second run: if fork mode ever silently stopped forking, this fails loudly
+    rather than degrading into the warm semantics.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "registry.py").write_text("ITEMS = []\n\n\ndef count():\n    return len(ITEMS)\n")
+    (project / "test_registry.py").write_text(
+        textwrap.dedent(
+            """
+            import registry
+
+            def test_append_once():
+                registry.ITEMS.append("x")
+                assert registry.count() == 1
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_worker_env(NITRO_ISOLATE="fork"),
+    )
+    command = json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n"
+    responses = []
+    for _ in range(3):
+        proc.stdin.write(command)
+        proc.stdin.flush()
+        responses.append(json.loads(proc.stdout.readline()))
+    proc.stdin.close()
+    proc.wait(timeout=60)
+
+    for n, response in enumerate(responses, start=1):
+        assert response["error"] is None, f"run {n}: {response}"
+        assert response["results"][0]["passed"] is True, (
+            f"run {n} must see a pristine registry module: {response}"
+        )
+        assert response["results"][0]["executed"] is True
+        assert "registry.py" in response["coverage"]["test_registry.py::test_append_once"], (
+            f"coverage must flow back from the forked child: {response}"
+        )

@@ -281,6 +281,15 @@ pub fn plan(
         if to_run.is_empty() {
             RunPlan::AllCached(cached_ids)
         } else {
+            // Known-failing tests run FIRST. The first red result is the
+            // signal an agent (or a human with `-x`) acts on, and the tests
+            // most likely to be red are the ones that were red last time.
+            // pytest executes explicitly-named ids in argument order, and the
+            // pool's partitioner preserves input order within its chunks, so
+            // this ordering survives dispatch. Stable sort, alphabetical
+            // within each class, so runs stay deterministic.
+            let failing: HashSet<String> = graph.known_failing().cloned().collect();
+            to_run.sort_by_key(|id| (!failing.contains(id), id.clone()));
             RunPlan::Selective { to_run, cached_ids }
         }
     }
@@ -909,5 +918,44 @@ mod first_run_baseline {
             selection.fallback_reason.is_some(),
             "an unknown fixture-shaped file must still run everything: {selection:?}"
         );
+    }
+
+    /// Failing-first ordering: the first result an agent reads should be the
+    /// one most likely to matter, and that is the test that was red last run.
+    #[test]
+    fn known_failing_tests_are_ordered_first_in_a_selective_plan() {
+        let mut graph = DependencyGraph::new();
+        for test in ["test_a.py::t1", "test_b.py::t2", "test_c.py::t3"] {
+            graph.record_coverage(test, &["shared.py".to_string()]);
+        }
+        graph.record_verdict("test_c.py::t3", false);
+        let selection = SelectionResult {
+            test_ids: vec![
+                "test_a.py::t1".to_string(),
+                "test_b.py::t2".to_string(),
+                "test_c.py::t3".to_string(),
+            ],
+            fallback_reason: None,
+        };
+        match plan(selection, &graph, None) {
+            RunPlan::Selective { to_run, .. } => assert_eq!(
+                to_run,
+                vec![
+                    "test_c.py::t3".to_string(),
+                    "test_a.py::t1".to_string(),
+                    "test_b.py::t2".to_string(),
+                ]
+            ),
+            other => panic!("expected Selective, got {}", plan_name(&other)),
+        }
+    }
+
+    fn plan_name(plan: &RunPlan) -> &'static str {
+        match plan {
+            RunPlan::NothingToRun => "NothingToRun",
+            RunPlan::Fallback(_) => "Fallback",
+            RunPlan::AllCached(_) => "AllCached",
+            RunPlan::Selective { .. } => "Selective",
+        }
     }
 }

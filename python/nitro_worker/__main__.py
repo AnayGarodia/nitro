@@ -1603,10 +1603,80 @@ def main():
             # whole suite, which is exactly the work the probe was planning.
             if command.get("collect_only"):
                 response = _collect_tests()
+                sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+            elif _fork_isolation_enabled():
+                _run_tests_in_forked_child(command.get("test_ids"))
             else:
                 response = _run_tests(command.get("test_ids"))
+                sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+
+
+def _fork_isolation_enabled():
+    """`NITRO_ISOLATE=fork`: run each command in a forked child instead of in
+    this long-lived process.
+
+    The trade, stated plainly. In-process mode (the default) keeps PROJECT
+    modules warm across runs via the hash-gated module cache -- fastest, but a
+    test that mutates global state in a module nitro judged unchanged leaks
+    that state into later runs (the #133 shape; the flake quarantine catches
+    the resulting false failures after the fact). Fork mode makes each run a
+    pristine copy of a parent that has imported only pytest + nitro machinery
+    and NO project code: perfect isolation, no leak possible, while still
+    skipping interpreter startup and the pytest import bill that a cold spawn
+    pays. Project imports and collection are re-paid every run -- that is the
+    price of the isolation, measured rather than hidden (see the benchmark
+    notes). POSIX only, and the parent must stay single-threaded (it is: one
+    stdin loop), which is what makes the fork safe.
+    """
+    return os.environ.get("NITRO_ISOLATE", "").strip() == "fork" and hasattr(os, "fork")
+
+
+def _run_tests_in_forked_child(test_ids):
+    """One command, one child. The child inherits stdout and writes the
+    response line itself; the parent only reaps it -- writing from both sides
+    of a fork is how interleaved garbage lands on a protocol pipe, so exactly
+    one side ever writes.
+
+    A child that dies without writing (segfault in an extension module, an
+    OOM kill) would otherwise leave the daemon waiting on a line that never
+    comes until its timeout; the parent detects the silent-death case via a
+    sentinel byte the child writes on its way out and answers with a
+    structured error itself.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        code = 0
+        try:
+            response = _run_tests(test_ids)
             sys.stdout.write(json.dumps(response) + "\n")
             sys.stdout.flush()
+            os.write(write_fd, b"1")
+        except BaseException:  # noqa: BLE001 -- a child must never escape into the parent's loop
+            code = 1
+        finally:
+            os.close(write_fd)
+            os._exit(code)
+    os.close(write_fd)
+    wrote = os.read(read_fd, 1)
+    os.close(read_fd)
+    os.waitpid(pid, 0)
+    if not wrote:
+        response = {
+            "results": [],
+            "coverage": {},
+            "import_coverage": {},
+            "error": "forked test process died before producing a response "
+            "(crash in test or extension code under NITRO_ISOLATE=fork)",
+            "missing_test_ids": [],
+        }
+        sys.stdout.write(json.dumps(response) + "\n")
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
