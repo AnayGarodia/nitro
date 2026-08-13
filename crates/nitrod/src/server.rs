@@ -1480,6 +1480,7 @@ mod tests {
             max_workers: 4,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         };
         let timeout = std::time::Duration::from_secs(120);
 
@@ -1597,6 +1598,7 @@ mod tests {
             max_workers: 4,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         }
     }
 
@@ -2270,6 +2272,7 @@ mod tests {
             max_workers: 6,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         };
         let single_config = PoolConfig::single();
 
@@ -2504,6 +2507,7 @@ mod tests {
             max_workers: 8,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         };
         let single_config = PoolConfig::single();
 
@@ -2596,6 +2600,7 @@ mod tests {
                 max_workers: width,
                 min_tests_for_pool: 12,
                 min_tests_per_worker: 6,
+                file_atomic_split: false,
             };
             let times = time_fallback_runs(&dir, config, 2, total).await;
             let mean =

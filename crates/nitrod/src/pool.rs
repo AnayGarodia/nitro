@@ -127,6 +127,10 @@ pub struct PoolConfig {
     pub max_workers: usize,
     pub min_tests_for_pool: usize,
     pub min_tests_per_worker: usize,
+    /// Keep whole files atomic when partitioning (`NITRO_SPLIT=file`). Default
+    /// false: split at function granularity, xdist-`--dist load` semantics --
+    /// see `partition_test_ids`'s doc for the measured reason.
+    pub file_atomic_split: bool,
 }
 
 impl PoolConfig {
@@ -153,6 +157,10 @@ impl PoolConfig {
             max_workers,
             min_tests_for_pool: MIN_TESTS_FOR_POOL,
             min_tests_per_worker: MIN_TESTS_PER_WORKER,
+            file_atomic_split: matches!(
+                std::env::var("NITRO_SPLIT").as_deref().map(str::trim),
+                Ok("file")
+            ),
         }
     }
 
@@ -169,22 +177,24 @@ impl PoolConfig {
             max_workers: 1,
             min_tests_for_pool: MIN_TESTS_FOR_POOL,
             min_tests_per_worker: MIN_TESTS_PER_WORKER,
+            file_atomic_split: false,
         }
     }
 
     /// How many workers this specific batch should be spread over.
     ///
-    /// `file_groups` is the number of distinct test FILES in the batch, not the
-    /// number of tests: partitioning never splits a file across workers (see
-    /// `partition_test_ids`), so a batch of 200 tests that all live in one file
-    /// can only ever occupy one worker, and asking for more would leave workers
-    /// with empty partitions.
-    pub fn workers_for(&self, test_count: usize, file_groups: usize) -> usize {
-        if test_count < self.min_tests_for_pool || self.max_workers <= 1 || file_groups <= 1 {
+    /// `groups` is the number of distinct partition groups in the batch
+    /// (`distinct_group_count` -- test functions by default, whole files under
+    /// `NITRO_SPLIT=file`), not the number of tests: partitioning never splits a
+    /// group across workers (see `partition_test_ids`), so a batch whose tests
+    /// all share one group can only ever occupy one worker, and asking for more
+    /// would leave workers with empty partitions.
+    pub fn workers_for(&self, test_count: usize, groups: usize) -> usize {
+        if test_count < self.min_tests_for_pool || self.max_workers <= 1 || groups <= 1 {
             return 1;
         }
         let by_size = test_count / self.min_tests_per_worker.max(1);
-        self.max_workers.min(by_size).min(file_groups).max(1)
+        self.max_workers.min(by_size).min(groups).max(1)
     }
 }
 
@@ -196,21 +206,46 @@ impl PoolConfig {
 ///   That is what makes concatenating the partitions' results and extending their
 ///   coverage maps a correct merge: no key can collide, so nothing can be
 ///   overwritten, dropped, or double-counted.
-/// - **Never splits a test file.** All node IDs sharing a file part go to the same
-///   worker. Running a file's tests in one process keeps module-scoped and
-///   class-scoped fixtures behaving as they do today (one setup shared by the
-///   file's tests, in file order), and avoids paying that file's import cost in
-///   several processes at once. Splitting a file would be the one way this change
-///   could alter a test's *outcome* rather than just its speed, so it is
-///   structurally prevented rather than merely avoided.
+/// - **Never splits a parametrized test function.** All node IDs sharing the same
+///   pre-`[param]` prefix go to the same worker, so one function's cases report
+///   from one process, in their original order.
+///
+/// Splitting oversized files -- and ONLY oversized files -- is the point. An
+/// earlier version kept every FILE atomic, reasoning that module-scoped fixtures
+/// should set up once and that a file's tests should keep their in-file order.
+/// Measured against a real repo (click, 1931 tests), that reasoning had a price
+/// the docstring never stated: `tests/test_options.py` alone holds 33% of the
+/// suite, so the slowest partition could never go below a third of the whole run
+/// and the 8-worker pool delivered 2.0x instead of the ~4x the balance math
+/// allows. The opposite extreme was measured too, and rejected: partitioning at
+/// pure function granularity (every test its own group, LPT over ~1000 tiny
+/// groups) interleaves every FILE across every worker, so each worker imports
+/// and collects nearly the whole test tree -- on the same click selection that
+/// made the pooled run SLOWER (8.6s) than the file-atomic 4.9s it was meant to
+/// beat. Locality is worth as much as balance.
+///
+/// So: group by file, and subdivide only a file whose tests exceed the target
+/// partition size (`ceil(total / workers)`), into CONSECUTIVE runs of whole
+/// test functions (a parametrized function's cases never split). Ordinary files
+/// keep exactly the old semantics -- one process, module fixtures set up once,
+/// in-file order. A dominant file pays module-fixture setup once per chunk, the
+/// same trade pytest-xdist's `--dist load` makes for every file all the time;
+/// tests that depend on an earlier sibling in the same file can newly fail, but
+/// selection already reorders by construction, so pooling adds no hazard that
+/// selective running did not already carry. `NITRO_SPLIT=file` disables
+/// subdivision entirely for a repo that needs whole files atomic.
 ///
 /// Assignment is longest-group-first onto the least-loaded worker (the standard
 /// LPT bin-packing heuristic), which balances the partitions far better than
-/// round-robin when one file holds most of the tests -- and the run's wall clock
+/// round-robin when one group holds most of the tests -- and the run's wall clock
 /// is the slowest partition, so balance is the only thing that matters here.
 /// Ties break on the group's first-appearance index, so the output is fully
 /// deterministic for a given input.
-pub fn partition_test_ids(test_ids: &[String], workers: usize) -> Vec<Vec<String>> {
+pub fn partition_test_ids(
+    test_ids: &[String],
+    workers: usize,
+    file_atomic: bool,
+) -> Vec<Vec<String>> {
     if workers <= 1 || test_ids.len() <= 1 {
         return if test_ids.is_empty() {
             vec![]
@@ -219,16 +254,58 @@ pub fn partition_test_ids(test_ids: &[String], workers: usize) -> Vec<Vec<String
         };
     }
 
-    // Group by file part, preserving first-appearance order of the groups and the
+    // Group by file, preserving first-appearance order of the groups and the
     // original order of the IDs inside each group.
+    let mut file_order: Vec<String> = Vec::new();
+    let mut by_file: HashMap<String, Vec<String>> = HashMap::new();
+    for id in test_ids {
+        let key = partition_key(id, true).to_string();
+        if !by_file.contains_key(&key) {
+            file_order.push(key.clone());
+        }
+        by_file.entry(key).or_default().push(id.clone());
+    }
+
+    // Subdivide any file bigger than one worker's fair share into consecutive
+    // chunks of whole test functions. `group_order`/`groups` keep the same shape
+    // the LPT pass below has always consumed; a file that needs no subdivision
+    // contributes itself as a single group, byte-identical to the old behavior.
+    let target = test_ids.len().div_ceil(workers);
     let mut group_order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-    for id in test_ids {
-        let file = id.split("::").next().unwrap_or(id.as_str()).to_string();
-        if !groups.contains_key(&file) {
+    for file in file_order {
+        let ids = by_file.remove(&file).unwrap_or_default();
+        if file_atomic || ids.len() <= target {
             group_order.push(file.clone());
+            groups.insert(file, ids);
+            continue;
         }
-        groups.entry(file).or_default().push(id.clone());
+        let mut chunk: Vec<String> = Vec::new();
+        let mut chunk_index = 0usize;
+        let mut i = 0usize;
+        while i < ids.len() {
+            // One whole test function's worth of consecutive IDs (its
+            // parametrized cases share a pre-`[` prefix and pytest emits them
+            // adjacently, so this walk never separates them).
+            let function = partition_key(&ids[i], false).to_string();
+            let mut j = i;
+            while j < ids.len() && partition_key(&ids[j], false) == function {
+                j += 1;
+            }
+            if !chunk.is_empty() && chunk.len() + (j - i) > target {
+                let key = format!("{file}#chunk{chunk_index}");
+                group_order.push(key.clone());
+                groups.insert(key, std::mem::take(&mut chunk));
+                chunk_index += 1;
+            }
+            chunk.extend_from_slice(&ids[i..j]);
+            i = j;
+        }
+        if !chunk.is_empty() {
+            let key = format!("{file}#chunk{chunk_index}");
+            group_order.push(key.clone());
+            groups.insert(key, chunk);
+        }
     }
 
     let mut indices: Vec<usize> = (0..group_order.len()).collect();
@@ -388,7 +465,11 @@ pub fn classify_probe(response: WorkerResponse, config: &PoolConfig) -> ProbeOut
         Some(_) if response.error.is_some() => return ProbeOutcome::Sequential,
         Some(ids) => ids,
     };
-    if config.workers_for(ids.len(), distinct_file_count(&ids)) <= 1 {
+    if config.workers_for(
+        ids.len(),
+        distinct_group_count(&ids, config.file_atomic_split),
+    ) <= 1
+    {
         return ProbeOutcome::Sequential;
     }
     ProbeOutcome::Partition(ids)
@@ -658,8 +739,8 @@ impl WorkerPool {
             Some(ids) => ids,
         };
 
-        let file_groups = distinct_file_count(&ids);
-        let desired = config.workers_for(ids.len(), file_groups);
+        let groups = distinct_group_count(&ids, config.file_atomic_split);
+        let desired = config.workers_for(ids.len(), groups);
         if desired > self.workers.len() {
             self.grow_to(desired).await;
         }
@@ -673,7 +754,7 @@ impl WorkerPool {
         }
 
         self.dispatched.clone_from(&ids);
-        let partitions = partition_test_ids(&ids, effective);
+        let partitions = partition_test_ids(&ids, effective, config.file_atomic_split);
         for (worker, partition) in self.workers.iter_mut().zip(partitions.iter()) {
             worker.send_run_tests(Some(partition.clone())).await?;
         }
@@ -734,14 +815,35 @@ impl WorkerPool {
     }
 }
 
-fn distinct_file_count(test_ids: &[String]) -> usize {
-    let mut files: Vec<&str> = test_ids
+/// The unit of work `partition_test_ids` will never split.
+///
+/// Default (function granularity): the node ID with its `[param]` suffix cut off,
+/// so `a.py::TestX::test_y[case-1]` and `[case-2]` share a key while everything
+/// else -- other methods of the same class included -- is its own group. pytest
+/// only uses `[` in a node ID for parametrization, so cutting at the first `[` is
+/// exact for any conventional ID; a repo whose FILE names contain `[` merely gets
+/// coarser grouping (the IDs still land in exactly one partition each -- a group
+/// key can affect balance, never membership).
+///
+/// `file_atomic` (opt-in via `NITRO_SPLIT=file`): the file part alone, restoring
+/// the earlier whole-file grouping for a repo whose module-scoped fixtures are
+/// too expensive to pay once per worker.
+fn partition_key(id: &str, file_atomic: bool) -> &str {
+    if file_atomic {
+        id.split("::").next().unwrap_or(id)
+    } else {
+        id.split('[').next().unwrap_or(id)
+    }
+}
+
+fn distinct_group_count(test_ids: &[String], file_atomic: bool) -> usize {
+    let mut keys: Vec<&str> = test_ids
         .iter()
-        .map(|id| id.split("::").next().unwrap_or(id.as_str()))
+        .map(|id| partition_key(id, file_atomic))
         .collect();
-    files.sort_unstable();
-    files.dedup();
-    files.len()
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len()
 }
 
 #[cfg(test)]
@@ -763,7 +865,7 @@ mod tests {
     #[test]
     fn every_test_id_lands_in_exactly_one_partition() {
         let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 1)]);
-        let partitions = partition_test_ids(&input, 3);
+        let partitions = partition_test_ids(&input, 3, false);
 
         let mut seen: Vec<String> = partitions.iter().flatten().cloned().collect();
         let unique: HashSet<String> = seen.iter().cloned().collect();
@@ -783,9 +885,9 @@ mod tests {
     }
 
     #[test]
-    fn a_test_file_is_never_split_across_workers() {
+    fn file_atomic_mode_never_splits_a_test_file_across_workers() {
         let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 3)]);
-        let partitions = partition_test_ids(&input, 4);
+        let partitions = partition_test_ids(&input, 4, true);
 
         let mut file_home: HashMap<String, usize> = HashMap::new();
         for (index, partition) in partitions.iter().enumerate() {
@@ -794,8 +896,48 @@ mod tests {
                 let home = file_home.entry(file.clone()).or_insert(index);
                 assert_eq!(
                     *home, index,
-                    "{file} was split across workers {home} and {index} -- module-scoped fixtures and file import \
-                     cost both depend on a file's tests staying in one process: {partitions:?}"
+                    "{file} was split across workers {home} and {index} under NITRO_SPLIT=file, whose whole \
+                     point is that a repo with expensive module-scoped fixtures can keep a file's tests in one \
+                     process: {partitions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_dominant_file_splits_across_workers_by_default() {
+        // The measured case this granularity change exists for: one file holding
+        // a third of the suite (click's tests/test_options.py, 646 of 1931) used
+        // to pin the slowest partition at that file's full size, capping an
+        // 8-worker pool at ~2x. Function-level groups must spread it out.
+        let input = ids(&[("big.py", 60), ("b.py", 10), ("c.py", 10)]);
+        let partitions = partition_test_ids(&input, 4, false);
+        assert_eq!(partitions.len(), 4);
+        let largest = partitions.iter().map(|p| p.len()).max().unwrap();
+        assert!(
+            largest <= 21,
+            "80 tests over 4 workers must balance to ~20 per worker, not stack big.py's 60 on one: {largest}"
+        );
+    }
+
+    #[test]
+    fn a_parametrized_functions_cases_always_share_a_worker() {
+        let mut input = Vec::new();
+        for case in 0..30 {
+            input.push(format!("a.py::test_p[case-{case}]"));
+        }
+        for i in 0..30 {
+            input.push(format!("b.py::test_{i}"));
+        }
+        let partitions = partition_test_ids(&input, 4, false);
+
+        let mut home: HashMap<&str, usize> = HashMap::new();
+        for (index, partition) in partitions.iter().enumerate() {
+            for _ in partition.iter().filter(|id| id.contains("test_p[")) {
+                let previous = home.entry("a.py::test_p").or_insert(index);
+                assert_eq!(
+                    *previous, index,
+                    "one parametrized function's cases were split across workers {previous} and {index}: {partitions:?}"
                 );
             }
         }
@@ -804,16 +946,17 @@ mod tests {
     #[test]
     fn partitioning_is_deterministic_and_balanced() {
         let input = ids(&[("a.py", 10), ("b.py", 2), ("c.py", 3), ("d.py", 5)]);
-        let first = partition_test_ids(&input, 3);
-        let second = partition_test_ids(&input, 3);
+        let first = partition_test_ids(&input, 3, true);
+        let second = partition_test_ids(&input, 3, true);
         assert_eq!(
             first, second,
             "the same input must always partition the same way"
         );
 
-        // 20 tests over 3 workers, with the largest single file holding 10: the
-        // biggest partition cannot be better than that 10, and LPT must actually
-        // reach it rather than stacking groups onto one worker.
+        // File-atomic mode, 20 tests over 3 workers, with the largest single
+        // file holding 10: the biggest partition cannot be better than that 10,
+        // and LPT must actually reach it rather than stacking groups onto one
+        // worker.
         let largest = first.iter().map(|p| p.len()).max().unwrap();
         assert_eq!(
             largest, 10,
@@ -822,13 +965,13 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_that_lives_in_one_file_stays_on_one_worker() {
+    fn file_atomic_mode_keeps_a_one_file_batch_on_one_worker() {
         let input = ids(&[("a.py", 40)]);
-        let partitions = partition_test_ids(&input, 8);
+        let partitions = partition_test_ids(&input, 8, true);
         assert_eq!(
             partitions.len(),
             1,
-            "a single file cannot be split, so it must produce exactly one partition"
+            "under NITRO_SPLIT=file a single file cannot be split, so it must produce exactly one partition"
         );
         assert_eq!(
             partitions[0], input,
@@ -839,8 +982,8 @@ mod tests {
     #[test]
     fn a_single_worker_partition_is_the_whole_batch_unchanged() {
         let input = ids(&[("a.py", 4), ("b.py", 4)]);
-        assert_eq!(partition_test_ids(&input, 1), vec![input.clone()]);
-        assert_eq!(partition_test_ids(&[], 4), Vec::<Vec<String>>::new());
+        assert_eq!(partition_test_ids(&input, 1, false), vec![input.clone()]);
+        assert_eq!(partition_test_ids(&[], 4, false), Vec::<Vec<String>>::new());
     }
 
     #[test]
@@ -849,6 +992,7 @@ mod tests {
             max_workers: 8,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         };
 
         // Too few tests to be worth any split at all.
@@ -905,6 +1049,7 @@ mod tests {
             max_workers: 4,
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
+            file_atomic_split: false,
         }
     }
 
@@ -974,10 +1119,22 @@ mod tests {
         let one_file = ids(&[("a.py", 500)]);
         assert!(
             matches!(
-                classify_probe(probe(Some(one_file), None), &wide_config()),
+                classify_probe(probe(Some(one_file.clone()), None), &wide_config()),
+                ProbeOutcome::Partition(_)
+            ),
+            "500 distinct test functions in one file spread across workers under the default \
+             function-granularity split -- the whole point of the granularity change"
+        );
+        let file_atomic = PoolConfig {
+            file_atomic_split: true,
+            ..wide_config()
+        };
+        assert!(
+            matches!(
+                classify_probe(probe(Some(one_file), None), &file_atomic),
                 ProbeOutcome::Sequential
             ),
-            "a file is never split, so a single-file suite has nowhere to spread to"
+            "under NITRO_SPLIT=file a file is never split, so a single-file suite has nowhere to spread to"
         );
 
         assert!(matches!(

@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -236,14 +237,28 @@ def validate_repo(repo_url: str, corpus_dir: Path, num_commits: int, nitro_pytho
     print(f"[{repo_name}] priming pytest-testmon baseline at {oldest[:10]}")
     run(["pytest", "--testmon", "--tb=no", "-q"], cwd=repo_dir, check=False, env=env)
 
+    # Wall-clock, purely diagnostic (never part of the pass/fail gate above):
+    # real seconds spent in each arm's subprocess call, across the SAME real
+    # commit-to-commit diffs this walk is already validating for correctness.
+    # Unlike bench/speed's synthetic session simulator (which only ever
+    # appends a trailing comment -- a zero-test-impact edit by construction),
+    # every diff walked here is a real commit some maintainer actually made,
+    # so this is a genuine read on time saved against edits that may or may
+    # not require running any tests, not just the best case.
+    timings = {"plain pytest": 0.0, "nitro": 0.0, "pytest-testmon": 0.0}
+
     ok = True
     for i in range(len(commits) - 1, 0, -1):
         base, head = commits[i], commits[i - 1]
         run(["git", "checkout", "--quiet", head], cwd=repo_dir)
 
+        t0 = time.monotonic()
         full_failures = full_suite_failures(repo_dir, env)
+        timings["plain pytest"] += time.monotonic() - t0
         try:
+            t0 = time.monotonic()
             nitro_selected, nitro_failures = nitro_selected_and_failed(repo_dir, base, env)
+            timings["nitro"] += time.monotonic() - t0
         except NitroRunError as e:
             # Nitro did not produce a comparable result at all for this commit --
             # cannot certify "no false negative" here either way, so this counts
@@ -252,7 +267,9 @@ def validate_repo(repo_url: str, corpus_dir: Path, num_commits: int, nitro_pytho
             print(f"[{repo_name}] {head[:10]} (base {base[:10]}): NITRO ERROR -- {e}", file=sys.stderr)
             ok = False
             continue
+        t0 = time.monotonic()
         testmon_selected, testmon_failures = testmon_selected_and_failed(repo_dir, env)
+        timings["pytest-testmon"] += time.monotonic() - t0
 
         missed = full_failures - nitro_failures
         status = "FALSE NEGATIVE" if missed else "ok"
@@ -266,6 +283,13 @@ def validate_repo(repo_url: str, corpus_dir: Path, num_commits: int, nitro_pytho
         if missed:
             print(f"FALSE NEGATIVE in {repo_url} at {head}: nitro missed failing tests {missed}", file=sys.stderr)
             ok = False
+
+    print(f"[{repo_name}] wall-clock over {len(commits) - 1} real commit-to-commit diffs:")
+    for name, seconds in timings.items():
+        print(f"[{repo_name}]   {name:<16}{seconds:>10.2f}s")
+    if timings["nitro"] > 0:
+        print(f"[{repo_name}]   nitro vs. plain pytest: {timings['plain pytest'] / timings['nitro']:.1f}x")
+        print(f"[{repo_name}]   nitro vs. pytest-testmon: {timings['pytest-testmon'] / timings['nitro']:.1f}x")
     return ok
 
 
