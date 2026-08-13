@@ -102,9 +102,7 @@ async fn handle_run(
         if let Ok(scan) = run::scan_changes(&project, None) {
             if let Some(hashes) = scan.scanned_hashes() {
                 let fp = crate::watch::fingerprint(hashes);
-                if let Some(response) =
-                    speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await
-                {
+                if let Some(response) = speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await {
                     return response;
                 }
             }

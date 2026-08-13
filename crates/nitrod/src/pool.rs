@@ -98,6 +98,13 @@ use std::path::{Path, PathBuf};
 /// available today does not support it.
 const MAX_POOL_WORKERS: usize = 8;
 
+/// Ceiling for an EXPLICIT `NITRO_MAX_WORKERS` override, higher than the
+/// default cap on purpose: the 8-worker evidence above was measured on a
+/// 10-core machine and says nothing about a 32-core box, so a user who has
+/// measured their own machine can opt past 8 -- but the DEFAULT stays
+/// evidence-bound at `MAX_POOL_WORKERS`, and nothing raises it silently.
+const MAX_POOL_WORKERS_EXPLICIT: usize = 32;
+
 /// Below this many selected tests, run everything on the single primary worker.
 ///
 /// Splitting a batch is not free even when every worker is already warm: each
@@ -150,7 +157,7 @@ impl PoolConfig {
                 .trim()
                 .parse::<usize>()
                 .unwrap_or(default_max)
-                .clamp(1, MAX_POOL_WORKERS),
+                .clamp(1, MAX_POOL_WORKERS_EXPLICIT),
             Err(_) => default_max,
         };
         Self {

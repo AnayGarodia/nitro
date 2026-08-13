@@ -125,11 +125,9 @@ impl Speculation {
         let mut watcher = match notify::recommended_watcher(
             move |result: Result<notify::Event, notify::Error>| {
                 if let Ok(event) = result {
-                    if event
-                        .paths
-                        .iter()
-                        .any(|p| !is_ignored_event_path(p.strip_prefix(&project_for_filter).unwrap_or(p)))
-                    {
+                    if event.paths.iter().any(|p| {
+                        !is_ignored_event_path(p.strip_prefix(&project_for_filter).unwrap_or(p))
+                    }) {
                         let _ = event_tx.send(());
                     }
                 }
@@ -192,11 +190,8 @@ impl Speculation {
             slots.insert(project.to_path_buf(), Slot::InFlight(done_rx));
         }
 
-        let response = crate::server::handle_run_for_speculation(
-            &project.to_string_lossy(),
-            state,
-        )
-        .await;
+        let response =
+            crate::server::handle_run_for_speculation(&project.to_string_lossy(), state).await;
 
         let mut slots = self.slots.lock().await;
         // Store errors too: serving the identical error the request would have
@@ -223,11 +218,7 @@ mod tests {
 
     fn fixture(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
-        fs::write(
-            dir.join("foo.py"),
-            "def add(a, b):\n    return a + b\n",
-        )
-        .unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
         fs::write(
             dir.join("test_foo.py"),
             "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
@@ -256,10 +247,8 @@ mod tests {
     /// byte-identically to a world without speculation.
     #[tokio::test]
     async fn a_speculative_result_is_claimed_once_and_only_by_the_exact_tree_it_ran_on() {
-        let dir = std::env::temp_dir().join(format!(
-            "nitrod-watch-claim-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-watch-claim-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fixture(&dir);
 
