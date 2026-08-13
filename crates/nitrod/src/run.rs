@@ -467,16 +467,25 @@ pub fn apply_run_result(
     // before any test's context is open and so belongs to every test covering that
     // file equally.
     //
-    // A file the worker reported nothing for gets its record erased rather than
-    // left alone, so a file that stops executing anything at import cannot keep a
-    // stale claim that it does.
+    // ONLY files this run actually measured. Iterating the whole scan and erasing
+    // every file the run did not import was a real under-selection bug: a selective
+    // run imports only what its own tests need, so it "reported nothing" for most
+    // of the tree, and wiping those records destroyed the only evidence that any of
+    // those files run code at import. One ordinary selective run was enough to
+    // bring the whole import-time hole back.
+    //
+    // A file this run did not import tells us NOTHING NEW about its import-time
+    // behavior, so its record is left exactly as it was. That is the opposite of
+    // the rule for per-test coverage (`record_covered_regions` below), and the
+    // difference is the point: erasing a per-test record forces that test to be
+    // re-verified, which is the safe direction, while erasing the import record
+    // removes the only thing that would have forced anything.
     if let Some(layout) = block_layout {
-        for file in layout.keys() {
-            let regions = worker_response
-                .import_coverage
-                .get(file)
-                .and_then(|lines| layout.get(file).and_then(|b| b.import_regions(lines)));
-            graph.record_import_regions(file, regions);
+        for (file, lines) in &worker_response.import_coverage {
+            graph.record_import_regions(
+                file,
+                layout.get(file).and_then(|b| b.import_regions(lines)),
+            );
         }
     }
 

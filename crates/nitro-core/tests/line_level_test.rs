@@ -83,7 +83,11 @@ const ALPHA_LINES: &[u32] = &[12, 13];
 const BETA_LINES: &[u32] = &[17];
 
 /// A graph in the state a real run leaves it in: coverage recorded for both
-/// tests against `BEFORE`, with the regions each depends on.
+/// tests against `BEFORE`, with the regions each depends on, plus the baseline
+/// import-region record a real cold run establishes for every file it measures.
+/// `BEFORE` calls nothing at module level (`CONST = 3` is a literal), so that
+/// record is genuinely empty -- not a stand-in, the real result `import_regions`
+/// returns for this source.
 fn graph_recorded_against(source: &str) -> DependencyGraph {
     let blocks = pyblocks::analyze(source.as_bytes()).expect("fixture must be scannable");
     let mut graph = DependencyGraph::new();
@@ -91,6 +95,7 @@ fn graph_recorded_against(source: &str) -> DependencyGraph {
         graph.record_coverage(test, &[FILE.to_string()]);
         graph.record_covered_regions(test, FILE, blocks.dependency_for(lines));
     }
+    graph.record_import_regions(FILE, blocks.import_regions(&[]));
     graph
 }
 
@@ -464,6 +469,11 @@ fn class_fixture(source: &str, covered_lines: &[u32]) -> DependencyGraph {
     let mut graph = DependencyGraph::new();
     graph.record_coverage(TEST, &[FILE.to_string()]);
     graph.record_covered_regions(TEST, FILE, blocks.dependency_for(covered_lines));
+    // Baseline import-region record a real cold run establishes for every file it
+    // measures. None of this helper's callers (class constants, Enum members,
+    // dataclass field defaults) call a function at class-body-execution time, so
+    // an empty record is the real result, not a convenient stand-in.
+    graph.record_import_regions(FILE, blocks.import_regions(&[]));
     graph
 }
 
@@ -740,4 +750,85 @@ fn import_regions_apply_to_every_test_covering_the_file() {
     let mut selected = selected_after(&graph, &edited);
     selected.sort();
     assert_eq!(selected, vec![TEST.to_string(), OTHER_TEST.to_string()]);
+}
+
+// F2 -- a regression against the F1 fix itself, not a new failure shape. The
+// recorder that feeds `record_import_regions` used to iterate every file in the
+// scan and pass `None` for any file the current run's worker response did not
+// mention -- which is every file a SELECTIVE run did not happen to import. Since
+// `record_import_regions(file, None)` erased whatever was already recorded, one
+// ordinary selective run against an unrelated file wiped `FILE`'s import-time
+// record and F1's own bug came back. The real trigger was never a change to
+// `FILE` -- it was a run that measured something else entirely.
+//
+// These two tests pin the fix directly against `record_import_regions`, the
+// exact function the bug lived in, rather than reconstructing the daemon's own
+// multi-run sequence: `None` must never erase an existing record, and "measured,
+// nothing" must be a real, storable state distinct from "never measured".
+
+/// The three-step reproduction from the F2 review, collapsed to what actually
+/// matters: does a `None` passed to `record_import_regions` for `FILE` erase a
+/// record that a PRIOR call already established for it. In the real daemon this
+/// `None` is what a selective run that did not import `FILE` produces; here it is
+/// injected directly so the test does not depend on reconstructing `run.rs`'s own
+/// scan/dispatch machinery to prove the graph-level contract.
+#[test]
+fn a_later_run_that_did_not_measure_the_file_does_not_erase_its_import_regions() {
+    let blocks = pyblocks::analyze(MODULE_LEVEL_CALL.as_bytes()).unwrap();
+    let mut graph = DependencyGraph::new();
+    graph.record_coverage(TEST, &[FILE.to_string()]);
+    graph.record_covered_regions(TEST, FILE, blocks.dependency_for(&[9]));
+    graph.record_import_regions(FILE, blocks.import_regions(&[1, 2, 5, 8]));
+
+    // Simulates a later, selective run that dispatched tests covering some other
+    // file and never imported `FILE` at all -- exactly what run.rs must no longer
+    // translate into `record_import_regions(FILE, None)`.
+    graph.record_import_regions(FILE, None);
+
+    let edited = MODULE_LEVEL_CALL.replace("    return 3", "    return 4");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a file's import-time record must survive a later run that did not \
+         remeasure it -- erasing it here is what let helper()'s body become \
+         invisible again after the very first selective run"
+    );
+}
+
+/// The other half of the same fix: a file that genuinely has NOTHING import-
+/// executed must be recordable as such, distinct from a file nitro has simply
+/// never measured. Collapsing the two states is what made the naive fix ("`None`
+/// means uncertain") also treat every never-yet-measured file as import-intact --
+/// the opposite of the safety invariant -- because an empty result had nowhere to
+/// be stored except as an absent entry, indistinguishable from "unknown".
+#[test]
+fn a_file_measured_with_nothing_import_executed_is_distinct_from_a_file_never_measured() {
+    let source = "def read():\n    return 1\n";
+    let blocks = pyblocks::analyze(source.as_bytes()).unwrap();
+
+    // Measured: coverage saw the import-time context run, and nothing in it
+    // touched a definition block. `import_regions(&[])` is exactly what a real
+    // worker reports for a file whose collection imported it but executed no
+    // import-time-attributable code.
+    let mut measured = DependencyGraph::new();
+    measured.record_coverage(TEST, &[FILE.to_string()]);
+    measured.record_covered_regions(TEST, FILE, blocks.dependency_for(&[2]));
+    measured.record_import_regions(FILE, blocks.import_regions(&[]));
+    assert!(
+        selected_after(&measured, source).is_empty(),
+        "a file positively measured as import-clean must not force every \
+         unrelated run back to whole-file selection"
+    );
+
+    // Never measured: the same graph, minus the one call above. No run has ever
+    // reported import coverage for `FILE` at all.
+    let mut unmeasured = DependencyGraph::new();
+    unmeasured.record_coverage(TEST, &[FILE.to_string()]);
+    unmeasured.record_covered_regions(TEST, FILE, blocks.dependency_for(&[2]));
+    assert_eq!(
+        selected_after(&unmeasured, source),
+        vec![TEST.to_string()],
+        "a file nitro has never measured for import-time behavior must resolve \
+         toward running its tests, not toward assuming it is import-clean"
+    );
 }

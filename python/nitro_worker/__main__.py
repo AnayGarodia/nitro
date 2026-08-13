@@ -108,14 +108,20 @@ class _CoverageCollectorPlugin:
         Starting here rather than in `__init__` keeps the nesting requirement in
         `pytest_runtestloop`'s docstring intact. coverage.py keeps one global stack
         of collectors and `stop()` asserts the instance being stopped is on top, so
-        nitro's has to be strictly inside any other. `pytest_sessionstart` runs
-        after every `pytest_configure`, which is where pytest-cov starts its own,
-        so nitro's still opens later and closes earlier. Verified against the real
-        pytest-cov coexistence test.
+        nitro's has to be strictly inside any other. pytest-cov (7.1.0) normally
+        starts its own collector earlier still, from `CovPlugin.__init__` via
+        `pytest_load_initial_conftests`, so nitro's plain hook here still lands
+        inside it. Under xdist, pytest-cov instead starts from its own
+        `pytest_sessionstart`, the same hook nitro uses here, with no defined
+        ordering between two plain hooks on the same name -- verified live that
+        nitro still lands on top in that case too, but that's incidental, not
+        guaranteed by the hook choice. Verified against the real pytest-cov
+        coexistence test.
 
         Not a hookwrapper and not `trylast`: this only needs to happen before
         collection, and a plain hook that starts an idempotent, already-guarded
-        tracer has no ordering requirement of its own.
+        tracer has no ordering requirement of its own against hooks that aren't
+        also targeting `pytest_sessionstart`.
         """
         self._ensure_coverage_started()
 

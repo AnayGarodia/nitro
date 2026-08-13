@@ -1253,6 +1253,55 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     assert "alpha.py" not in beta_cov
 
 
+def test_worker_reports_import_time_code_in_import_coverage(tmp_path: Path):
+    """Pins the `pytest_sessionstart` fix: tracing must start before collection,
+    so a function CALLED from module-level code (not just the module-level
+    statement itself) is measured and reported back under `import_coverage`,
+    keyed by file, even though no test's coverage context was ever open while
+    it ran. Before that fix, tracing only started at `pytest_runtestloop` --
+    after collection -- so this line was never recorded anywhere at all, and
+    `import_coverage` for this file would come back without it (or absent
+    entirely).
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "helper.py").write_text(
+        textwrap.dedent(
+            """
+            def compute():
+                return 1 + 1
+
+            RESULT = compute()  # runs at import/collection time, in no test's context
+            """
+        )
+    )
+    (project / "test_uses_helper.py").write_text(
+        textwrap.dedent(
+            """
+            from helper import RESULT
+
+            def test_result():
+                assert RESULT == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is True
+    import_coverage = response["import_coverage"]
+    assert "helper.py" in import_coverage, (
+        f"helper.py's import-time execution was not recorded at all: {import_coverage}"
+    )
+    # Line 2 is `return 1 + 1`, inside `compute()` -- only reachable if tracing
+    # was active before collection ran `RESULT = compute()`.
+    assert 2 in import_coverage["helper.py"], (
+        f"compute()'s body must be measured as import-time-executed: {import_coverage}"
+    )
+
+
 def test_worker_attributes_a_shared_helper_to_every_test_that_uses_it(tmp_path: Path):
     """Two tests that both call the SAME helper must BOTH report the helper's file.
 

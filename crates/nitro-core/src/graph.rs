@@ -257,19 +257,24 @@ impl DependencyGraph {
     /// Records which regions of `file` ran at import time, replacing whatever was
     /// recorded for it before. Applies to every test covering the file.
     ///
-    /// `None` -- the file has no usable block structure, or its import lines could
-    /// not be resolved against it -- ERASES any previous entry, for the same reason
-    /// `record_covered_regions` does: a stale record describing content nitro can no
-    /// longer verify is exactly what could declare a test unaffected by a change it
-    /// really does see.
+    /// `Some(regions)` -- including an EMPTY vec -- means this run actually measured
+    /// `file`'s import-time behavior and found exactly `regions` (possibly none) of
+    /// it executed. That is positive evidence and is stored as-is: an empty vec is a
+    /// real "measured, nothing to see" record, distinct from having no record at
+    /// all, and `import_intact`'s absence check (`graph.rs`) relies on that
+    /// distinction to treat a genuinely-measured-empty file as satisfied while still
+    /// treating a never-measured file as uncertain.
+    ///
+    /// `None` means this run did NOT measure `file` at all -- not imported this time,
+    /// or its import lines could not be resolved against the scan -- and leaves any
+    /// existing record untouched. Unlike `record_covered_regions`, `None` here must
+    /// never erase: a selective run only measures what its own tests import, so
+    /// erasing on every file it didn't touch would silently destroy the only
+    /// evidence recorded for the rest of the tree, reopening the exact hole this
+    /// mechanism exists to close.
     pub fn record_import_regions(&mut self, file: &str, regions: Option<Vec<String>>) {
-        match regions {
-            Some(regions) if !regions.is_empty() => {
-                self.file_import_regions.insert(file.to_string(), regions);
-            }
-            _ => {
-                self.file_import_regions.remove(file);
-            }
+        if let Some(regions) = regions {
+            self.file_import_regions.insert(file.to_string(), regions);
         }
     }
 
@@ -476,10 +481,18 @@ impl DependencyGraph {
             // are checked once here rather than per test. If any of them is gone,
             // no test covering the file can be skipped: import-time code runs for
             // all of them.
+            // ABSENCE MEANS UNCERTAIN, NOT "NOTHING TO SEE HERE". No record for a
+            // file means nitro has never measured what that file runs at import --
+            // which is not evidence that it runs nothing, and reading it that way
+            // is what let one selective run silently reinstate the import-time
+            // hole. A file that genuinely has no import-executed definitions gets
+            // an explicit EMPTY record from the run that measured it, and an empty
+            // record is vacuously satisfied. So "measured, nothing" and "never
+            // measured" are now different states, and only the first can let a test
+            // be skipped.
             let import_intact = match (present, self.file_import_regions.get(file)) {
                 (Some(present), Some(regions)) => regions.iter().all(|r| present.contains(r)),
-                (_, None) => true, // nothing import-executed to worry about
-                (None, Some(_)) => false,
+                _ => false,
             };
             for test in tests {
                 let unaffected = import_intact
