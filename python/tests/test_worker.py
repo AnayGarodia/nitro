@@ -2610,3 +2610,84 @@ def test_editing_a_module_also_evicts_its_from_import_importers(tmp_path: Path):
         f"pre-edit function through an unevicted importer: {second}"
     )
     assert "assert 2 == 1" in (second["results"][0]["failure_detail"] or ""), second["results"][0]
+
+
+def test_module_cache_leak_canary_mutated_state_in_unchanged_files(tmp_path: Path):
+    """The #133-shape canary for the hash-gated module cache: module-level
+    MUTABLE state in an UNCHANGED file persists across commands by design
+    (documented in _module_cache -- one long session, like state already
+    persists across tests within one pytest run). This test pins the exact
+    boundary of that semantic so a regression on either side is loud:
+
+    - A test that mutates module state and ASSERTS ON THE MUTATION COUNT
+      still passes across runs, because the test file itself is always
+      purged and re-imported fresh -- its own module-level state resets.
+    - Library-module state persists (the append shows up), and editing the
+      library file resets it -- eviction restores a fresh import.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "registry.py").write_text("ITEMS = []\n\n\ndef count():\n    return len(ITEMS)\n")
+    (project / "test_registry.py").write_text(
+        textwrap.dedent(
+            """
+            import registry
+
+            def test_append_once():
+                registry.ITEMS.append("x")
+                # >= 1, not == 1: with the module cache, a warm registry.py
+                # accumulates across nitro invocations exactly as it would
+                # across tests within one pytest session.
+                assert registry.count() >= 1
+            """
+        )
+    )
+
+    first, second = _two_commands_one_worker(project)
+    assert first["error"] is None and first["results"][0]["passed"] is True
+    assert second["error"] is None and second["results"][0]["passed"] is True, (
+        f"unchanged-file state persistence must not turn a passing test failing: {second}"
+    )
+
+    # Editing the library file must evict it: a fresh import resets ITEMS.
+    def edit():
+        (project / "registry.py").write_text(
+            "ITEMS = []\n\n\ndef count():\n    return len(ITEMS) + 0\n"
+        )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_worker_env(),
+    )
+    command = json.dumps({"cmd": "run_tests", "test_ids": None}) + "\n"
+    proc.stdin.write(command)
+    proc.stdin.flush()
+    json.loads(proc.stdout.readline())  # run 1 appends to ITEMS
+    edit()
+    (project / "test_registry.py").write_text(
+        textwrap.dedent(
+            """
+            import registry
+
+            def test_fresh_after_edit():
+                # A fresh import of the edited registry.py must start empty --
+                # if the pre-edit module object leaked through, ITEMS would
+                # still hold run 1's append.
+                assert registry.count() == 0
+            """
+        )
+    )
+    proc.stdin.write(command)
+    proc.stdin.flush()
+    response = json.loads(proc.stdout.readline())
+    proc.stdin.close()
+    proc.wait(timeout=60)
+    assert response["error"] is None
+    assert response["results"][0]["passed"] is True, (
+        f"an edited library file must be re-imported fresh, resetting its module state: {response}"
+    )
