@@ -1548,3 +1548,268 @@ def test_worker_reports_whether_each_test_actually_executed(tmp_path: Path):
             f"a test that never ran its body must not be reported as having executed, or nitro's "
             f"result cache would treat a skip as a confirmed pass: {result}"
         )
+
+
+def _find_pyc_files(root: Path):
+    return [p for p in root.rglob("*.pyc")]
+
+
+def test_worker_writes_bytecode_cache_under_dot_nitro_not_the_target_tree(tmp_path: Path):
+    """The whole point of `sys.pycache_prefix` pointing at `.nitro/pycache`: this
+    worker's own bytecode caching must never write a `__pycache__` into the target
+    project's own working tree (a repo nitro doesn't own), and nitro's cache must land
+    somewhere the target project can trivially keep out of its own commits.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    assert response["results"][0]["passed"] is True
+
+    assert not list(project.rglob("__pycache__")), (
+        "this worker must never write a __pycache__ directory into the target "
+        "project's own tree"
+    )
+
+    pycache_dir = project / ".nitro" / "pycache"
+    assert pycache_dir.is_dir(), "expected nitro's own bytecode cache directory to exist"
+    assert (pycache_dir / ".gitignore").read_text() == "*\n", (
+        "the cache directory must self-gitignore so it can never be accidentally "
+        "committed by the target project"
+    )
+
+    pyc_files = _find_pyc_files(pycache_dir)
+    assert any(p.name.startswith("foo.") for p in pyc_files), (
+        f"expected a cached bytecode file for foo.py (a plain source module) under "
+        f".nitro/pycache: found {pyc_files}"
+    )
+    # test_foo.py goes through pytest's own assertion-rewrite hook, not plain
+    # SourceFileLoader, and that hook is never turned on (sys.dont_write_bytecode
+    # stays True) -- so it must NOT show up in nitro's own hash-based cache.
+    assert not any(p.name.startswith("test_foo.") for p in pyc_files), (
+        f"test files go through pytest's own assertion-rewrite cache, not this "
+        f"worker's CHECKED_HASH cache, and that cache must stay off: found {pyc_files}"
+    )
+
+
+def test_worker_reuses_cached_bytecode_across_invocations_with_no_source_changes(tmp_path: Path):
+    """Not just "still correct" -- actually reused. A second `run_tests` command sent
+    to the same persistent worker, with nothing edited in between, must leave the
+    cached bytecode file's inode and mtime untouched, proving the second invocation
+    took the validate-and-reuse fast path rather than rewriting the cache.
+
+    Comparing the file's CONTENT (bytes) instead would not prove this: recompiling
+    unchanged source deterministically produces byte-identical bytecode, so an
+    implementation that recompiles on every single invocation regardless of staleness
+    would pass a bytes-equality check too, without actually reusing anything. Inode and
+    mtime, by contrast, only stay put if the file was never rewritten at all --
+    `importlib`'s own cache write path (`_write_atomic`) writes to a temp file and
+    `os.replace()`s it into place, which always produces a NEW inode, so any rewrite,
+    even one that happens to produce identical bytes, is observable here.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=_worker_env(),
+    )
+    try:
+        def send(command):
+            proc.stdin.write(json.dumps(command) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, "expected exactly one JSON line back from the worker"
+            return json.loads(line)
+
+        r1 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_add"]})
+        assert r1["results"][0]["passed"] is True
+
+        pyc_files = _find_pyc_files(project / ".nitro" / "pycache")
+        foo_pyc = next(p for p in pyc_files if p.name.startswith("foo."))
+        stat_after_first_run = foo_pyc.stat()
+
+        r2 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_add"]})
+        assert r2["results"][0]["passed"] is True
+
+        stat_after_second_run = foo_pyc.stat()
+        assert stat_after_second_run.st_ino == stat_after_first_run.st_ino, (
+            "the cached bytecode file was replaced (new inode) even though foo.py's "
+            "source did not change -- it should have been reused, not rewritten"
+        )
+        assert stat_after_second_run.st_mtime_ns == stat_after_first_run.st_mtime_ns, (
+            "the cached bytecode file's mtime changed even though foo.py's source did "
+            "not -- it should have been reused, not rewritten"
+        )
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+
+def test_worker_bytecode_cache_recompiles_after_a_same_second_edit(tmp_path: Path):
+    """The single most important test in this feature: the exact bug the surrounding
+    code (`sys.dont_write_bytecode`'s docstring, `_pyc_is_fresh`) is written to avoid.
+
+    CPython's default .pyc validation truncates the source mtime to whole seconds. Two
+    edits landing in the same wall-clock second -- pinned here explicitly with
+    `os.utime`, rather than hoping for a race, so this test is not flaky -- produce an
+    identical truncated-mtime (and, since both file bodies are the same length here,
+    identical size) cache key under TIMESTAMP-mode validation, which would fool a
+    naive bytecode cache into serving the pre-edit code. This asserts the NEW content's
+    behavior is what actually executes, proving the cache is keyed on source content
+    (via CHECKED_HASH), not on mtime/size.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    foo = project / "foo.py"
+    foo.write_text("def val():\n    return 1\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import val
+
+            def test_val():
+                assert val() == 1
+            """
+        )
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=_worker_env(),
+    )
+    try:
+        def send(command):
+            proc.stdin.write(json.dumps(command) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, "expected exactly one JSON line back from the worker"
+            return json.loads(line)
+
+        r1 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_val"]})
+        assert r1["results"][0]["passed"] is True
+
+        mtime_before_edit = foo.stat().st_mtime
+
+        # Same length body -- "1" vs "2" -- so size is identical too, and the mtime is
+        # pinned to the exact same value the pre-edit file had. Under TIMESTAMP-mode
+        # validation this is indistinguishable from "unchanged".
+        foo.write_text("def val():\n    return 2\n")
+        os.utime(foo, (mtime_before_edit, mtime_before_edit))
+        assert foo.stat().st_mtime == mtime_before_edit
+        assert foo.stat().st_size == len("def val():\n    return 1\n")
+
+        r2 = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_val"]})
+        assert r2["results"][0]["passed"] is False, (
+            "worker served stale (pre-edit) bytecode after a same-second, same-size "
+            "edit -- the exact mtime-collision bug this cache must be immune to"
+        )
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+
+def test_worker_precompile_helper_never_trusts_a_same_second_mtime_collision(tmp_path: Path):
+    """Unit-level companion to the end-to-end test above, exercising
+    `_pyc_is_fresh`/`_precompile_if_stale` directly rather than through a whole worker
+    subprocess -- pins down the exact mechanism, not just the observable end result.
+
+    Runs `_precompile_if_stale`/`_pyc_is_fresh` in a SEPARATE subprocess rather than
+    importing `nitro_worker.__main__` into this test process directly: that module
+    globally monkeypatches `importlib.machinery.SourceFileLoader.get_code` and derives
+    `sys.pycache_prefix` from `os.getcwd()` as a side effect of being imported at all
+    (see the top of `__main__.py`) -- importing it here, in the same process running
+    the rest of this test suite, would leak both of those into every other test that
+    runs afterward in this session.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    mod = project / "modx.py"
+    pinned_mtime = 1_700_000_000
+    mod.write_text("def val():\n    return 1\n")
+    os.utime(mod, (pinned_mtime, pinned_mtime))
+
+    script = textwrap.dedent(
+        """
+        import importlib.util, marshal, os, sys
+        from nitro_worker import __main__ as worker_main
+
+        mod = sys.argv[1]
+        cache_path = importlib.util.cache_from_source(mod)
+
+        worker_main._precompile_if_stale(mod)
+        assert os.path.exists(cache_path)
+        assert worker_main._pyc_is_fresh(mod, cache_path)
+
+        with open(mod, "w") as f:
+            f.write("def val():\\n    return 2\\n")
+        os.utime(mod, ({pinned_mtime}, {pinned_mtime}))
+        assert int(os.stat(mod).st_mtime) == {pinned_mtime}
+
+        assert not worker_main._pyc_is_fresh(mod, cache_path), (
+            "a same-second, content-changed edit must never be reported as fresh"
+        )
+
+        worker_main._precompile_if_stale(mod)
+        assert worker_main._pyc_is_fresh(mod, cache_path)
+
+        # And the recompiled cache actually reflects the NEW content when executed --
+        # marshal.load here is safe: `cache_path` is a .pyc this SAME process just
+        # wrote a few lines above via `_precompile_if_stale` -> `py_compile.compile`,
+        # in a throwaway pytest tmp_path directory, not data from any untrusted
+        # source. This is exactly what `importlib` itself does internally to load any
+        # .pyc.
+        namespace = {{}}
+        with open(cache_path, "rb") as f:
+            f.read(16)  # skip the pyc header (magic + flags + hash)
+            code = marshal.load(f)
+        exec(code, namespace)
+        assert namespace["val"]() == 2
+        print("OK")
+        """.format(pinned_mtime=pinned_mtime)
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(mod)],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        env=_worker_env(),
+        timeout=30,
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, (
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )

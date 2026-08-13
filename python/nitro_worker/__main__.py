@@ -1,7 +1,9 @@
 import importlib
+import importlib.machinery
+import importlib.util
 import json
 import os
-import shutil
+import py_compile
 import sys
 import warnings
 
@@ -16,10 +18,196 @@ from coverage.exceptions import CoverageWarning
 # key even though the file's *content* changed, so the loader would silently hand
 # back stale, pre-edit bytecode. Confirmed empirically: writing "return 1" then
 # "return 2" to the same file within one second produced two different high-precision
-# os.stat() mtimes but the same truncated-to-seconds pyc-header mtime. Disabling
-# bytecode writing means every import in this process compiles straight from the
-# live source text on disk instead of trusting a cache that can be wrong.
+# os.stat() mtimes but the same truncated-to-seconds pyc-header mtime.
+#
+# `sys.dont_write_bytecode = True` stays on, unconditionally, for exactly the reason
+# above -- but it now protects only ONE remaining consumer of mtime-based caching, not
+# all of them. pytest's own assertion-rewrite machinery
+# (`_pytest.assertion.rewrite.AssertionRewritingHook`, which is what actually compiles
+# every TEST file and every `conftest.py` -- never plain `importlib`/
+# `SourceFileLoader`) maintains its own, separate .pyc cache with its own hand-rolled
+# validity check (`_read_pyc`/`_write_pyc` in that module), and that check is
+# hard-coded to timestamp+size only: it rejects any pyc whose header flags aren't
+# exactly `b"\x00\x00\x00\x00"`, i.e. it doesn't understand -- and actively refuses --
+# a hash-based pyc at all. Confirmed by reading `_pytest/assertion/rewrite.py` in a
+# real pytest>=7 install: `_read_pyc` logs that as "invalid pyc (unsupported flags)"
+# and discards it. There is no way to make THAT cache safe against the same-second-edit
+# collision short of not using it, and `write = not sys.dont_write_bytecode` in
+# `AssertionRewritingHook.exec_module` is precisely pytest's own on/off switch for it.
+# Leaving this flag on keeps test files and conftest.py exactly as safe -- and exactly
+# as uncached, recompiled from source on every import -- as they were before this
+# change.
+#
+# What follows adds hash-based caching for the OTHER, usually much larger category
+# this flag also used to block entirely: every module loaded through plain
+# `SourceFileLoader` -- ordinary project source modules (application/library code the
+# tests import) AND their own dependencies (pytz, dateutil, pytest's own plugins,
+# ...) -- none of which ever touch pytest's rewrite hook at all. See
+# `_patched_source_get_code`'s docstring below for why this deliberately isn't scoped
+# to project files only.
+# `sys.dont_write_bytecode` only gates the NATIVE write-on-cache-miss path inside
+# `SourceFileLoader.get_code` -- it does NOT gate `py_compile.compile()` (an explicit,
+# direct write) and does NOT gate reading back an already-valid pyc. Confirmed
+# empirically: with `dont_write_bytecode = True` left on, `py_compile.compile()`
+# still writes a pyc to disk, and a subsequent plain `import` of that module still
+# finds and reuses it -- pyc mtime provably unchanged across the import, proof it was
+# read rather than rewritten -- right up until the source content actually changes,
+# at which point the reused pyc's own stored hash stops matching and it's
+# transparently recompiled instead of silently trusted.
 sys.dont_write_bytecode = True
+
+# Route every pyc this process writes -- the explicit CHECKED_HASH writes below, and
+# also the *location* pytest's own (mtime-based, still switched off by the flag above)
+# rewrite cache would use if it were ever turned on -- to nitro's own state directory
+# instead of the target project's tree. `.nitro/` is already the established
+# convention for nitro's own per-project state (see `.nitro/graph.json`); putting the
+# bytecode cache next to it keeps this worker from ever writing a `__pycache__` into a
+# repo nitro doesn't own, and -- since `.nitro` is already hardcoded into nitro-core's
+# `NEVER_SCANNED_COMPONENTS` on the Rust side -- means this cache can never be
+# mistaken for a changed project file by the diff scanner, even in a project that
+# hasn't gitignored `.nitro/` itself. Being nested under the TARGET project's own
+# `.nitro/` (rather than some shared global cache) also makes this automatically safe
+# across the different projects this worker binary serves over its lifetime: two
+# projects can never collide on a cache key because they are never in the same
+# directory tree.
+#
+# `os.getcwd()` here, at module import time rather than per-call, is deliberate and
+# matches the existing assumption throughout this file (see `_purge_project_modules`,
+# `_relativize`): this worker is spawned with its cwd already set to the target
+# project's root -- confirmed by every test in this suite, which pass `cwd=project` to
+# `Popen` -- and that cwd never changes for the life of the process, so it is safe to
+# capture once, this early, before any project module has ever been imported.
+_PROJECT_ROOT = os.getcwd()
+_PYCACHE_DIR = os.path.join(_PROJECT_ROOT, ".nitro", "pycache")
+sys.pycache_prefix = _PYCACHE_DIR
+
+
+def _pyc_is_fresh(source_path, cache_path):
+    """True only if `cache_path` is a CHECKED_HASH pyc whose stored source hash
+    matches `source_path`'s CURRENT on-disk content -- never trusts mtime or size.
+
+    Reading is cheap (open two files, hash one), which is the whole point: it lets
+    `_precompile_if_stale` skip the far more expensive `py_compile.compile()` call for
+    every file that hasn't actually changed, while still reading the ACTUAL bytes on
+    disk every single time -- so a same-second edit (identical truncated mtime,
+    identical size, different content) is caught exactly as intended, unlike the
+    default TIMESTAMP-mode check this whole file exists to avoid.
+
+    Any doubt at all -- missing file, truncated header, wrong magic number (e.g. a pyc
+    from a different Python version or a corrupt write), not hash-based, or hash-based
+    but not CHECKED (i.e. UNCHECKED_HASH, which this worker never writes but a foreign
+    tool theoretically could leave behind) -- returns False. That only ever costs one
+    redundant recompile; it never risks treating something as fresh that might not be.
+    """
+    try:
+        with open(source_path, "rb") as f:
+            source_bytes = f.read()
+        with open(cache_path, "rb") as f:
+            header = f.read(16)
+    except OSError:
+        return False
+    if len(header) < 16 or header[:4] != importlib.util.MAGIC_NUMBER:
+        return False
+    flags = int.from_bytes(header[4:8], "little")
+    hash_based = flags & 0b1 != 0
+    checked = flags & 0b10 != 0
+    if not (hash_based and checked):
+        return False
+    return header[8:16] == importlib.util.source_hash(source_bytes)
+
+
+def _precompile_if_stale(source_path):
+    """Ensure `source_path` has a CHECKED_HASH pyc that matches its CURRENT content,
+    (re)compiling one if the existing cache -- if any -- doesn't verifiably match.
+
+    Called from `_patched_source_get_code` below, immediately before the real
+    `SourceFileLoader.get_code` runs for a project source file, so that by the time
+    that original, un-reimplemented method looks for a cached pyc, one that is either
+    already known-fresh or has just been freshly (re)written is waiting for it, and it
+    takes its own fast validate-and-reuse path instead of a full AST compile.
+
+    `py_compile.compile(..., doraise=False)` degrades safely on a genuine SyntaxError
+    in the target's own file: it prints a warning and writes nothing, rather than
+    raising -- so a broken file simply falls through with no cache, and the ORIGINAL
+    `get_code` call right after this one hits that exact same SyntaxError and raises it
+    exactly as it would have without this function existing at all (see
+    `test_worker_reports_error_when_collection_fails_entirely`). Any other failure here
+    (e.g. the file being deleted out from under this call by a concurrent edit) is
+    swallowed for the same reason: this whole function is a best-effort SPEED
+    optimization layered in front of behavior that is already correct on its own, so a
+    failure in it must never be allowed to break -- or even change the error message
+    of -- a run that would otherwise have worked.
+    """
+    try:
+        cache_path = importlib.util.cache_from_source(source_path)
+        if _pyc_is_fresh(source_path, cache_path):
+            return
+        py_compile.compile(
+            source_path,
+            cfile=cache_path,
+            doraise=False,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+    except Exception:
+        pass
+
+
+_ORIGINAL_SOURCE_GET_CODE = importlib.machinery.SourceFileLoader.get_code
+
+
+def _patched_source_get_code(self, fullname):
+    """Seed a fresh CHECKED_HASH pyc before delegating to the real
+    `SourceFileLoader.get_code`, which then transparently validates and reuses it (or,
+    on a genuine hash mismatch, recompiles) using its own unmodified logic -- this
+    patch never re-implements that validation itself, only ensures a hash-based cache
+    exists for it to find.
+
+    Deliberately NOT scoped to files under `_PROJECT_ROOT`, even though the ONLY files
+    `_purge_project_modules` ever needs recompiled-from-fresh-content are project
+    files: `sys.pycache_prefix` (set above) redirects pyc lookups for EVERY import in
+    this process, project file or not, away from wherever that dependency's own
+    `__pycache__` would normally be -- including a third-party package's already-warm,
+    pip-install-time-populated cache. With `sys.dont_write_bytecode` left on and this
+    patch scoped only to project files, every dependency the target's test suite
+    imports (pytz, dateutil, pytest's own plugins, ...) would silently lose the free
+    caching it already had before this change, and pay a full recompile on every
+    single worker process for the rest of this worker's life -- confirmed
+    empirically: importing three real third-party packages with `sys.pycache_prefix`
+    set to an empty directory and `dont_write_bytecode = True` took ~7.4s against
+    ~1.7s for the same import with neither set, on this machine. Handling every file
+    `SourceFileLoader` loads, not just project ones, restores that caching (and, since
+    it is now hash-verified rather than trusted from a pre-existing timestamp-based
+    pyc, makes it MORE robust than what dependencies had before) at the cost of a
+    one-time-per-project seed pass the first time each dependency is imported by any
+    worker process for that project -- amortized across every later worker process
+    this daemon spawns for the same project, since `.nitro/pycache` persists on disk
+    across process restarts, not just within one process's lifetime.
+
+    This function only ever decides whether to WRITE a candidate cache; deciding
+    whether to TRUST what ends up on disk is left entirely to the untouched original
+    `get_code` immediately after. So even if `_precompile_if_stale` had a bug and
+    wrongly believed some file's cache was fresh, `get_code`'s own logic still
+    independently reads the pyc header, recomputes the source hash from the CURRENT
+    file content, and compares -- that comparison is what CHECKED_HASH means -- and it
+    only ever executes bytecode that passed it. Confirmed empirically, both directions:
+    a file precompiled once and then edited with its mtime pinned to the exact same
+    truncated-second value as before the edit is correctly detected as changed and
+    recompiled through this patch; and, separately, even with this patch never running
+    a second time at all for that file, plain `import` alone still detects that same
+    same-second edit and serves the new content -- because a pyc seeded as CHECKED_HASH
+    once stays CHECKED_HASH (and therefore hash-verified) on every subsequent write and
+    load from then on, not just the first. That guarantee has nothing to do with which
+    file it is, which is exactly why widening this patch beyond the project root has
+    no correctness cost: CHECKED_HASH is hash-verified on every load regardless of
+    whose file it is.
+    """
+    path = getattr(self, "path", None)
+    if path and path.endswith(".py"):
+        _precompile_if_stale(path)
+    return _ORIGINAL_SOURCE_GET_CODE(self, fullname)
+
+
+importlib.machinery.SourceFileLoader.get_code = _patched_source_get_code
 
 
 class _CoverageCollectorPlugin:
@@ -837,23 +1025,46 @@ def _run_tests(test_ids):
     return {"results": plugin.results, "coverage": plugin.coverage_by_test, "error": error, "missing_test_ids": []}
 
 
-def _clear_stale_bytecode_cache():
-    """Remove any __pycache__ directories already on disk under the project directory
-    before this worker starts running tests. `sys.dont_write_bytecode` (set above)
-    stops *this* process from writing new .pyc files, but it doesn't stop it from
-    reading ones that already existed on disk -- e.g. left over from the agent's own
-    earlier manual `pytest` run -- which could carry the same same-second-mtime
-    staleness risk described above.
+def _ensure_pycache_dir():
+    """Create nitro's own bytecode-cache directory, and self-gitignore it, before this
+    worker starts handling commands.
+
+    Not required for `py_compile.compile()` to succeed -- it already creates whatever
+    nested subdirectories a specific `cfile` path needs on its own. This exists so the
+    `.gitignore` below can be written unconditionally on every worker startup, keeping
+    this cache out of the target project's own commits even if the project's own
+    top-level `.gitignore` doesn't mention `.nitro/`. (nitro-core's Rust side already
+    keeps `.nitro/` out of ITS OWN diff scan regardless of the project's `.gitignore`
+    -- see `NEVER_SCANNED_COMPONENTS` -- but that doesn't stop a plain `git add -A` in
+    the target repo from picking up real files sitting there.)
+
+    Failure here (e.g. a read-only project checkout) is swallowed rather than raised:
+    it only means the cache never gets populated for this run, which just forgoes the
+    speed win for that run -- `_precompile_if_stale`'s own `py_compile.compile()` call
+    would hit the same `OSError` and is already guarded the same way, so a run can
+    proceed correctly without this ever having succeeded.
+
+    This worker no longer needs to clear stale `__pycache__` directories out of the
+    target project's own tree the way an earlier version of this function did: with
+    `sys.pycache_prefix` set above, nothing this worker does -- nor pytest's own
+    assertion-rewrite cache, which also reads `sys.pycache_prefix` (see
+    `_pytest.assertion.rewrite.get_cache_dir`) -- ever looks at a local `__pycache__`
+    again, regardless of what is sitting in one from some earlier, unrelated tool run.
+    Deleting those directories was itself a way of touching the target project's own
+    working tree that this worker no longer has any functional need to do.
     """
-    cwd = os.getcwd()
-    for root, dirs, _files in os.walk(cwd):
-        if "__pycache__" in dirs:
-            shutil.rmtree(os.path.join(root, "__pycache__"), ignore_errors=True)
-            dirs.remove("__pycache__")
+    try:
+        os.makedirs(_PYCACHE_DIR, exist_ok=True)
+        gitignore_path = os.path.join(_PYCACHE_DIR, ".gitignore")
+        if not os.path.exists(gitignore_path):
+            with open(gitignore_path, "w") as f:
+                f.write("*\n")
+    except OSError:
+        pass
 
 
 def main():
-    _clear_stale_bytecode_cache()
+    _ensure_pycache_dir()
     for line in sys.stdin:
         line = line.strip()
         if not line:
