@@ -3889,3 +3889,113 @@ mod failure_attribution_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod vitest_worker_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    /// The vitest worker end to end through the real daemon path: fallback
+    /// baseline, precise selection on a one-module edit, a real failure
+    /// detected on the WARM instance (the stale-transform trap -- see the
+    /// worker's `invalidateTransformCaches`), attribution naming the edited
+    /// file, and recovery.
+    ///
+    /// Ignored by default: it needs node on PATH and an `npm install` of
+    /// vitest into the fixture (network, or a warm npm cache). Run with
+    /// `cargo test -p nitrod vitest_worker -- --ignored` where that holds.
+    #[tokio::test]
+    #[ignore = "needs node + npm-installable vitest; run with -- --ignored"]
+    async fn the_vitest_worker_selects_precisely_and_detects_a_warm_break() {
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-vitest-worker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{ "name": "fixture", "private": true, "type": "module", "devDependencies": { "vitest": "^4.1.10" } }"#,
+        )
+        .unwrap();
+        let good = "export function add(a, b) {\n  return a + b;\n}\n";
+        fs::write(dir.join("src/math.js"), good).unwrap();
+        fs::write(
+            dir.join("src/util.js"),
+            "export function shout(s) {\n  return s.toUpperCase();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("math.test.js"),
+            "import { expect, test } from \"vitest\";\nimport { add } from \"./src/math.js\";\n\ntest(\"adds\", () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("util.test.js"),
+            "import { expect, test } from \"vitest\";\nimport { shout } from \"./src/util.js\";\n\ntest(\"shouts\", () => {\n  expect(shout(\"hi\")).toBe(\"HI\");\n});\n",
+        )
+        .unwrap();
+        fs::write(dir.join(".gitignore"), "node_modules/\n").unwrap();
+        let npm = std::process::Command::new("npm")
+            .args([
+                "install",
+                "--prefer-offline",
+                "--no-audit",
+                "--no-fund",
+                "--silent",
+            ])
+            .current_dir(&dir)
+            .status()
+            .expect("npm should run");
+        assert!(npm.success(), "npm install must succeed");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+        }
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(120);
+        let run = |state: ProjectState| {
+            let path = dir.to_string_lossy().to_string();
+            async move { handle_run_with_timeout(&path, None, state, timeout).await }
+        };
+        let expect_summary = |response: ClientResponse, label: &str| match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("{label} errored: {message}"),
+        };
+
+        let first = expect_summary(run(state.clone()).await, "baseline");
+        assert_eq!(first.passed, 2, "{first:?}");
+
+        // One module's body edited: exactly its test file selected, and the
+        // warm vitest instance must see the NEW content (the false negative
+        // this test exists to keep dead was a pass reported here).
+        fs::write(dir.join("src/math.js"), good.replace("a + b", "a + b + 1")).unwrap();
+        let second = expect_summary(run(state.clone()).await, "break");
+        assert_eq!(
+            second.selected, 1,
+            "only the edited module's test file: {second:?}"
+        );
+        assert_eq!(second.failed, 1, "{second:?}");
+        assert_eq!(second.failures[0].id, "math.test.js");
+        assert_eq!(
+            second.failures[0].suspect_changes,
+            vec!["src/math.js".to_string()],
+            "{second:?}"
+        );
+
+        fs::write(dir.join("src/math.js"), good).unwrap();
+        let third = expect_summary(run(state.clone()).await, "fix");
+        assert_eq!(third.failed, 0, "{third:?}");
+        assert_eq!(third.passed, 1, "{third:?}");
+    }
+}

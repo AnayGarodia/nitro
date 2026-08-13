@@ -134,7 +134,17 @@ pub fn changed_files(repo_path: &Path, base_ref: Option<&str>) -> anyhow::Result
 /// under-selection in practice: they are derived artifacts that only ever change
 /// as a consequence of a source file changing, and that source file is itself
 /// scanned.
-const NEVER_SCANNED_COMPONENTS: &[&str] = &[".git", ".nitro", "__pycache__", ".pytest_cache"];
+/// `node_modules` joins the list for the vitest worker's sake: it is the same
+/// derived-artifact shape (a dependency install only changes because a
+/// scanned manifest changed), it is near-universally gitignored, and an npm
+/// install mid-session must not read as ten thousand changed files.
+const NEVER_SCANNED_COMPONENTS: &[&str] = &[
+    ".git",
+    ".nitro",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+];
 
 fn is_never_scanned(rel_path: &str) -> bool {
     rel_path

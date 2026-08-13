@@ -43,7 +43,14 @@ nitro run    # first run establishes the baseline
 
 ## Status
 
-v1: Python only. JS/TS support is the explicit next project, not a someday -- the daemon's architecture is built to support additional language adapters without rework.
+Python/pytest is the mature path: method-level selection, per-test tracing,
+result caching, speculation.
+
+JS/TS via vitest is in early support: same daemon, same protocol, same agent
+surface (JSON output, failure attribution, flake quarantine, `nitro impact`),
+with test-file-level selection driven by vitest's own module graph. A project
+is detected as a vitest project when it has a vitest config or dependency and
+no Python markers; `NITRO_LANG=js|python` overrides for mixed repos.
 
 ## License
 

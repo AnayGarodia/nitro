@@ -43,7 +43,69 @@ const EMBEDDED_WORKER_FILES: &[(&str, &str)] = &[
         "nitro_worker/_module_cache.py",
         include_str!("../../../python/nitro_worker/_module_cache.py"),
     ),
+    (
+        // The vitest worker rides in the same directory (see the constant's
+        // doc below): one materialization, either runtime.
+        EMBEDDED_JS_WORKER_PATH,
+        include_str!("../../../js/nitro_worker.mjs"),
+    ),
 ];
+
+/// The vitest counterpart of `EMBEDDED_WORKER_FILES`: one self-contained
+/// ES module speaking the identical JSON-line protocol, importing vitest from
+/// the TARGET project's own node_modules (Node resolution walks up from
+/// `.nitro/`, so materializing it inside the project is what makes that work).
+const EMBEDDED_JS_WORKER_PATH: &str = "nitro_worker.mjs";
+
+/// Which runtime runs this project's tests. Decided per spawn from on-disk
+/// markers -- no config file, consistent with the rest of nitro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerKind {
+    Python,
+    Vitest,
+}
+
+/// Python markers win outright: nitro's Python support is the mature path,
+/// and a repo with both ecosystems (a Python service with a JS frontend)
+/// keeps today's behavior rather than silently switching runtimes. `NITRO_LANG`
+/// (`python` | `js`) overrides for exactly that mixed-repo case.
+pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
+    match std::env::var("NITRO_LANG").as_deref().map(str::trim) {
+        Ok("js") => return WorkerKind::Vitest,
+        Ok("python") => return WorkerKind::Python,
+        _ => {}
+    }
+    let python_markers = [
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "setup.py",
+        "tox.ini",
+        "conftest.py",
+    ];
+    if python_markers.iter().any(|m| project_path.join(m).exists()) {
+        return WorkerKind::Python;
+    }
+    let vitest_configs = [
+        "vitest.config.ts",
+        "vitest.config.js",
+        "vitest.config.mts",
+        "vitest.config.mjs",
+        "vitest.config.cts",
+        "vitest.config.cjs",
+    ];
+    if vitest_configs.iter().any(|m| project_path.join(m).exists()) {
+        return WorkerKind::Vitest;
+    }
+    // No dedicated vitest config: vitest is commonly configured inside
+    // vite.config.* or run bare, so the dependency declaration is the marker.
+    if let Ok(package_json) = std::fs::read_to_string(project_path.join("package.json")) {
+        if package_json.contains("\"vitest\"") {
+            return WorkerKind::Vitest;
+        }
+    }
+    WorkerKind::Python
+}
 
 /// Writes the embedded worker package under `.nitro/embedded-worker/` and
 /// returns that root for `PYTHONPATH`. Every file is compared before it is
@@ -80,9 +142,27 @@ pub struct WarmWorker {
 
 impl WarmWorker {
     pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
-        let mut command = Command::new("python3");
+        let kind = detect_worker_kind(project_path);
+        let mut command = match kind {
+            WorkerKind::Python => {
+                let mut c = Command::new("python3");
+                c.args(["-m", "nitro_worker"]);
+                c
+            }
+            WorkerKind::Vitest => {
+                // Same materialize-then-run shape as the Python worker, but a
+                // single file, and it MUST live inside the project: Node
+                // resolves `import("vitest/node")` by walking up from the
+                // importing file, so `.nitro/embedded-worker/` finding the
+                // project's own node_modules is the entire dependency story.
+                let root = materialize_embedded_worker(project_path)
+                    .context("could not materialize the embedded vitest worker under .nitro/")?;
+                let mut c = Command::new("node");
+                c.arg(root.join(EMBEDDED_JS_WORKER_PATH));
+                c
+            }
+        };
         command
-            .args(["-m", "nitro_worker"])
             .current_dir(project_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -117,34 +197,37 @@ impl WarmWorker {
         // process-global that other tests are concurrently reading as they spawn their
         // own children. Compiled out entirely of the shipped daemon, which must use
         // whatever worker the project's own environment provides.
-        let mut entries: Vec<std::path::PathBuf> = Vec::new();
-        #[cfg(test)]
-        entries.push(std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../python"
-        )));
-        if let Some(existing) = std::env::var_os("PYTHONPATH") {
-            entries.extend(std::env::split_paths(&existing));
-        }
-        // LAST, behind everything the environment provides: the copy of the
-        // worker this binary was built with (see `EMBEDDED_WORKER_FILES`).
-        // Being on PYTHONPATH at all still puts it ahead of site-packages, so
-        // this is what runs in a project with no pip-installed worker -- i.e.
-        // every project, once installing nitro means installing two binaries
-        // and nothing else.
-        if let Some(embedded) = materialize_embedded_worker(project_path) {
-            entries.push(embedded);
-        }
-        // `join_paths` rather than a hardcoded `:`, matching what the CLI already
-        // does when it prepends to PATH for `nitro bench`, and what the Python-side
-        // equivalent does with `os.pathsep`.
-        if let Ok(value) = std::env::join_paths(entries) {
-            command.env("PYTHONPATH", value);
+        if kind == WorkerKind::Python {
+            let mut entries: Vec<std::path::PathBuf> = Vec::new();
+            #[cfg(test)]
+            entries.push(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../python"
+            )));
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                entries.extend(std::env::split_paths(&existing));
+            }
+            // LAST, behind everything the environment provides: the copy of the
+            // worker this binary was built with (see `EMBEDDED_WORKER_FILES`).
+            // Being on PYTHONPATH at all still puts it ahead of site-packages, so
+            // this is what runs in a project with no pip-installed worker -- i.e.
+            // every project, once installing nitro means installing two binaries
+            // and nothing else.
+            if let Some(embedded) = materialize_embedded_worker(project_path) {
+                entries.push(embedded);
+            }
+            // `join_paths` rather than a hardcoded `:`, matching what the CLI already
+            // does when it prepends to PATH for `nitro bench`, and what the Python-side
+            // equivalent does with `os.pathsep`.
+            if let Ok(value) = std::env::join_paths(entries) {
+                command.env("PYTHONPATH", value);
+            }
         }
 
-        let mut child = command
-            .spawn()
-            .context("failed to spawn nitro_worker (python3 not found on PATH?)")?;
+        let mut child = command.spawn().context(match kind {
+            WorkerKind::Python => "failed to spawn nitro_worker (python3 not found on PATH?)",
+            WorkerKind::Vitest => "failed to spawn the vitest worker (node not found on PATH?)",
+        })?;
 
         let stdin = child.stdin.take().context("worker stdin was not piped")?;
         let stdout = BufReader::new(child.stdout.take().context("worker stdout was not piped")?);
@@ -476,5 +559,33 @@ mod tests {
         std::fs::remove_file(&main_path).unwrap();
         materialize_embedded_worker(&dir).unwrap();
         assert!(main_path.exists(), "a deleted file must be restored");
+    }
+
+    #[test]
+    fn worker_kind_detection_prefers_python_and_needs_positive_vitest_evidence() {
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-worker-kind-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing at all: Python, the mature default.
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
+
+        // A vitest dependency in package.json is positive evidence.
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"devDependencies": {"vitest": "^4.0.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Vitest);
+
+        // A dedicated vitest config is too, package.json or not.
+        std::fs::write(dir.join("vitest.config.ts"), "export default {}").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Vitest);
+
+        // Any Python marker wins over both: a mixed repo keeps today's
+        // behavior instead of silently switching runtimes.
+        std::fs::write(dir.join("pyproject.toml"), "[tool.pytest.ini_options]").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
     }
 }

@@ -67,7 +67,11 @@ fn is_ignored_event_path(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
-            Some(".nitro") | Some(".git") | Some("__pycache__") | Some(".pytest_cache")
+            Some(".nitro")
+                | Some(".git")
+                | Some("__pycache__")
+                | Some(".pytest_cache")
+                | Some("node_modules")
         )
     })
 }
