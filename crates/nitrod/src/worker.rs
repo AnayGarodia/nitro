@@ -5,6 +5,66 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+/// The whole `nitro_worker` Python package, baked into this binary at compile
+/// time and materialized under `.nitro/` before every spawn (content-gated, so
+/// steady state is four small reads and no writes). This is what makes nitro
+/// zero-config: installing the two Rust binaries is the ENTIRE install -- no
+/// `pip install` into every project's environment, no version skew between a
+/// daemon and a separately-installed worker (each binary carries exactly the
+/// worker it was built with).
+///
+/// The materialized directory is APPENDED to the child's `PYTHONPATH`, after
+/// anything the environment already set. `PYTHONPATH` as a whole still
+/// precedes `site-packages` in `sys.path`, so a pip-installed `nitro_worker`
+/// is shadowed by the embedded copy -- deliberately: the daemon speaking to
+/// the exact worker revision it shipped with beats "whatever happens to be
+/// installed" for everyone except a developer editing worker source live, and
+/// that developer's checkout path arrives PREPENDED (ahead of the embedded
+/// copy) via the `cfg(test)` block in `spawn` below.
+///
+/// The embedded worker's only hard runtime dependency is pytest (from the
+/// target project's own environment). coverage.py became a lazy import on the
+/// ctrace fallback path specifically so this copy runs on a stdlib-only
+/// interpreter >= 3.12 via `sys.monitoring`.
+const EMBEDDED_WORKER_FILES: &[(&str, &str)] = &[
+    (
+        "nitro_worker/__init__.py",
+        include_str!("../../../python/nitro_worker/__init__.py"),
+    ),
+    (
+        "nitro_worker/__main__.py",
+        include_str!("../../../python/nitro_worker/__main__.py"),
+    ),
+    (
+        "nitro_worker/_sysmon_tracer.py",
+        include_str!("../../../python/nitro_worker/_sysmon_tracer.py"),
+    ),
+    (
+        "nitro_worker/_module_cache.py",
+        include_str!("../../../python/nitro_worker/_module_cache.py"),
+    ),
+];
+
+/// Writes the embedded worker package under `.nitro/embedded-worker/` and
+/// returns that root for `PYTHONPATH`. Every file is compared before it is
+/// written, so the common case (already current) touches nothing and the
+/// directory self-heals after a binary upgrade or a deleted/mangled file.
+/// `None` on any I/O failure: the caller falls back to spawning against the
+/// ambient environment exactly as before this existed, and if `nitro_worker`
+/// isn't importable there either, the spawn error below says what to do.
+fn materialize_embedded_worker(project_path: &Path) -> Option<std::path::PathBuf> {
+    let root = project_path.join(".nitro").join("embedded-worker");
+    for (relative, content) in EMBEDDED_WORKER_FILES {
+        let path = root.join(relative);
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(*content) {
+            continue;
+        }
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, content).ok()?;
+    }
+    Some(root)
+}
+
 /// Keeps one `python -m nitro_worker` subprocess alive across many `run_tests`
 /// calls -- this is the entire point of the daemon: pay interpreter startup and
 /// import cost once, not on every invocation.
@@ -57,26 +117,34 @@ impl WarmWorker {
         // process-global that other tests are concurrently reading as they spawn their
         // own children. Compiled out entirely of the shipped daemon, which must use
         // whatever worker the project's own environment provides.
+        let mut entries: Vec<std::path::PathBuf> = Vec::new();
         #[cfg(test)]
-        {
-            let mut entries = vec![std::path::PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../python"
-            ))];
-            if let Some(existing) = std::env::var_os("PYTHONPATH") {
-                entries.extend(std::env::split_paths(&existing));
-            }
-            // `join_paths` rather than a hardcoded `:`, matching what the CLI already
-            // does when it prepends to PATH for `nitro bench`, and what the Python-side
-            // equivalent does with `os.pathsep`.
-            if let Ok(value) = std::env::join_paths(entries) {
-                command.env("PYTHONPATH", value);
-            }
+        entries.push(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../python"
+        )));
+        if let Some(existing) = std::env::var_os("PYTHONPATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        // LAST, behind everything the environment provides: the copy of the
+        // worker this binary was built with (see `EMBEDDED_WORKER_FILES`).
+        // Being on PYTHONPATH at all still puts it ahead of site-packages, so
+        // this is what runs in a project with no pip-installed worker -- i.e.
+        // every project, once installing nitro means installing two binaries
+        // and nothing else.
+        if let Some(embedded) = materialize_embedded_worker(project_path) {
+            entries.push(embedded);
+        }
+        // `join_paths` rather than a hardcoded `:`, matching what the CLI already
+        // does when it prepends to PATH for `nitro bench`, and what the Python-side
+        // equivalent does with `os.pathsep`.
+        if let Ok(value) = std::env::join_paths(entries) {
+            command.env("PYTHONPATH", value);
         }
 
         let mut child = command
             .spawn()
-            .context("failed to spawn nitro_worker -- is it installed in this project's environment? (pip install nitro-worker)")?;
+            .context("failed to spawn nitro_worker (python3 not found on PATH?)")?;
 
         let stdin = child.stdin.take().context("worker stdin was not piped")?;
         let stdout = BufReader::new(child.stdout.take().context("worker stdout was not piped")?);
@@ -348,5 +416,65 @@ mod tests {
                 "shutdown must not hang -- closing stdin should let the worker's stdin loop exit",
             )
             .expect("shutdown's child.wait() should succeed");
+    }
+
+    /// THE ZERO-CONFIG CLAIM, tested at its weakest link: the worker package
+    /// this binary embeds must be complete and importable with NOTHING from
+    /// the ambient Python environment. `-S` disables site-packages, so the
+    /// editable dev install that normally provides `nitro_worker` on this
+    /// machine cannot rescue a missing or broken embedded file -- only the
+    /// materialized directory on PYTHONPATH can satisfy the import.
+    /// (`__main__.py` needs pytest, which `-S` also hides, so it is
+    /// syntax-checked via py_compile rather than imported.)
+    #[tokio::test]
+    async fn the_embedded_worker_is_complete_without_any_pip_install() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-embedded-worker-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = materialize_embedded_worker(&dir).expect("materialization must succeed");
+        assert!(root.starts_with(dir.join(".nitro")));
+
+        let import_check = std::process::Command::new("python3")
+            .args([
+                "-S",
+                "-c",
+                "import nitro_worker, nitro_worker._sysmon_tracer, nitro_worker._module_cache",
+            ])
+            .env("PYTHONPATH", &root)
+            .output()
+            .expect("python3 should run");
+        assert!(
+            import_check.status.success(),
+            "embedded package must import with site-packages disabled: {}",
+            String::from_utf8_lossy(&import_check.stderr)
+        );
+
+        let main_path = root.join("nitro_worker/__main__.py");
+        let compile_check = std::process::Command::new("python3")
+            .args(["-S", "-m", "py_compile", &main_path.to_string_lossy()])
+            .output()
+            .expect("python3 should run");
+        assert!(
+            compile_check.status.success(),
+            "embedded __main__.py must be valid source: {}",
+            String::from_utf8_lossy(&compile_check.stderr)
+        );
+
+        // Re-materializing over current content must rewrite nothing (the
+        // steady-state no-write path), and a deleted file must self-heal.
+        let before = std::fs::metadata(&main_path).unwrap().modified().unwrap();
+        materialize_embedded_worker(&dir).unwrap();
+        assert_eq!(
+            before,
+            std::fs::metadata(&main_path).unwrap().modified().unwrap(),
+            "an already-current file must not be rewritten"
+        );
+        std::fs::remove_file(&main_path).unwrap();
+        materialize_embedded_worker(&dir).unwrap();
+        assert!(main_path.exists(), "a deleted file must be restored");
     }
 }

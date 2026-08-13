@@ -1,6 +1,7 @@
 mod ci;
 mod daemon;
 mod impact;
+mod init;
 
 use clap::{Parser, Subcommand};
 use nitro_core::protocol::ClientResponse;
@@ -51,6 +52,11 @@ enum Commands {
         #[arg(long)]
         no_daemon: bool,
     },
+    /// Set this project up for nitro in one idempotent command: install the
+    /// Claude Code PreToolUse hook that reroutes pytest invocations through
+    /// `nitro run`, and sanity-check the environment (git, pytest). There is
+    /// no pip step and no config file -- the daemon embeds its own worker.
+    Init,
     /// Show which tests the current changes would run, without running
     /// anything: no worker, no pytest, no writes -- the same selection code
     /// `nitro run` uses, answered in milliseconds from `.nitro/graph.json`.
@@ -94,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 print_response(response, verbose);
             }
+        }
+        Commands::Init => {
+            init::run(&PathBuf::from("."))?;
         }
         Commands::Impact { json, base_ref } => {
             let report = impact::query(&PathBuf::from("."), base_ref.as_deref())?;

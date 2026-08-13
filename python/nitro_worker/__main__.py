@@ -7,9 +7,27 @@ import py_compile
 import sys
 import warnings
 
-import coverage
 import pytest
-from coverage.exceptions import CoverageWarning
+
+# coverage.py is only needed on the ctrace fallback path (interpreters without
+# sys.monitoring, or NITRO_TRACER=ctrace); the sys.monitoring fast path is pure
+# stdlib. Importing it lazily is what lets the daemon's EMBEDDED copy of this
+# worker (materialized into .nitro/ by nitrod, no pip install anywhere) run on
+# a machine that has pytest but not coverage.py. When coverage.py is absent,
+# `coverage` stays None -- `_ensure_coverage_started` raises a structured error
+# if the fallback path is actually reached -- and CoverageWarning becomes a
+# stand-in Warning subclass nothing ever raises, so the narrow
+# `warnings.simplefilter` guards around nitro's own instrumentation calls keep
+# working unchanged.
+try:
+    import coverage
+    from coverage.exceptions import CoverageWarning
+except ImportError:  # pragma: no cover -- exercised via the embedded worker
+
+    coverage = None
+
+    class CoverageWarning(Warning):
+        pass
 
 from nitro_worker import _module_cache, _sysmon_tracer
 
@@ -461,6 +479,15 @@ class _CoverageCollectorPlugin:
         # exactly as they would running plain pytest. Nitro must not change a
         # project's own test semantics, only avoid crashing from its own
         # instrumentation overhead.
+        if coverage is None:
+            self.core_error = (
+                "nitro cannot collect per-test coverage: this interpreter has no "
+                "sys.monitoring COVERAGE slot available (Python < 3.12, or "
+                "NITRO_TRACER=ctrace was set) and coverage.py is not installed. "
+                "Install coverage (`pip install coverage`) or run under "
+                "Python 3.12+."
+            )
+            raise RuntimeError(self.core_error)
         cov = coverage.Coverage(data_file=None, source=[os.getcwd()], config_file=False)
         # Force a tracer core that can actually record dynamic contexts. This whole
         # plugin attributes coverage per test via `switch_context()`, and NOT every

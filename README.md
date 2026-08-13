@@ -22,11 +22,24 @@ We're deliberately not printing a headline multiplier here. Early measurement fo
 
 ## Install
 
+Two binaries. That is the whole install -- the daemon embeds its own Python
+worker and materializes it per project, so there is no pip step and nothing to
+version-match.
+
 ```
 cargo install --path crates/nitro-cli
 cargo install --path crates/nitrod
-pip install ./python
 ```
+
+Then, in any project (optional, one time):
+
+```
+nitro init   # registers the Claude Code hook that reroutes pytest -> nitro run
+nitro run    # first run establishes the baseline
+```
+
+`nitro impact` shows what a change would run without running it; `nitro run
+--json` gives agents the whole result as one JSON object.
 
 ## Status
 
