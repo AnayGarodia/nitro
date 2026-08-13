@@ -70,6 +70,12 @@ enum Commands {
         #[arg(long)]
         base_ref: Option<String>,
     },
+    /// Stop this project's background daemon (and with it, its warm worker
+    /// pool). The daemon also exits on its own after 30 idle minutes
+    /// (`NITRO_IDLE` overrides, `NITRO_IDLE=0` keeps it forever); this is the
+    /// explicit version for ending a session deliberately. The next
+    /// `nitro run` starts a fresh daemon transparently.
+    Stop,
     /// Run the benchmark harness against a fixture repo.
     Bench {
         #[arg(long)]
@@ -112,6 +118,9 @@ async fn main() -> anyhow::Result<()> {
                 impact::print_human(&report);
             }
         }
+        Commands::Stop => {
+            stop_daemon(&PathBuf::from("."));
+        }
         Commands::Bench {
             repo_dir,
             invocations,
@@ -121,6 +130,33 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ends this project's daemon via the pid file the daemon writes next to its
+/// socket -- SIGTERM, which the daemon's signal arm turns into a full worker
+/// reap before exit. Deliberately NOT a socket message: an older daemon that
+/// predates any new request variant would reject it and live on, while every
+/// daemon that ever wrote a pid file dies to a signal it already handles.
+fn stop_daemon(project_path: &std::path::Path) {
+    let pid_path = project_path.join(".nitro").join("nitrod.pid");
+    let Ok(pid_text) = std::fs::read_to_string(&pid_path) else {
+        println!("no daemon is running here (no .nitro/nitrod.pid)");
+        return;
+    };
+    let Ok(pid) = pid_text.trim().parse::<i32>() else {
+        eprintln!("nitro: .nitro/nitrod.pid is unreadable; remove it and retry");
+        std::process::exit(1);
+    };
+    // SAFETY: plain libc::kill with a valid signal; no memory is touched.
+    let killed = unsafe { libc::kill(pid, libc::SIGTERM) } == 0;
+    if killed {
+        println!("stopped the daemon (pid {pid}); its worker pool exits with it");
+    } else {
+        // ESRCH: the daemon already exited (crash, reboot) and left the file.
+        println!("no daemon process at pid {pid}; cleaning up stale files");
+        let _ = std::fs::remove_file(&pid_path);
+        let _ = std::fs::remove_file(project_path.join(".nitro").join("nitrod.sock"));
+    }
 }
 
 /// Shells out to the benchmark harness. Its "nitro" arm runs `nitro run`

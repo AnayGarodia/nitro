@@ -2379,48 +2379,48 @@ def _monorepo_subpackage(tmp_path: Path, anchor: str) -> Path:
 
 
 @pytest.mark.parametrize("anchor", sorted(ROOTDIR_ANCHORS))
-def test_collect_only_refuses_a_collection_whose_ids_are_not_addressable_from_cwd(
-    tmp_path: Path, anchor: str
-):
-    """THE regression test for the worst defect this feature could have shipped.
+def test_collect_only_normalizes_monorepo_ids_to_cwd_relative(tmp_path: Path, anchor: str):
+    """With a rootdir anchor in a parent directory, raw `session.items` node IDs
+    arrive as `sub/test_x.py::test_a` while the worker's cwd is `sub/`. This
+    used to make the probe REFUSE the whole collection (forcing sequential
+    fallback); `_cwd_relative_nodeid` now normalizes every boundary instead,
+    so the probe answers with cwd-relative, directly dispatchable IDs and
+    monorepos get pooled fallbacks like everyone else (task #147).
 
-    With a rootdir anchor in a parent directory, `session.items` reports
-    `sub/test_x.py::test_a` while the worker's cwd is `sub/`. Handing that back to
-    pytest as a target finds nothing. The probe must therefore report the whole
-    collection untrustworthy, so the caller runs the suite sequentially -- which,
-    naming no targets, is unaffected by any of this and runs everything correctly.
-
-    Parametrized over every anchor file that was verified to pull rootdir above cwd,
-    because the trigger is the LAYOUT, not any one packaging tool.
+    Parametrized over every anchor file that was verified to pull rootdir above
+    cwd, because the trigger is the LAYOUT, not any one packaging tool.
     """
     project = _monorepo_subpackage(tmp_path, anchor)
 
     collected = _collect(project)
 
-    assert collected["error"] is not None, (
-        f"with a {anchor} above the project directory, node IDs are rootdir-relative and unusable as "
-        f"targets -- the probe must say so rather than hand them over: {collected}"
+    assert collected["error"] is None, (
+        f"with a {anchor} above the project directory, normalized IDs are perfectly "
+        f"addressable and the probe must say so: {collected}"
     )
-    assert collected["collected_test_ids"] == []
+    assert sorted(collected["collected_test_ids"]) == [
+        "test_x.py::test_a",
+        "test_x.py::test_b",
+    ], f"IDs must be cwd-relative, never rootdir-prefixed: {collected}"
 
-    # And the sequential fallback -- what the caller does with that error -- really
-    # is unaffected: it names no targets, so rootdir never enters into it.
+    # And full runs report the same id space.
     executed = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, timeout=60)
-    assert len(executed["results"]) == 2, (
-        f"the sequential fallback must still run the whole suite in this layout: {executed}"
-    )
+    assert sorted(r["id"] for r in executed["results"]) == [
+        "test_x.py::test_a",
+        "test_x.py::test_b",
+    ], executed
     assert executed["missing_test_ids"] == []
 
 
 def test_the_unfixed_dispatch_really_would_have_confirmed_every_test_deleted(tmp_path: Path):
-    """Pins the CONSEQUENCE that makes the check above load-bearing rather than
-    merely tidy, so nobody later relaxes it as over-cautious.
-
-    This dispatches the rootdir-relative IDs directly, exactly as a pooled fallback
-    would have. The worker does not crash and does not report an error: it reports
-    every test in the project as confirmed missing, with no results. That response
-    is a PRUNE instruction -- the daemon deletes those tests from the graph and
-    advances the file-hash baseline -- and it looks like a clean run.
+    """Dispatching ROOTDIR-relative ids (the poisoned id space the pre-#147
+    graph accumulated) confirms them missing -- which is now the HEALING path,
+    not the hazard it used to be. A graph written by a pre-fix nitro carries
+    ids like `sub/test_x.py::test_a`; confirming those missing prunes the
+    stale id space, and the next fallback re-learns every test under the
+    normalized cwd-relative ids that dispatch correctly. The confirmation is
+    also genuinely true in the only sense the worker can check: no such file
+    exists relative to the working directory.
     """
     project = _monorepo_subpackage(tmp_path, "pyproject.toml")
 

@@ -1,0 +1,65 @@
+# Prebuilt binaries on every version tag. This exists because "cargo install"
+# as the only install path means requiring a Rust toolchain from every user --
+# the single biggest friction between this repo and anyone trying it. The
+# daemon embeds its own Python/JS workers, so these two binaries ARE the
+# complete install.
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p nitro-cli -p nitrod
+      - name: Package
+        # Tag name via env, never interpolated into the script text: a tag is
+        # maintainer-controlled, but quoting discipline should not depend on
+        # trusting that.
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          tar -C "target/$TARGET/release" -czf \
+            "dist/nitro-$TAG-$TARGET.tar.gz" nitro nitrod
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nitro-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz \
+            --repo "$REPO" \
+            --title "nitro $TAG" \
+            --generate-notes

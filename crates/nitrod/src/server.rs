@@ -34,14 +34,48 @@ pub type SharedProjectState = ProjectState;
 /// the same ceiling to its own worker call instead of picking its own number.
 pub const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the daemon may sit with no client activity and no in-flight work
+/// before it exits on its own. The dogfood finding this answers: an
+/// uninstructed agent's sharpest criticism was the daemon plus its whole
+/// worker pool lingering forever after the session ended. A warm daemon is
+/// only worth its memory while someone is iterating; half an hour of silence
+/// means the session moved on, and the next `nitro run` transparently starts
+/// a fresh daemon anyway (that path has existed since day one), so the only
+/// cost of exiting is the next invocation being a cold one. `NITRO_IDLE=0`
+/// disables; any other value overrides in seconds.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn idle_timeout() -> Option<Duration> {
+    match std::env::var("NITRO_IDLE").as_deref().map(str::trim) {
+        Ok("0") => None,
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_secs)
+            .or(Some(DEFAULT_IDLE_TIMEOUT)),
+        Err(_) => Some(DEFAULT_IDLE_TIMEOUT),
+    }
+}
+
 pub async fn serve(socket_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let listener = UnixListener::bind(socket_path)?;
+    // The pid file is what lets `nitro stop` end this daemon cleanly (SIGTERM
+    // -> the select arm below -> workers reaped) without any protocol change
+    // an older daemon could not parse.
+    let pid_path = socket_path.with_file_name("nitrod.pid");
+    let _ = std::fs::write(&pid_path, std::process::id().to_string());
     let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
     let speculation = crate::watch::Speculation::default();
+    // Idle accounting: a connection marks activity when it ARRIVES and when
+    // its handler FINISHES, and the in-flight count gates the idle exit --
+    // otherwise a single long run (accepted long ago, still executing) would
+    // read as silence and the daemon would exit mid-run.
+    let last_activity = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // A SIGTERM/SIGINT must reap every warm worker before this process dies.
     // The workers are `kill_on_drop(true)` children, but a signal's default
@@ -57,22 +91,62 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
     loop {
+        // Recomputed every iteration from the last activity mark, so any
+        // accept or handler completion pushes the horizon out.
+        let idle_check = async {
+            match idle_timeout() {
+                Some(timeout) => {
+                    let elapsed = last_activity
+                        .lock()
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    tokio::time::sleep(timeout.saturating_sub(elapsed)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                if let Ok(mut t) = last_activity.lock() {
+                    *t = std::time::Instant::now();
+                }
+                in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let state = state.clone();
                 let speculation = speculation.clone();
+                let last_activity = last_activity.clone();
+                let in_flight = in_flight.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_client(stream, state, speculation).await {
                         eprintln!("nitrod: client handler error: {e}");
                     }
+                    if let Ok(mut t) = last_activity.lock() {
+                        *t = std::time::Instant::now();
+                    }
+                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
+            }
+            _ = idle_check => {
+                let quiet = in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && last_activity
+                        .lock()
+                        .map(|t| idle_timeout().is_some_and(|timeout| t.elapsed() >= timeout))
+                        .unwrap_or(false);
+                if quiet {
+                    break;
+                }
+                // A request is mid-flight (or activity just happened): loop
+                // around and re-arm the timer against the fresh mark.
             }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
         }
     }
     state.lock().await.clear();
+    // Leave nothing behind that could make a later `nitro run` talk to a
+    // socket no one is listening on, or `nitro stop` signal a reused pid.
+    let _ = std::fs::remove_file(socket_path);
+    let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }
 

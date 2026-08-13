@@ -50,6 +50,16 @@ pub struct ImpactReport {
     /// `Some` when a real run would fall back to running everything, with the
     /// same reason string it would report.
     pub fallback_reason: Option<String>,
+    /// Changed files that NO known test executes -- the test-gap signal. For
+    /// an agent this is often the more important half of the impact answer:
+    /// "which tests re-run" says what is protected, this says what is NOT.
+    /// A file here means the edit's behavior change is invisible to the
+    /// suite; the right next move is usually writing a test, not running
+    /// more of the existing ones. Empty until a baseline run has taught the
+    /// graph what coverage looks like (an empty graph would put every file
+    /// here, which is noise, not signal), and inert paths (docs, CI config)
+    /// are excluded for the same reason they are excluded from selection.
+    pub changed_files_without_coverage: Vec<String>,
 }
 
 pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport> {
@@ -64,6 +74,21 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
     };
     changed_files.sort();
 
+    let changed_files_without_coverage: Vec<String> = if graph.baseline_established() {
+        changed_files
+            .iter()
+            .filter(|file| {
+                !nitro_core::diff::is_presumed_inert(file)
+                    && graph
+                        .tests_covering(file)
+                        .is_none_or(|tests| tests.is_empty())
+            })
+            .cloned()
+            .collect()
+    } else {
+        vec![]
+    };
+
     let selection = run::select(&scan, &graph);
     let report = match run::plan(selection, &graph, scan.scanned_hashes()) {
         RunPlan::NothingToRun => ImpactReport {
@@ -73,6 +98,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached: vec![],
             fallback_reason: None,
+            changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::Fallback(reason) => ImpactReport {
             changed_files,
@@ -84,6 +110,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached: vec![],
             fallback_reason: Some(reason),
+            changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::AllCached(cached) => ImpactReport {
             changed_files,
@@ -92,6 +119,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached,
             fallback_reason: None,
+            changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::Selective { to_run, cached_ids } => ImpactReport {
             changed_files,
@@ -100,6 +128,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: to_run,
             cached: cached_ids,
             fallback_reason: None,
+            changed_files_without_coverage,
         },
     };
     Ok(report)
@@ -112,6 +141,12 @@ pub fn print_human(report: &ImpactReport) {
         report.selected,
         report.total_known_tests
     );
+    // The test-gap signal prints in every state, including fallback: "this
+    // change is invisible to the suite" matters MORE when the response is
+    // running everything in the hope something sees it.
+    for file in &report.changed_files_without_coverage {
+        println!("  NO TEST COVERS {file} -- this change is invisible to the suite");
+    }
     if let Some(reason) = &report.fallback_reason {
         println!("  would run everything: {reason}");
         return;
