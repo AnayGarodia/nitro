@@ -45,6 +45,7 @@ pub fn run(project_path: &Path) -> Result<()> {
     }
 
     register_hook(&project_path.join(".claude/settings.json"))?;
+    ensure_gitignored(project_path)?;
 
     println!("nitro is set up:");
     println!("  - Claude Code hook installed ({HOOK_RELATIVE_PATH}): pytest invocations reroute to `nitro run`");
@@ -52,6 +53,29 @@ pub fn run(project_path: &Path) -> Result<()> {
     println!(
         "run `nitro run` once now to establish the baseline (first run executes the whole suite)."
     );
+    Ok(())
+}
+
+/// Appends `.nitro/` to the project's .gitignore unless some line already
+/// covers it. The daemon materializes its embedded worker (plus graph.json and
+/// the socket) under `.nitro/`, and a first run that dirties the user's `git
+/// status` with tool internals is exactly the wrong first impression.
+fn ensure_gitignored(project_path: &Path) -> Result<()> {
+    let path = project_path.join(".gitignore");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let covered = existing
+        .lines()
+        .map(|l| l.trim().trim_end_matches('/'))
+        .any(|l| l == ".nitro" || l == "/.nitro");
+    if covered {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".nitro/\n");
+    std::fs::write(&path, updated).context("could not update .gitignore")?;
     Ok(())
 }
 
