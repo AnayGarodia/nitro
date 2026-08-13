@@ -1006,9 +1006,10 @@ def _collect_tests():
     _purge_stale_project_modules()
     plugin = _WholeSuiteCollectPlugin()
     try:
-        exit_code = pytest.main(
-            ["--collect-only", "-q"] + _base_pytest_args(), plugins=[plugin]
-        )
+        with _pytest_stdout_silenced():
+            exit_code = pytest.main(
+                ["--collect-only", "-q"] + _base_pytest_args(), plugins=[plugin]
+            )
     except Exception as e:  # noqa: BLE001 -- see `_check_single_id` for the same reasoning
         # `pytest.main` normally converts failures into an exit code, but it can
         # still raise straight through (e.g. an unimportable plugin named in the
@@ -1155,7 +1156,10 @@ def _check_single_id(test_id):
     _purge_stale_project_modules()
     plugin = _SingleIdCollectPlugin()
     try:
-        pytest.main(["--collect-only", "-q"] + _base_pytest_args() + [test_id], plugins=[plugin])
+        with _pytest_stdout_silenced():
+            pytest.main(
+                ["--collect-only", "-q"] + _base_pytest_args() + [test_id], plugins=[plugin]
+            )
     except Exception:
         # `pytest.main` normally converts failures into an exit code, but it can
         # still raise straight through the caller -- confirmed empirically with an
@@ -1260,11 +1264,35 @@ def _run_pytest_with_coverage(args):
     """
     plugin = _CoverageCollectorPlugin()
     try:
-        exit_code = pytest.main(args, plugins=[plugin])
+        with _pytest_stdout_silenced():
+            exit_code = pytest.main(args, plugins=[plugin])
     finally:
         plugin.finalize()
     return exit_code, plugin
 
+
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _pytest_stdout_silenced():
+    """Rebind sys.stdout to devnull for the duration of a `pytest.main` call.
+
+    See `_base_pytest_args` for why the terminal reporter must stay
+    registered; this is what keeps its output (and any target code's own
+    collection-time prints) out of the stdout stream this worker speaks its
+    line-oriented JSON protocol on. The worker's own response is written
+    after the run, against the restored real stdout.
+    """
+    real = sys.stdout
+    with open(os.devnull, "w") as sink:
+        sys.stdout = sink
+        try:
+            yield
+        finally:
+            sys.stdout = real
 
 
 def _base_pytest_args():
@@ -1288,8 +1316,20 @@ def _base_pytest_args():
     `--no-cov` (rather than `-p no:cov`) so pytest-cov itself handles the
     disabling through its own supported flag; passed only when pytest-cov is
     actually importable, because the flag does not exist otherwise.
+
+    Terminal reporting stays ENABLED (just `-q`), a deliberate reversal of the
+    original `-p no:terminalreporter`. Disabling the plugin outright made
+    pytest's own assertion pretty-printer crash mid-failure
+    (`Config.get_terminal_writer` asserts the plugin exists), burying every
+    real assertion message under 40 lines of pytest-internal traceback --
+    exactly the text an agent is trying to read. The protocol stays clean
+    because `_pytest_stdout_silenced` rebinds `sys.stdout` to devnull around
+    every `pytest.main` call: the reporter constructs its writer from the
+    devnull stdout and renders failure reprs correctly into the void, and
+    stray collection-time prints from target code can no longer interleave
+    with this worker's one-JSON-line-per-command stdout contract either.
     """
-    args = ["-p", "no:terminalreporter"]
+    args = ["-q"]
     if os.environ.get("NITRO_TARGET_COV", "").strip() != "keep":
         if importlib.util.find_spec("pytest_cov") is not None:
             args.append("--no-cov")

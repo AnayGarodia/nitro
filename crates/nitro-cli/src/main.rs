@@ -18,6 +18,15 @@ enum Commands {
     Run {
         #[arg(long)]
         verbose: bool,
+        /// Emit the complete run result as one JSON object on stdout instead
+        /// of the human-oriented summary lines: selection counts, the
+        /// fallback reason if any, cache accounting, and every failure with
+        /// its full detail. Built for coding agents, which parse structure
+        /// reliably and terminal prose unreliably; the exit code still
+        /// signals failure the same way, so existing automation keeps
+        /// working unchanged.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         base_ref: Option<String>,
         /// Select and run impacted tests without a background `nitrod` daemon
@@ -56,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Run {
             verbose,
+            json,
             base_ref,
             no_daemon,
         } => {
@@ -65,7 +75,11 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 daemon::run(&project_path, base_ref.as_deref(), verbose).await?
             };
-            print_response(response, verbose);
+            if json {
+                print_response_json(response);
+            } else {
+                print_response(response, verbose);
+            }
         }
         Commands::Bench {
             repo_dir,
@@ -117,6 +131,28 @@ fn run_bench(
     }
 
     Ok(cmd.status()?)
+}
+
+/// The agent-facing output: the whole `RunSummary` (or error), serialized
+/// exactly as the daemon protocol already defines it, one JSON object on
+/// stdout. Nothing is reformatted or summarized on the way through -- an
+/// agent gets every failure's full detail in one parse, instead of
+/// re-running with --verbose after seeing a bare FAIL line. The exit-code
+/// contract is identical to the human path: nonzero on any failure or error.
+fn print_response_json(response: ClientResponse) {
+    let (payload, failed) = match &response {
+        ClientResponse::RunResult(summary) => (
+            serde_json::json!({ "run": summary }),
+            summary.failed > 0,
+        ),
+        ClientResponse::Error { message } => {
+            (serde_json::json!({ "error": message }), true)
+        }
+    };
+    println!("{payload}");
+    if failed {
+        std::process::exit(1);
+    }
 }
 
 fn print_response(response: ClientResponse, verbose: bool) {
