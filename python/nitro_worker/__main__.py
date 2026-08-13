@@ -1007,7 +1007,7 @@ def _collect_tests():
     plugin = _WholeSuiteCollectPlugin()
     try:
         exit_code = pytest.main(
-            ["--collect-only", "-q", "-p", "no:terminalreporter"], plugins=[plugin]
+            ["--collect-only", "-q"] + _base_pytest_args(), plugins=[plugin]
         )
     except Exception as e:  # noqa: BLE001 -- see `_check_single_id` for the same reasoning
         # `pytest.main` normally converts failures into an exit code, but it can
@@ -1155,7 +1155,7 @@ def _check_single_id(test_id):
     _purge_stale_project_modules()
     plugin = _SingleIdCollectPlugin()
     try:
-        pytest.main(["--collect-only", "-q", "-p", "no:terminalreporter", test_id], plugins=[plugin])
+        pytest.main(["--collect-only", "-q"] + _base_pytest_args() + [test_id], plugins=[plugin])
     except Exception:
         # `pytest.main` normally converts failures into an exit code, but it can
         # still raise straight through the caller -- confirmed empirically with an
@@ -1266,6 +1266,36 @@ def _run_pytest_with_coverage(args):
     return exit_code, plugin
 
 
+
+def _base_pytest_args():
+    """The argument prefix every pytest invocation this worker makes starts
+    from: terminal reporting off (this process speaks line-oriented JSON on
+    stdout), and the target's own pytest-cov, if installed, disabled.
+
+    Disabling the target's coverage is a product decision, not a workaround.
+    A selective or partitioned run makes the target's own coverage semantics
+    meaningless-to-hostile: a 47-test selection can never satisfy a
+    `--cov-fail-under=99` gate (every selective run would "fail" on coverage
+    while its tests pass), and a pooled run has N workers contending on the
+    same `.coverage` SQLite file and `coverage.xml`/`junit.xml` paths --
+    measured wedging the whole run past the 120s daemon timeout on a real
+    repo (arrow) whose addopts carry the full pytest-cov battery, while the
+    same suite completes in 19s with coverage disabled. testmon documents the
+    same incompatibility for the same reason. The gate belongs to CI, which
+    should run plain pytest; `NITRO_TARGET_COV=keep` restores the old
+    behavior for a target that insists.
+
+    `--no-cov` (rather than `-p no:cov`) so pytest-cov itself handles the
+    disabling through its own supported flag; passed only when pytest-cov is
+    actually importable, because the flag does not exist otherwise.
+    """
+    args = ["-p", "no:terminalreporter"]
+    if os.environ.get("NITRO_TARGET_COV", "").strip() != "keep":
+        if importlib.util.find_spec("pytest_cov") is not None:
+            args.append("--no-cov")
+    return args
+
+
 def _run_tests(test_ids):
     # test_ids is Option<Vec<String>> on the Rust side, and the three states it can
     # carry are NOT interchangeable: None means "run everything" (no test-id args to
@@ -1287,7 +1317,7 @@ def _run_tests(test_ids):
     # with our protocol -- fine for a single request/response `communicate()` call, but
     # it corrupts a persistent line-oriented stdout stream. Disable it so stdout carries
     # nothing but our own JSON line.
-    args = ["-p", "no:terminalreporter"] + (list(test_ids) if test_ids is not None else [])
+    args = _base_pytest_args() + (list(test_ids) if test_ids is not None else [])
     exit_code, plugin = _run_pytest_with_coverage(args)
 
     # Checked before the exit-code handling below, and before the stale-ID self-heal
@@ -1368,7 +1398,7 @@ def _run_tests(test_ids):
                 return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
 
             _purge_stale_project_modules()
-            retry_args = ["-p", "no:terminalreporter"] + valid_ids
+            retry_args = _base_pytest_args() + valid_ids
             retry_exit_code, retry_plugin = _run_pytest_with_coverage(retry_args)
             retry_error = None
             if int(retry_exit_code) in (2, 3, 4):
