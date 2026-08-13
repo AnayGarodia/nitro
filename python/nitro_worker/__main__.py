@@ -39,9 +39,12 @@ from coverage.exceptions import CoverageWarning
 # change.
 #
 # What follows adds hash-based caching for the OTHER, usually much larger category
-# this flag also used to block entirely: ordinary project source modules
-# (application/library code the tests import), which go through plain
-# `SourceFileLoader` and never touch pytest's rewrite hook at all.
+# this flag also used to block entirely: every module loaded through plain
+# `SourceFileLoader` -- ordinary project source modules (application/library code the
+# tests import) AND their own dependencies (pytz, dateutil, pytest's own plugins,
+# ...) -- none of which ever touch pytest's rewrite hook at all. See
+# `_patched_source_get_code`'s docstring below for why this deliberately isn't scoped
+# to project files only.
 # `sys.dont_write_bytecode` only gates the NATIVE write-on-cache-miss path inside
 # `SourceFileLoader.get_code` -- it does NOT gate `py_compile.compile()` (an explicit,
 # direct write) and does NOT gate reading back an already-valid pyc. Confirmed
@@ -153,21 +156,32 @@ _ORIGINAL_SOURCE_GET_CODE = importlib.machinery.SourceFileLoader.get_code
 
 
 def _patched_source_get_code(self, fullname):
-    """Seed a fresh CHECKED_HASH pyc for project files before delegating to the real
+    """Seed a fresh CHECKED_HASH pyc before delegating to the real
     `SourceFileLoader.get_code`, which then transparently validates and reuses it (or,
     on a genuine hash mismatch, recompiles) using its own unmodified logic -- this
     patch never re-implements that validation itself, only ensures a hash-based cache
     exists for it to find.
 
-    Scoped to `self.path` under `_PROJECT_ROOT`, with the exact same prefix test
-    `_purge_project_modules` already uses, deliberately: that is what makes the two
-    mechanisms cover exactly the same set of files. Every module a purge-and-reimport
-    cycle evicts also gets a freshness check here, right before it is reimported;
-    nothing outside that set -- pytest's own internals, coverage.py, this worker's own
-    modules (which live outside the target project's directory, see
-    `_worker_env`/PYTHONPATH in the test suite), any dependency installed elsewhere --
-    is ever touched by this patch, so nothing outside that set is affected by this
-    change at all.
+    Deliberately NOT scoped to files under `_PROJECT_ROOT`, even though the ONLY files
+    `_purge_project_modules` ever needs recompiled-from-fresh-content are project
+    files: `sys.pycache_prefix` (set above) redirects pyc lookups for EVERY import in
+    this process, project file or not, away from wherever that dependency's own
+    `__pycache__` would normally be -- including a third-party package's already-warm,
+    pip-install-time-populated cache. With `sys.dont_write_bytecode` left on and this
+    patch scoped only to project files, every dependency the target's test suite
+    imports (pytz, dateutil, pytest's own plugins, ...) would silently lose the free
+    caching it already had before this change, and pay a full recompile on every
+    single worker process for the rest of this worker's life -- confirmed
+    empirically: importing three real third-party packages with `sys.pycache_prefix`
+    set to an empty directory and `dont_write_bytecode = True` took ~7.4s against
+    ~1.7s for the same import with neither set, on this machine. Handling every file
+    `SourceFileLoader` loads, not just project ones, restores that caching (and, since
+    it is now hash-verified rather than trusted from a pre-existing timestamp-based
+    pyc, makes it MORE robust than what dependencies had before) at the cost of a
+    one-time-per-project seed pass the first time each dependency is imported by any
+    worker process for that project -- amortized across every later worker process
+    this daemon spawns for the same project, since `.nitro/pycache` persists on disk
+    across process restarts, not just within one process's lifetime.
 
     This function only ever decides whether to WRITE a candidate cache; deciding
     whether to TRUST what ends up on disk is left entirely to the untouched original
@@ -182,10 +196,13 @@ def _patched_source_get_code(self, fullname):
     a second time at all for that file, plain `import` alone still detects that same
     same-second edit and serves the new content -- because a pyc seeded as CHECKED_HASH
     once stays CHECKED_HASH (and therefore hash-verified) on every subsequent write and
-    load from then on, not just the first.
+    load from then on, not just the first. That guarantee has nothing to do with which
+    file it is, which is exactly why widening this patch beyond the project root has
+    no correctness cost: CHECKED_HASH is hash-verified on every load regardless of
+    whose file it is.
     """
     path = getattr(self, "path", None)
-    if path and path.endswith(".py") and (path == _PROJECT_ROOT or path.startswith(_PROJECT_ROOT + os.sep)):
+    if path and path.endswith(".py"):
         _precompile_if_stale(path)
     return _ORIGINAL_SOURCE_GET_CODE(self, fullname)
 
