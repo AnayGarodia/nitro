@@ -43,16 +43,37 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
     let speculation = crate::watch::Speculation::default();
 
+    // A SIGTERM/SIGINT must reap every warm worker before this process dies.
+    // The workers are `kill_on_drop(true)` children, but a signal's default
+    // disposition kills the daemon WITHOUT running destructors -- which is
+    // exactly how idle `python -m nitro_worker` orphans were observed
+    // accumulating across daemon restarts (a worker blocked mid-run never
+    // reads its closed stdin, so the EOF that normally ends it never gets
+    // looked at). Handling the signal and clearing the state map drops every
+    // pool, which kills every child, before exiting. SIGKILL remains
+    // unhandleable by definition; the stdin-EOF exit covers idle workers for
+    // that case.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
     loop {
-        let (stream, _) = listener.accept().await?;
-        let state = state.clone();
-        let speculation = speculation.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, state, speculation).await {
-                eprintln!("nitrod: client handler error: {e}");
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let state = state.clone();
+                let speculation = speculation.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_client(stream, state, speculation).await {
+                        eprintln!("nitrod: client handler error: {e}");
+                    }
+                });
             }
-        });
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        }
     }
+    state.lock().await.clear();
+    Ok(())
 }
 
 async fn handle_client(
