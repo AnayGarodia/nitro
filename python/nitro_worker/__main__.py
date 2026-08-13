@@ -11,6 +11,8 @@ import coverage
 import pytest
 from coverage.exceptions import CoverageWarning
 
+from nitro_worker import _sysmon_tracer
+
 # CPython's default .pyc bytecode cache is validated against the source file's mtime
 # truncated to whole seconds (plus size). Two edits to the same file landing in the
 # same wall-clock second -- entirely plausible for an agent doing rapid edit/rerun
@@ -274,6 +276,10 @@ class _CoverageCollectorPlugin:
         self.import_coverage = {}
         self._current_reports = []
         self._cov = None
+        # The sys.monitoring fast path (see `_sysmon_tracer`'s module doc for
+        # why it exists and why its attribution is set-identical to the
+        # coverage.py path). Exactly one of `_sysmon`/`_cov` is ever non-None.
+        self._sysmon = None
         self._cov_running = False
         # Set only if coverage.py hands back a core that can't record dynamic
         # contexts. Read by `_run_tests` so that aborted run surfaces as its own
@@ -378,12 +384,36 @@ class _CoverageCollectorPlugin:
             self._stop_coverage()
 
     def _ensure_coverage_started(self):
-        """Construct and start the single `Coverage()` instance, on first use.
+        """Start the tracer, on first use: the sys.monitoring fast path when the
+        interpreter has it and the COVERAGE tool slot is free, the coverage.py
+        path otherwise (or under `NITRO_TRACER=ctrace`, the fast path's escape
+        hatch). See `_sysmon_tracer`'s module doc for the speed/equivalence
+        argument; `test_worker_sysmon_and_ctrace_tracers_attribute_identically`
+        pins the two paths producing the same attribution.
 
         Also called from `pytest_runtest_protocol` as a fallback, so a test that
         somehow runs without this plugin's `pytest_runtestloop` wrapper having
         fired is still measured rather than silently reported as touching nothing.
         """
+        if self._sysmon is not None:
+            return
+        if self._cov is None and (
+            os.environ.get("NITRO_TRACER", "").strip() != "ctrace"
+            and _sysmon_tracer.available()
+        ):
+            tracer = _sysmon_tracer.SysMonitoringTracer(os.getcwd())
+            try:
+                tracer.start()
+            except ValueError:
+                # The COVERAGE tool slot is taken -- a target repo's own
+                # coverage tooling is running coverage.py's sysmon core in this
+                # process. Not an error: fall through to the coverage.py path,
+                # which nests inside other collectors the proven way.
+                pass
+            else:
+                self._sysmon = tracer
+                self._cov_running = True
+                return
         if self._cov is not None:
             # Restart a stopped instance rather than building a new one: `start()`
             # on an existing `Coverage` keeps the `CoverageData` it already
@@ -555,6 +585,9 @@ class _CoverageCollectorPlugin:
         if not self._cov_running:
             return
         self._cov_running = False
+        if self._sysmon is not None:
+            self._sysmon.stop()
+            return
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=CoverageWarning)
             try:
@@ -595,12 +628,15 @@ class _CoverageCollectorPlugin:
     def pytest_runtest_protocol(self, item, nextitem):
         self._current_reports = []
         self._ensure_coverage_started()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=CoverageWarning)
-            # Everything traced from here until the next test's switch_context is
-            # labelled with this test's node ID. No tracer is installed or torn
-            # down here -- that happens once per run, in the wrapper above.
-            self._cov.switch_context(item.nodeid)
+        if self._sysmon is not None:
+            self._sysmon.switch_context(item.nodeid)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=CoverageWarning)
+                # Everything traced from here until the next test's switch_context
+                # is labelled with this test's node ID. No tracer is installed or
+                # torn down here -- that happens once per run, in the wrapper above.
+                self._cov.switch_context(item.nodeid)
         try:
             yield  # runs the real setup/call/teardown protocol and its logreports
         finally:
@@ -615,6 +651,17 @@ class _CoverageCollectorPlugin:
         `coverage_by_test` -- `_run_pytest_with_coverage` does both in a `finally`.
         """
         self._stop_coverage()
+        if self._sysmon is not None:
+            tracer, self._sysmon = self._sysmon, None
+            for rel_file, lines in tracer.contexts.get("", {}).items():
+                if lines:
+                    self.import_coverage[rel_file] = sorted(lines)
+            for result in self.results:
+                context = tracer.contexts.get(result["id"], {})
+                self.coverage_by_test[result["id"]] = {
+                    rel_file: sorted(lines) for rel_file, lines in context.items() if lines
+                }
+            return
         cov, self._cov = self._cov, None
         if cov is None or self.core_error is not None:
             # `_stop_coverage` can set `core_error` (a collector-stack conflict --

@@ -30,7 +30,7 @@ def _worker_env(**overrides) -> dict:
     return env
 
 
-def _run_worker(project: Path, command: dict, timeout: int = 30) -> dict:
+def _run_worker(project: Path, command: dict, timeout: int = 30, **env_overrides) -> dict:
     proc = subprocess.Popen(
         [sys.executable, "-m", "nitro_worker"],
         cwd=project,
@@ -38,7 +38,7 @@ def _run_worker(project: Path, command: dict, timeout: int = 30) -> dict:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=_worker_env(),
+        env=_worker_env(**env_overrides),
     )
     stdout, stderr = proc.communicate(json.dumps(command) + "\n", timeout=timeout)
     lines = [l for l in stdout.strip().splitlines() if l.strip()]
@@ -1315,11 +1315,25 @@ def test_worker_aborts_cleanly_rather_than_silently_reporting_incomplete_coverag
         )
     )
 
-    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    # Under the default sys.monitoring tracer this shape simply coexists:
+    # nitro is not on coverage.py's collector stack at all, so the target's
+    # collector cannot pause it, and the run completes with full data.
+    fast = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    assert fast["error"] is None, (
+        f"the sys.monitoring tracer must coexist with a late-starting external "
+        f"collector rather than conflict with it: {fast}"
+    )
+    assert fast["coverage"]["test_iso.py::test_passes"], fast["coverage"]
 
+    # The coverage.py fallback path IS on that stack, and a later-starting
+    # collector pauses it for the whole run -- there the clean abort is the
+    # only honest answer.
+    response = _run_worker(
+        project, {"cmd": "run_tests", "test_ids": None}, NITRO_TRACER="ctrace"
+    )
     assert response["error"] is not None, (
-        f"a later-starting external collector must abort the run, not silently "
-        f"report incomplete coverage: {response}"
+        f"a later-starting external collector must abort the ctrace-path run, not "
+        f"silently report incomplete coverage: {response}"
     )
     assert response["results"] == []
     assert response["coverage"] == {}
@@ -2445,3 +2459,66 @@ def test_collect_only_still_trusts_an_ordinary_project_whose_rootdir_is_its_own_
 
     assert collected["error"] is None, collected
     assert collected["collected_test_ids"] == ["test_x.py::test_a"]
+
+
+def test_worker_sysmon_and_ctrace_tracers_attribute_identically(tmp_path: Path):
+    """The sys.monitoring fast path must produce EXACTLY the per-test and
+    import-time attribution the coverage.py path produces -- not "roughly", not
+    "a superset": the dependency graph is built from these maps, and any
+    divergence is either wasted reruns (extra entries) or silent under-selection
+    (missing entries). The fixture deliberately exercises every attribution
+    shape the tracers must agree on: a helper shared by two tests (each must be
+    credited independently -- the restart_events() re-arm is what makes that
+    work under sys.monitoring's DISABLE), a helper only one test touches, code
+    executed at import time inside no test's context, and parametrized cases.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "shared.py").write_text(
+        textwrap.dedent(
+            """
+            def shared():
+                return 1
+
+            def only_a():
+                return 2
+
+            IMPORT_TIME = shared()
+            """
+        )
+    )
+    (project / "test_x.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+            from shared import shared, only_a, IMPORT_TIME
+
+            def test_a():
+                assert shared() == 1
+                assert only_a() == 2
+
+            def test_b():
+                assert shared() == 1
+                assert IMPORT_TIME == 1
+
+            @pytest.mark.parametrize("n", [1, 2])
+            def test_c(n):
+                assert shared() == n or n == 2
+            """
+        )
+    )
+
+    fast = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    slow = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, NITRO_TRACER="ctrace")
+
+    assert fast["error"] is None and slow["error"] is None
+    assert fast["coverage"] == slow["coverage"], (
+        f"per-test attribution diverged between tracers:\nsysmon: {fast['coverage']}\nctrace: {slow['coverage']}"
+    )
+    assert fast["import_coverage"] == slow["import_coverage"], (
+        f"import-time attribution diverged:\nsysmon: {fast['import_coverage']}\nctrace: {slow['import_coverage']}"
+    )
+    # And the shared helper really is credited to every test on the fast path
+    # (the exact under-attribution failure DISABLE-without-restart would cause).
+    for test_id in ("test_x.py::test_a", "test_x.py::test_b"):
+        assert "shared.py" in fast["coverage"][test_id], fast["coverage"]
