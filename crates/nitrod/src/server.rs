@@ -4009,3 +4009,78 @@ mod vitest_worker_tests {
         assert_eq!(third.passed, 1, "{third:?}");
     }
 }
+
+#[cfg(test)]
+mod new_test_detection_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    /// Task #139, pinned end to end: an agent appends a NEW test -- very
+    /// possibly the failing reproduction it just wrote -- to a test file the
+    /// graph already knows. Selection works by id and cannot name a test it
+    /// has never seen; before the widen pass in `run::select`, the run
+    /// reported green while the new test never executed. The worst signal
+    /// nitro can emit.
+    #[tokio::test]
+    async fn a_test_added_to_a_known_file_runs_on_the_very_next_invocation() {
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-new-test-detection-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+        }
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(60);
+        let run = |state: ProjectState| {
+            let path = dir.to_string_lossy().to_string();
+            async move { handle_run_with_timeout(&path, None, state, timeout).await }
+        };
+        let summary = |response: ClientResponse, label: &str| match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("{label} errored: {message}"),
+        };
+
+        let first = summary(run(state.clone()).await, "baseline");
+        assert_eq!(first.passed, 1, "{first:?}");
+
+        // The agent writes a brand-new FAILING test into the known file.
+        let mut content = fs::read_to_string(dir.join("test_foo.py")).unwrap();
+        content.push_str("\n\ndef test_new_reproduction():\n    assert add(1, 1) == 3\n");
+        fs::write(dir.join("test_foo.py"), content).unwrap();
+
+        let second = summary(run(state.clone()).await, "after new test");
+        assert_eq!(
+            second.failed, 1,
+            "the never-before-seen test MUST run and fail: {second:?}"
+        );
+        assert_eq!(second.failures[0].id, "test_foo.py::test_new_reproduction");
+
+        // And once it is known, ordinary selection takes back over: fixing
+        // the assertion reselects it by id and it passes.
+        let fixed = fs::read_to_string(dir.join("test_foo.py"))
+            .unwrap()
+            .replace("add(1, 1) == 3", "add(1, 2) == 3");
+        fs::write(dir.join("test_foo.py"), fixed).unwrap();
+        let third = summary(run(state.clone()).await, "after fix");
+        assert_eq!(third.failed, 0, "{third:?}");
+    }
+}

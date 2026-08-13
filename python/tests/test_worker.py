@@ -2745,3 +2745,64 @@ def test_fork_isolation_gives_each_run_a_pristine_process(tmp_path: Path):
         assert "registry.py" in response["coverage"]["test_registry.py::test_append_once"], (
             f"coverage must flow back from the forked child: {response}"
         )
+
+
+def test_monorepo_rootdir_above_cwd_keeps_ids_cwd_relative(tmp_path: Path):
+    """Task #147, the root cause pinned: a parent pyproject.toml makes pytest's
+    rootdir an ANCESTOR of the project directory, so raw node ids arrive
+    rootdir-prefixed (`pkg/test_x.py::t`). Unnormalized, those ids poisoned the
+    graph: they fail as dispatch targets from the project directory, exit 4,
+    read as deleted tests, and the prune collapsed selection to zero forever.
+
+    Every boundary must speak cwd-relative: reported result ids, coverage keys,
+    discovery ids -- and a requested cwd-relative id must actually execute.
+    """
+    root = tmp_path / "mono"
+    (root / "pkg").mkdir(parents=True)
+    # An ini-less [tool] table is enough for pytest to anchor rootdir here.
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (root / "pkg" / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (root / "pkg" / "test_foo.py").write_text(
+        "from foo import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "nitro_worker"],
+        cwd=root / "pkg",
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_worker_env(),
+    )
+
+    def send(command):
+        proc.stdin.write(json.dumps(command) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+
+    # Full run: ids and coverage keys must be pkg-relative, never pkg-prefixed.
+    full = send({"cmd": "run_tests", "test_ids": None})
+    assert full["error"] is None, full
+    assert [r["id"] for r in full["results"]] == ["test_foo.py::test_add"], full
+    assert "test_foo.py::test_add" in full["coverage"], full
+    assert "foo.py" in full["coverage"]["test_foo.py::test_add"], full
+
+    # Discovery: same id space.
+    collected = send({"cmd": "run_tests", "test_ids": None, "collect_only": True})
+    assert collected["error"] is None, collected
+    assert collected["collected_test_ids"] == ["test_foo.py::test_add"], collected
+
+    # Selective dispatch by the cwd-relative id -- the exact call that used to
+    # exit 4 and trigger the misprune -- must execute the test.
+    selective = send({"cmd": "run_tests", "test_ids": ["test_foo.py::test_add"]})
+    assert selective["error"] is None, selective
+    assert selective["missing_test_ids"] == [], (
+        f"a live test must never be confirmed missing: {selective}"
+    )
+    assert selective["results"][0]["id"] == "test_foo.py::test_add", selective
+    assert selective["results"][0]["passed"] is True, selective
+    assert selective["results"][0]["executed"] is True, selective
+
+    proc.stdin.close()
+    proc.wait(timeout=60)

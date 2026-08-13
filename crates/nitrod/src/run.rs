@@ -136,10 +136,84 @@ pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
                         .map(|blocks| (file.clone(), blocks.available_hashes()))
                 })
                 .collect();
-            graph.impacted_tests_with_regions(&files, Some(&available))
+            let mut selection = graph.impacted_tests_with_regions(&files, Some(&available));
+            widen_changed_test_files_with_unknown_tests(&mut selection, &files, current, graph);
+            selection
         }
         ChangeScan::BaseRef(files) => graph.impacted_tests(&drop_presumed_inert(files.clone())),
     }
+}
+
+/// THE NEW-TEST HOLE, closed. Selection works by test ID, and a test the
+/// graph has never seen has no ID to select: an agent APPENDING a test to an
+/// existing test file got that file's known tests re-run while the brand-new
+/// test -- very possibly the failing reproduction it just wrote -- silently
+/// never executed, and the run reported green. Reproduced end to end before
+/// this existed (task #139).
+///
+/// Detection is by name, which the block scan now carries: a changed test
+/// file whose current content declares a `def test_*` that no known ID for
+/// that file mentions contains a test the graph cannot name. The response is
+/// to dispatch the bare FILE instead of that file's individual IDs -- pytest
+/// collects the whole file, new tests included, and their coverage enters the
+/// graph the normal way. Cost: the first run after adding a test re-runs that
+/// one file's other tests too; correctness pays for itself here.
+///
+/// Uncertainty widens, never narrows: a changed test file whose block data is
+/// missing entirely (unparseable, non-scannable) also gets the bare-file
+/// treatment, because "can't check for new tests" must not mean "assume there
+/// are none". Limitation, stated: detection keys on pytest's default
+/// `test_*` naming; a repo overriding `python_functions` keeps the old
+/// behavior for names outside that convention.
+fn widen_changed_test_files_with_unknown_tests(
+    selection: &mut SelectionResult,
+    changed_files: &[String],
+    current: &WorkingTreeScan,
+    graph: &DependencyGraph,
+) {
+    let mut widened: Vec<String> = Vec::new();
+    for file in changed_files {
+        let Some(known) = graph.tests_covering(file) else {
+            continue;
+        };
+        let own_prefix = format!("{file}::");
+        let own_ids: Vec<&String> = known
+            .iter()
+            .filter(|id| id.starts_with(&own_prefix))
+            .collect();
+        if own_ids.is_empty() {
+            // Not a test file (nothing collects from it), so nothing new can
+            // hide in it.
+            continue;
+        }
+        let has_unknown_test = match current.blocks.get(file) {
+            None => true, // no block data on a changed test file: can't rule a new test out
+            Some(blocks) => blocks.blocks.iter().any(|block| {
+                let Some(name) = block.name.as_deref() else {
+                    return false;
+                };
+                block.is_definition
+                    && name.starts_with("test")
+                    && !own_ids.iter().any(|id| {
+                        id.split("::").any(|segment| {
+                            segment == name
+                                || segment.strip_suffix(']').is_some_and(|s| {
+                                    s.split_once('[').is_some_and(|(base, _)| base == name)
+                                })
+                                || segment
+                                    .split_once('[')
+                                    .is_some_and(|(base, _)| base == name)
+                        })
+                    })
+            }),
+        };
+        if has_unknown_test {
+            selection.test_ids.retain(|id| !id.starts_with(&own_prefix));
+            widened.push(file.clone());
+        }
+    }
+    selection.test_ids.extend(widened);
+    selection.test_ids.sort();
 }
 
 /// Strips presumed-inert paths (docs, license/changelog files, `.github/` --

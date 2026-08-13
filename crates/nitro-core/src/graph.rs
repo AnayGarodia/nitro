@@ -657,6 +657,14 @@ impl DependencyGraph {
     /// `record_covered_regions` last stored them. Read-only; exists so failure
     /// attribution can compare a failing test's freshly-executed blocks against
     /// what its dependencies looked like BEFORE this run's records overwrite it.
+    /// Every test id known to cover `file`. Read-only; exists for
+    /// `nitrod::run`'s new-test detection (a changed test file whose current
+    /// `def test_*` names include one no known id mentions contains a test
+    /// the graph has never seen).
+    pub fn tests_covering(&self, file: &str) -> Option<&HashSet<String>> {
+        self.file_to_tests.get(file)
+    }
+
     pub fn recorded_regions(&self, file: &str, test_id: &str) -> Option<&Vec<String>> {
         self.file_test_regions
             .get(file)

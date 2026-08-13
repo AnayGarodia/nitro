@@ -655,19 +655,27 @@ class _CoverageCollectorPlugin:
     def pytest_runtest_protocol(self, item, nextitem):
         self._current_reports = []
         self._ensure_coverage_started()
+        # Normalized ONCE here and used for both the coverage context label and
+        # the reported result, so `finalize`'s per-id context queries and the
+        # daemon's graph always speak the same (cwd-relative) id -- see
+        # `_cwd_relative_nodeid` for why rootdir-relative ids collapsed
+        # monorepo selection permanently.
+        nodeid = _cwd_relative_nodeid(
+            item.nodeid, getattr(item.config, "rootpath", None)
+        )
         if self._sysmon is not None:
-            self._sysmon.switch_context(item.nodeid)
+            self._sysmon.switch_context(nodeid)
         else:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", category=CoverageWarning)
                 # Everything traced from here until the next test's switch_context
                 # is labelled with this test's node ID. No tracer is installed or
                 # torn down here -- that happens once per run, in the wrapper above.
-                self._cov.switch_context(item.nodeid)
+                self._cov.switch_context(nodeid)
         try:
             yield  # runs the real setup/call/teardown protocol and its logreports
         finally:
-            self._record_result(item.nodeid)
+            self._record_result(nodeid)
 
     def finalize(self):
         """Extract per-test coverage from the accumulated data, stopping tracing
@@ -887,21 +895,27 @@ class _SingleIdCollectPlugin:
         self.collection_skipped = False
         self.session_started = False
         self.collection_finished = False
+        # Captured at sessionstart so every recorded id can be normalized to
+        # the cwd-relative space the REQUESTED id lives in -- without this, a
+        # monorepo rootdir made a perfectly alive test unfindable by name and
+        # the "is it gone" comparison below said yes (task #147).
+        self._rootpath = None
 
     def pytest_sessionstart(self, session):
         self.session_started = True
+        self._rootpath = str(getattr(session.config, "rootpath", "") or "")
 
     def pytest_collectstart(self, collector):
         nodeid = getattr(collector, "nodeid", None)
         if nodeid is not None:
-            self.collector_ids.add(str(nodeid))
+            self.collector_ids.add(_cwd_relative_nodeid(str(nodeid), self._rootpath))
 
     def pytest_itemcollected(self, item):
-        self.ids.add(item.nodeid)
+        self.ids.add(_cwd_relative_nodeid(item.nodeid, self._rootpath))
 
     def pytest_collection_modifyitems(self, items):
         for item in items:
-            self.ids.add(item.nodeid)
+            self.ids.add(_cwd_relative_nodeid(item.nodeid, self._rootpath))
 
     def pytest_collectreport(self, report):
         if report.failed:
@@ -969,12 +983,17 @@ class _WholeSuiteCollectPlugin:
 
     def pytest_collection_finish(self, session):
         self.collection_finished = True
-        self.item_ids = [item.nodeid for item in session.items]
-        # Captured because a node ID is only meaningful RELATIVE TO ROOTDIR, and
-        # the caller is going to hand these IDs back to pytest as command-line
-        # targets resolved from the WORKING DIRECTORY. Those are the same string
-        # only when rootdir is the working directory. See `_collect_tests`.
-        self.rootpath = str(getattr(session.config, "rootpath", "") or "")
+        # A node ID is only meaningful RELATIVE TO ROOTDIR, and the caller
+        # hands these back to pytest as command-line targets resolved from the
+        # WORKING DIRECTORY -- so they are normalized to cwd-relative right
+        # here, the same normalization every other boundary applies. (This
+        # used to be a refusal that forced monorepos onto the sequential
+        # fallback path; see `_cwd_relative_nodeid` for the full history.)
+        rootpath = str(getattr(session.config, "rootpath", "") or "")
+        self.rootpath = rootpath
+        self.item_ids = [
+            _cwd_relative_nodeid(item.nodeid, rootpath) for item in session.items
+        ]
 
 
 def _collect_response(test_ids, error):
@@ -1086,16 +1105,10 @@ def _collect_tests():
     # Two independent checks, because they fail for different reasons and either
     # alone would be a single point of failure. Both err only toward `Sequential`,
     # which costs speed and nothing else.
-    cwd = os.path.realpath(os.getcwd())
-    if plugin.rootpath and os.path.realpath(plugin.rootpath) != cwd:
-        # The exact structural condition. rootdir is always cwd or an ancestor of
-        # it, so "not equal" means "an ancestor", which means "prefixed IDs".
-        return _collect_response(
-            [],
-            "pytest's rootdir is not the working directory "
-            f"({plugin.rootpath!r} vs {os.getcwd()!r}), so collected node IDs are "
-            "rootdir-relative and cannot be used as targets from here",
-        )
+    # rootdir-relative IDs are normalized to cwd-relative inside the plugin
+    # now, so a monorepo rootdir no longer forces the sequential fallback.
+    # The addressability check below is what actually guards dispatch: every
+    # ID's file part must resolve from here, whatever made it not.
     unaddressable = next(
         (i for i in plugin.item_ids if not os.path.exists(i.split("::")[0])), None
     )
@@ -1209,6 +1222,37 @@ def _check_single_id(test_id):
     if file_part in plugin.collector_ids or not os.path.exists(file_part):
         return _STALE
     return _INCONCLUSIVE
+
+
+def _cwd_relative_nodeid(nodeid, rootpath):
+    """pytest node IDs are ROOTDIR-relative; nitro's entire world -- the scan,
+    the graph, dispatch arguments -- is CWD-relative. Those are the same string
+    only when rootdir IS the working directory, and in a monorepo whose rootdir
+    resolves to an ancestor (a parent pyproject.toml/setup.cfg), they diverge:
+    the graph then remembers IDs like `pkg/tests/test_x.py::t` that fail to
+    resolve as command-line targets from `pkg/`, exit 4, get misread as deleted
+    tests, and the prune collapses selection to zero permanently (task #147,
+    reproduced across three revisions). Normalizing at the boundary -- every
+    place a node ID leaves pytest for nitro's protocol -- makes the two path
+    spaces one.
+
+    An ID whose file falls OUTSIDE the working directory is returned unchanged:
+    it cannot be made cwd-relative without `..` segments that the Rust side's
+    scan will never produce, so it stays a coarse always-reselected citizen
+    rather than a wrong key.
+    """
+    if not rootpath:
+        return nodeid
+    path_part, sep, rest = nodeid.partition("::")
+    if not path_part:
+        return nodeid
+    relative = os.path.relpath(os.path.join(str(rootpath), path_part), os.getcwd())
+    if relative.startswith(".."):
+        return nodeid
+    relative = relative.replace(os.sep, "/")
+    if relative == path_part:
+        return nodeid
+    return relative + sep + rest
 
 
 def _relativize(path):
