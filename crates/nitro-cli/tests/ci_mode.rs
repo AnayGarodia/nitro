@@ -746,3 +746,87 @@ fn unique_suffix() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     COUNTER.fetch_add(1, Ordering::SeqCst)
 }
+
+/// `nitro impact`: the prediction must match what a real run would do, must
+/// write NOTHING (a query asked twice gives the same answer twice), and must
+/// go quiet once the predicted run has actually happened.
+///
+/// Same no-daemon shape as the rest of this file -- impact never talks to a
+/// socket at all, so this is its natural habitat. The baseline is established
+/// with a real plain run (working-tree mode, so content hashes get recorded);
+/// the edit then makes `impact` predict exactly the one test the edit touches,
+/// twice; the real run consumes the change; `impact` then predicts nothing.
+#[test]
+fn impact_predicts_the_blast_radius_without_running_or_writing_anything() {
+    let dir = std::env::temp_dir().join(format!("nitro-impact-query-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_two_module_fixture(&dir);
+    init_repo(&dir);
+    commit_all(&dir, "init");
+
+    // Baseline: a real run, so the graph records coverage and content hashes.
+    let baseline = run_no_daemon_plain(&dir);
+    assert!(baseline.status.success(), "{}", stdout(&baseline));
+
+    // The edit whose blast radius we ask about.
+    std::fs::write(dir.join("foo.py"), "def add(a, b):\n    return a + b + 0\n").unwrap();
+
+    let graph_before = std::fs::read(dir.join(".nitro/graph.json")).unwrap();
+    let ask = |args: &[&str]| {
+        let output = Command::new(nitro_bin())
+            .args(args)
+            .current_dir(&dir)
+            .env(
+                "PYTHONPATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../python"),
+            )
+            .output()
+            .expect("nitro impact should execute");
+        assert!(
+            output.status.success(),
+            "impact must exit 0: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout(&output)
+    };
+
+    let first = ask(&["impact", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(first.trim()).unwrap();
+    let report = &parsed["impact"];
+    assert_eq!(
+        report["changed_files"],
+        serde_json::json!(["foo.py"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["would_run"],
+        serde_json::json!(["test_foo.py::test_add"]),
+        "exactly the touched module's test, nothing else: {report}"
+    );
+    assert_eq!(report["fallback_reason"], serde_json::Value::Null);
+
+    // Repeatable: same question, same answer, and the graph file is untouched.
+    let second = ask(&["impact", "--json"]);
+    assert_eq!(first, second, "a query must not consume its own answer");
+    assert_eq!(
+        graph_before,
+        std::fs::read(dir.join(".nitro/graph.json")).unwrap(),
+        "impact must never write the graph"
+    );
+
+    // The human form carries the same answer.
+    let human = ask(&["impact"]);
+    assert!(human.contains("WOULD RUN test_foo.py::test_add"), "{human}");
+
+    // After the real run consumes the change, the same query predicts nothing.
+    let run = run_no_daemon_plain(&dir);
+    assert!(run.status.success(), "{}", stdout(&run));
+    let after = ask(&["impact", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(after.trim()).unwrap();
+    assert_eq!(
+        parsed["impact"]["would_run"],
+        serde_json::json!([]),
+        "{after}"
+    );
+    assert_eq!(parsed["impact"]["changed_files"], serde_json::json!([]));
+}

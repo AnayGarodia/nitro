@@ -1,5 +1,6 @@
 mod ci;
 mod daemon;
+mod impact;
 
 use clap::{Parser, Subcommand};
 use nitro_core::protocol::ClientResponse;
@@ -50,6 +51,19 @@ enum Commands {
         #[arg(long)]
         no_daemon: bool,
     },
+    /// Show which tests the current changes would run, without running
+    /// anything: no worker, no pytest, no writes -- the same selection code
+    /// `nitro run` uses, answered in milliseconds from `.nitro/graph.json`.
+    /// Built for agents planning an edit ("what's the blast radius of
+    /// touching this file?") before paying for a real run.
+    Impact {
+        /// Emit the report as one JSON object (`{"impact": {...}}`) instead
+        /// of human-oriented lines.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        base_ref: Option<String>,
+    },
     /// Run the benchmark harness against a fixture repo.
     Bench {
         #[arg(long)]
@@ -79,6 +93,14 @@ async fn main() -> anyhow::Result<()> {
                 print_response_json(response);
             } else {
                 print_response(response, verbose);
+            }
+        }
+        Commands::Impact { json, base_ref } => {
+            let report = impact::query(&PathBuf::from("."), base_ref.as_deref())?;
+            if json {
+                println!("{}", serde_json::json!({ "impact": report }));
+            } else {
+                impact::print_human(&report);
             }
         }
         Commands::Bench {

@@ -341,6 +341,12 @@ impl DependencyGraph {
         self.known_files.clone()
     }
 
+    /// How many tests this graph has ever recorded coverage for. Reporting
+    /// only ("12 of 1189 tests impacted") -- selection never reads a count.
+    pub fn test_count(&self) -> usize {
+        self.all_tests.len()
+    }
+
     /// The per-file content hashes recorded at the end of nitro's last completed
     /// run. Empty on a fresh graph, which correctly makes every file read as
     /// changed the first time (see `crate::diff::changed_files_since_hashes`).

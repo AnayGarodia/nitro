@@ -1,0 +1,125 @@
+//! `nitro impact`: answer "which tests would the current changes run" without
+//! running anything -- no worker, no pytest, no daemon, and no writes.
+//!
+//! ## Why this exists
+//!
+//! An agent planning an edit wants the blast radius BEFORE committing to it:
+//! "if I touch this file, what re-runs?" is a planning input, not a test run.
+//! `nitro run` answers it as a side effect of executing; this answers it alone,
+//! in milliseconds, from the same graph and through literally the same
+//! selection code (`nitrod::run::scan_changes` -> `select` -> `plan`), so the
+//! prediction and the eventual run can never disagree about what selection
+//! means.
+//!
+//! ## Read-only, structurally
+//!
+//! This module holds the graph as `&DependencyGraph` from load onward and never
+//! calls `persist::save`. A query must be repeatable: asking "what would run"
+//! twice in a row has to give the same answer, which it would not if the first
+//! ask recorded the scanned hashes and thereby emptied the second's diff. The
+//! `run::nothing_to_run`/`run::all_cached` helpers are deliberately NOT reused
+//! here for exactly that reason -- both persist as a side effect (correctly, for
+//! real runs, so an idle loop stops re-reporting the same files as changed; see
+//! their docs). The plan is mapped to a report directly instead.
+//!
+//! One honesty rule carries over from real runs: `plan`'s safety gates (unknown
+//! files, broken last run, missing baseline) surface here as the same
+//! `fallback_reason` a real run would report, because "this edit would run
+//! everything, and here is why" IS the impact answer in those states -- a
+//! narrower guess would be a prediction `nitro run` then contradicts.
+
+use anyhow::{Context, Result};
+use nitrod::run::{self, ChangeScan, RunPlan};
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Serialize)]
+pub struct ImpactReport {
+    /// The files whose content differs from the graph's recorded baseline
+    /// (or from the `--base-ref`, when one was named).
+    pub changed_files: Vec<String>,
+    /// Everything the change selects: to-execute plus cache-served.
+    pub selected: usize,
+    /// How many tests the graph knows about in total, for "12 of 1189" framing.
+    pub total_known_tests: usize,
+    /// The tests that would actually execute.
+    pub would_run: Vec<String>,
+    /// Selected, but already known to pass on exactly this content -- a real
+    /// run would report them from cache without executing.
+    pub cached: Vec<String>,
+    /// `Some` when a real run would fall back to running everything, with the
+    /// same reason string it would report.
+    pub fallback_reason: Option<String>,
+}
+
+pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport> {
+    let graph = nitrod::persist::load(project_path);
+    let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
+
+    let mut changed_files = match &scan {
+        ChangeScan::WorkingTree(current) => {
+            nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &current.hashes)
+        }
+        ChangeScan::BaseRef(files) => files.clone(),
+    };
+    changed_files.sort();
+
+    let selection = run::select(&scan, &graph);
+    let report = match run::plan(selection, &graph, scan.scanned_hashes()) {
+        RunPlan::NothingToRun => ImpactReport {
+            changed_files,
+            selected: 0,
+            total_known_tests: graph.test_count(),
+            would_run: vec![],
+            cached: vec![],
+            fallback_reason: None,
+        },
+        RunPlan::Fallback(reason) => ImpactReport {
+            changed_files,
+            selected: graph.test_count(),
+            total_known_tests: graph.test_count(),
+            // A fallback runs every known test; naming them individually would
+            // bury the one line that matters (the reason), so the list stays
+            // empty and `fallback_reason` carries the answer.
+            would_run: vec![],
+            cached: vec![],
+            fallback_reason: Some(reason),
+        },
+        RunPlan::AllCached(cached) => ImpactReport {
+            changed_files,
+            selected: cached.len(),
+            total_known_tests: graph.test_count(),
+            would_run: vec![],
+            cached,
+            fallback_reason: None,
+        },
+        RunPlan::Selective { to_run, cached_ids } => ImpactReport {
+            changed_files,
+            selected: to_run.len() + cached_ids.len(),
+            total_known_tests: graph.test_count(),
+            would_run: to_run,
+            cached: cached_ids,
+            fallback_reason: None,
+        },
+    };
+    Ok(report)
+}
+
+pub fn print_human(report: &ImpactReport) {
+    println!(
+        "{} file(s) changed, {} of {} known test(s) impacted",
+        report.changed_files.len(),
+        report.selected,
+        report.total_known_tests
+    );
+    if let Some(reason) = &report.fallback_reason {
+        println!("  would run everything: {reason}");
+        return;
+    }
+    for id in &report.would_run {
+        println!("  WOULD RUN {id}");
+    }
+    for id in &report.cached {
+        println!("  CACHED    {id} (already known to pass on this exact content)");
+    }
+}
