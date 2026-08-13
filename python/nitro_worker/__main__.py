@@ -1474,6 +1474,19 @@ def _ensure_pycache_dir():
 
 def main():
     _ensure_pycache_dir()
+    # Keep any OTHER coverage.py instance in this process -- a target repo's
+    # own pytest-cov, most commonly -- off the sys.monitoring backend. On
+    # CPython 3.14+ coverage.py defaults to core=sysmon, and sys.monitoring
+    # has exactly one COVERAGE tool slot, which nitro's own tracer claims
+    # first: pytest-cov's collector then measures nothing and its summary
+    # step crashes the whole session with NoDataError (reproduced live
+    # against pytest-cov 7.1.0). Pinning the env to ctrace puts pytest-cov on
+    # the settrace mechanism, fully disjoint from sys.monitoring, so both
+    # sides collect complete data. `setdefault`: an explicit COVERAGE_CORE in
+    # the target environment still wins. Nitro's own tracers never read this
+    # -- the sysmon path doesn't construct a Coverage at all, and the ctrace
+    # fallback already forces `cov.config.core = "ctrace"` explicitly.
+    os.environ.setdefault("COVERAGE_CORE", "ctrace")
     # Before ANY project code can be imported: the import-edge/provenance
     # recording `_purge_stale_project_modules` relies on has to see every
     # project import from the very first command onward.
