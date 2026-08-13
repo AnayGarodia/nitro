@@ -300,7 +300,7 @@ async fn handle_run_with_config(
         &path,
         graph,
         worker_response,
-        scan.scanned_hashes(),
+        scan.working_tree(),
         fallback_reason,
         cached_ids,
     )
@@ -903,12 +903,18 @@ mod tests {
         );
         assert_eq!(reloaded_selection.fallback_reason, None);
 
-        // Touch test_foo.py again so the third call has a real change to react to.
+        // Edit test_foo.py again so the third call has a real change to react to.
         // Run 2 recorded the tree's hashes, so without this the post-restart call
         // would correctly select nothing and prove nothing about the prune.
+        //
+        // It has to be a change to the test's own BODY. Appending a comment (what
+        // this used to do) no longer selects anything at all now that selection
+        // compares the regions a test depends on rather than the whole file --
+        // which is the point of that change, and makes an inert touch useless as a
+        // way to force a run.
         fs::write(
             dir.join("test_foo.py"),
-            "from foo import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n\n# touched again\n",
+            "from foo import add, sub\n\ndef test_add():\n    assert add(2, 1) == 3\n",
         )
         .unwrap();
 
@@ -3171,7 +3177,7 @@ mod tests {
 
         // The precondition, asserted rather than assumed: the graph on disk really does
         // hold a cached pass for the tree as it stands.
-        let scan = nitro_core::diff::hash_working_tree(&dir).unwrap();
+        let scan = nitro_core::diff::scan_working_tree(&dir).unwrap().hashes;
         let saved = crate::persist::load(&dir);
         assert!(
             saved.has_cached_pass(test_id, &saved.dependency_index(), &scan),
@@ -3187,7 +3193,8 @@ mod tests {
                 "import json\nimport sys\n\nsys.stdin.readline()\n\
                  print(json.dumps({{\"results\": [{{\"id\": {test_id:?}, \"passed\": False, \
                  \"duration_ms\": 1, \"failure_detail\": \"boom\", \"executed\": True}}], \
-                 \"coverage\": {{}}, \"error\": \"pytest exited with 2\"}}))\nsys.stdout.flush()\n"
+                 \"coverage\": {{}}, \"import_coverage\": {{}}, \
+                 \"error\": \"pytest exited with 2\"}}))\nsys.stdout.flush()\n"
             ),
         );
 
@@ -3273,7 +3280,7 @@ mod tests {
 
         // The state whose cached pass must not survive, captured before anything
         // else moves. The precondition is asserted, not assumed.
-        let passing_scan = nitro_core::diff::hash_working_tree(&dir).unwrap();
+        let passing_scan = nitro_core::diff::scan_working_tree(&dir).unwrap().hashes;
         let saved = crate::persist::load(&dir);
         assert!(
             saved.has_cached_pass(test_id, &saved.dependency_index(), &passing_scan),
@@ -3490,5 +3497,76 @@ mod tests {
             !locked.contains_key(&PathBuf::from(&project_path)),
             "a dead worker must be evicted from state, not left poisoned for the next request"
         );
+    }
+
+    /// END TO END, through the real Python worker and the real graph: the exact
+    /// edit the benchmark harness makes on every one of its twenty invocations.
+    ///
+    /// This is the whole pipeline the region-level fix touches -- coverage.py's
+    /// per-test line numbers, the worker protocol carrying them, the working-tree
+    /// scan's block structure, the graph's recorded regions, and selection -- with
+    /// nothing stubbed. The unit tests in `nitro-core` prove the rule; this proves
+    /// the wiring, which is where a fix like this usually fails silently (line
+    /// numbers reported against one content and resolved against another, regions
+    /// recorded but never read, a path-space mismatch between coverage keys and
+    /// scanned keys).
+    #[tokio::test]
+    async fn appending_a_comment_selects_nothing_while_a_real_edit_still_selects() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-region-selection-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_two_independent_modules(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(30);
+
+        // Run 1 seeds coverage -- including, now, which regions of foo.py
+        // test_add depends on.
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => assert_eq!(r.passed, 2, "{r:?}"),
+            ClientResponse::Error { message: e } => panic!("run 1: {e}"),
+        }
+
+        // Run 2: the benchmark's edit, verbatim. foo.py is a known file whose
+        // content really did change, so this takes the selective path -- and
+        // selects nothing, because the appended line is not in any region any test
+        // depends on. Before this fix the same run selected test_add.
+        let mut touched = fs::read_to_string(dir.join("foo.py")).unwrap();
+        touched.push_str("\n# nitro-bench-touch-3\n");
+        fs::write(dir.join("foo.py"), &touched).unwrap();
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(
+                    r.fallback_reason, None,
+                    "must stay on the selective path: {r:?}"
+                );
+                assert_eq!(
+                    r.selected, 0,
+                    "an appended comment reaches nothing test_add depends on: {r:?}"
+                );
+            }
+            ClientResponse::Error { message: e } => panic!("run 2: {e}"),
+        }
+
+        // Run 3: a real change to the function test_add executes, on top of the
+        // comment. The test must run, and must fail, which is what proves it
+        // really executed rather than being reported from anywhere.
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b + 1\n\n# nitro-bench-touch-3\n",
+        )
+        .unwrap();
+        match handle_run_with_timeout(&project_path, None, state.clone(), timeout).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.fallback_reason, None, "{r:?}");
+                assert_eq!(r.selected, 1, "the edited function's test must run: {r:?}");
+                assert_eq!(r.failed, 1, "and must really have executed: {r:?}");
+                assert_eq!(r.failures[0].id, "test_foo.py::test_add");
+            }
+            ClientResponse::Error { message: e } => panic!("run 3: {e}"),
+        }
     }
 }

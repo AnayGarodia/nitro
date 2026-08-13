@@ -38,9 +38,10 @@
 //! downstream (how a `WorkerResponse` updates the graph) of that split IS
 //! shared, via this module.
 
+use nitro_core::diff::WorkingTreeScan;
 use nitro_core::graph::{DependencyGraph, SelectionResult};
 use nitro_core::protocol::{ClientResponse, RunSummary, WorkerResponse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The two error-message prefixes `server::handle_run_with_config` (the
@@ -65,7 +66,7 @@ pub enum ChangeScan {
     /// (`DependencyGraph::record_file_hashes`) once -- and only once -- the run
     /// actually completes, so the NEXT invocation's diff is against these exact
     /// contents.
-    WorkingTree(HashMap<String, String>),
+    WorkingTree(WorkingTreeScan),
     /// `--base-ref <ref>`: git's own answer, already resolved to a file list.
     BaseRef(Vec<String>),
 }
@@ -74,8 +75,15 @@ impl ChangeScan {
     /// `Some` only for the no-`--base-ref` path -- see the `WorkingTree`
     /// variant's doc for what a caller must do with it once a run completes.
     pub fn scanned_hashes(&self) -> Option<&HashMap<String, String>> {
+        self.working_tree().map(|scan| &scan.hashes)
+    }
+
+    /// The whole scan, content hashes and block structure together. `None` on the
+    /// `--base-ref` path, which asks git rather than reading the tree and so has
+    /// neither.
+    pub fn working_tree(&self) -> Option<&WorkingTreeScan> {
         match self {
-            ChangeScan::WorkingTree(hashes) => Some(hashes),
+            ChangeScan::WorkingTree(scan) => Some(scan),
             ChangeScan::BaseRef(_) => None,
         }
     }
@@ -90,7 +98,7 @@ impl ChangeScan {
 pub fn scan_changes(project_path: &Path, base_ref: Option<&str>) -> anyhow::Result<ChangeScan> {
     match base_ref {
         None => Ok(ChangeScan::WorkingTree(
-            nitro_core::diff::hash_working_tree(project_path)?,
+            nitro_core::diff::scan_working_tree(project_path)?,
         )),
         Some(base) => Ok(ChangeScan::BaseRef(nitro_core::diff::changed_files(
             project_path,
@@ -102,14 +110,34 @@ pub fn scan_changes(project_path: &Path, base_ref: Option<&str>) -> anyhow::Resu
 /// Turns a `ChangeScan` into the graph's selection for it. Pure/in-memory (no
 /// I/O), so unlike `scan_changes` there is no reason to call this before
 /// acquiring whatever lock guards `graph`.
+///
+/// The `--base-ref` path passes no region information at all, so it selects
+/// exactly what it always did: every test covering a changed file. That is
+/// deliberate and not an omission. Git's answer is a file list with no content
+/// behind it, and this path is what the correctness-validation harness and CI
+/// measure nitro against; narrowing it would change the baseline the rest of the
+/// project is checked with.
 pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
-    let files = match scan {
+    match scan {
         ChangeScan::WorkingTree(current) => {
-            nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), current)
+            let files =
+                nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &current.hashes);
+            // Built only for the files that actually changed -- the whole-file
+            // hash comparison above is the cheap first pass, and hashing regions
+            // for a file nothing touched would be work with no possible effect.
+            let available: HashMap<String, HashSet<String>> = files
+                .iter()
+                .filter_map(|file| {
+                    current
+                        .blocks
+                        .get(file)
+                        .map(|blocks| (file.clone(), blocks.available_hashes()))
+                })
+                .collect();
+            graph.impacted_tests_with_regions(&files, Some(&available))
         }
-        ChangeScan::BaseRef(files) => files.clone(),
-    };
-    graph.impacted_tests(&files)
+        ChangeScan::BaseRef(files) => graph.impacted_tests(files),
+    }
 }
 
 /// What a `SelectionResult` means for the caller to actually do next.
@@ -360,10 +388,14 @@ pub fn apply_run_result(
     project_path: &Path,
     graph: &mut DependencyGraph,
     worker_response: WorkerResponse,
-    scanned_hashes: Option<&HashMap<String, String>>,
+    scan: Option<&WorkingTreeScan>,
     fallback_reason: Option<String>,
     cached_ids: Vec<String>,
 ) -> ClientResponse {
+    // The result cache still fingerprints over WHOLE-FILE content hashes and
+    // nothing else -- deliberately left exactly as reviewed. See this module's
+    // note above `record_pass`'s call below.
+    let scanned_hashes = scan.map(|s| &s.hashes);
     // The worker empirically confirmed -- each ID independently, via its own
     // solo `pytest --collect-only <that id>` pass; see nitro_worker's
     // `_run_tests` and `_check_single_id` -- that these specific requested IDs
@@ -439,9 +471,61 @@ pub fn apply_run_result(
         };
     }
 
+    // Coverage recording, now in two halves. `record_coverage` keeps doing exactly
+    // what it did -- which files a test touches, feeding `known_files` and the
+    // unknown-file fallback. `record_covered_regions` adds the finer question of
+    // WHICH PARTS of each of those files the test depends on.
+    //
+    // The regions are resolved against the PRE-RUN scan's block structure, never
+    // against a fresh read of the file: the worker's line numbers describe the
+    // content the test executed, and that is the content the scan captured. Re-
+    // reading here would attribute those line numbers to whatever the agent has
+    // typed since, which is how a test could end up recorded as depending on a
+    // region it never ran.
+    //
+    // Every gap resolves to `None`, which erases rather than keeps any previous
+    // record (see `record_covered_regions`): a `--base-ref` run with no scan, a
+    // file outside the scanned tree, a non-Python or unparseable file, a line
+    // number that lands outside every block.
+    let block_layout = scan.map(|s| &s.blocks);
+
+    // Import-time regions first, and for every file the worker measured -- not just
+    // files some test covers. Recorded per FILE, because import-time code runs
+    // before any test's context is open and so belongs to every test covering that
+    // file equally.
+    //
+    // ONLY files this run actually measured. Iterating the whole scan and erasing
+    // every file the run did not import was a real under-selection bug: a selective
+    // run imports only what its own tests need, so it "reported nothing" for most
+    // of the tree, and wiping those records destroyed the only evidence that any of
+    // those files run code at import. One ordinary selective run was enough to
+    // bring the whole import-time hole back.
+    //
+    // A file this run did not import tells us NOTHING NEW about its import-time
+    // behavior, so its record is left exactly as it was. That is the opposite of
+    // the rule for per-test coverage (`record_covered_regions` below), and the
+    // difference is the point: erasing a per-test record forces that test to be
+    // re-verified, which is the safe direction, while erasing the import record
+    // removes the only thing that would have forced anything.
+    if let Some(layout) = block_layout {
+        for (file, lines) in &worker_response.import_coverage {
+            graph.record_import_regions(
+                file,
+                layout.get(file).and_then(|b| b.import_regions(lines)),
+            );
+        }
+    }
+
     for result in &worker_response.results {
-        if let Some(files) = worker_response.coverage.get(&result.id) {
-            graph.record_coverage(&result.id, files);
+        if let Some(covered) = worker_response.coverage.get(&result.id) {
+            let files: Vec<String> = covered.keys().cloned().collect();
+            graph.record_coverage(&result.id, &files);
+            for (file, lines) in covered {
+                let regions = block_layout
+                    .and_then(|layout| layout.get(file))
+                    .and_then(|blocks| blocks.dependency_for(lines));
+                graph.record_covered_regions(&result.id, file, regions);
+            }
         }
     }
 
@@ -465,6 +549,16 @@ pub fn apply_run_result(
     // side of the cache is gated on confident selection (see `plan`); gating the
     // recording side too would leave the cache permanently empty for exactly the tests
     // it should serve.
+    //
+    // NOT converted to region granularity, deliberately. The cache answers a
+    // different question from selection -- "has this exact tree state already been
+    // observed to pass this test" -- and a whole-file fingerprint is the strictest
+    // possible way to ask it, so region fidelity could only ever make the cache
+    // MORE willing to suppress a run. There is also almost nothing to win: a test
+    // whose regions are all intact is no longer selected at all, so it never
+    // reaches the cache. Widening the most safety-sensitive mechanism in the
+    // project for that is not a trade worth making, and leaving it untouched keeps
+    // its two rounds of review valid.
     if let Some(current) = scanned_hashes {
         let index = graph.dependency_index();
         for result in &worker_response.results {
@@ -508,4 +602,55 @@ pub fn apply_run_result(
         cached,
         cached_test_ids: cached_ids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nitro_core::pyblocks;
+
+    const SOURCE: &str = "def alpha(n):\n    return n + 1\n";
+
+    fn graph_with_regions() -> DependencyGraph {
+        let blocks = pyblocks::analyze(SOURCE.as_bytes()).unwrap();
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("test_alpha", &["lib.py".to_string()]);
+        graph.record_covered_regions("test_alpha", "lib.py", blocks.dependency_for(&[2]));
+        graph
+    }
+
+    /// The `--base-ref` path must be exactly what it was. It is a separate
+    /// question (git's notion of change, against a named ref) answered by a
+    /// separate code path, and it is what the correctness-validation harness and
+    /// CI measure nitro with -- so it gets git's file list, no region data, and
+    /// therefore every test covering a changed file, region records or not.
+    #[test]
+    fn a_base_ref_run_ignores_region_records_entirely() {
+        let graph = graph_with_regions();
+        let scan = ChangeScan::BaseRef(vec!["lib.py".to_string()]);
+
+        let selection = select(&scan, &graph);
+        assert_eq!(selection.test_ids, vec!["test_alpha".to_string()]);
+        assert_eq!(
+            selection.test_ids,
+            graph.impacted_tests(&["lib.py".to_string()]).test_ids,
+            "the base-ref path must produce literally what the pre-region function does"
+        );
+        assert!(scan.working_tree().is_none());
+        assert!(scan.scanned_hashes().is_none());
+    }
+
+    /// A working-tree scan with no block data for the changed file -- the
+    /// non-Python and unparseable cases -- must also behave exactly as before.
+    #[test]
+    fn a_working_tree_scan_with_no_block_data_selects_every_covering_test() {
+        let graph = graph_with_regions();
+        let mut scan = WorkingTreeScan::default();
+        scan.hashes
+            .insert("lib.py".to_string(), "changed".to_string());
+
+        let selection = select(&ChangeScan::WorkingTree(scan), &graph);
+        assert_eq!(selection.test_ids, vec!["test_alpha".to_string()]);
+        assert_eq!(selection.fallback_reason, None);
+    }
 }

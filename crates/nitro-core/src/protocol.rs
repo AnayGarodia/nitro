@@ -3,6 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// One test's coverage of one run: covered file path -> executed line numbers.
+///
+/// Paths are relative to the project directory when they live under it, and left
+/// absolute when they do not -- the worker's `_relativize` decides, and the daemon
+/// relies on that split (an absolute key can never match a scanned file, so such a
+/// dependency can never be declared unchanged).
+pub type CoveredLines = HashMap<String, Vec<u32>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TestResult {
     pub id: String,
@@ -59,7 +67,38 @@ pub enum WorkerCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub results: Vec<TestResult>,
-    pub coverage: HashMap<String, Vec<String>>,
+    /// test ID -> covered file -> the line numbers that test executed in it,
+    /// ascending. Line numbers are relative to the file's content AS THE TEST RAN
+    /// IT, which is the content of the pre-run working-tree scan.
+    ///
+    /// This carries line numbers rather than only a file list because whole-file
+    /// granularity is what made nitro re-run every test covering a file for a
+    /// change as inert as an appended comment. What the daemon does with the
+    /// numbers -- resolving them to the top-level blocks they fall in, so that a
+    /// change can be compared against the region a test actually depends on --
+    /// lives in `nitro_core::pyblocks`; nothing here interprets them.
+    ///
+    /// A file whose per-test line data is absent or unusable degrades to exactly
+    /// the old behavior (every test covering it is selected), so an empty line
+    /// list costs speed and never safety.
+    pub coverage: HashMap<String, CoveredLines>,
+    /// Covered file -> the line numbers that executed with NO test context open,
+    /// i.e. during collection and import.
+    ///
+    /// Import-time code belongs to no test by construction -- it runs before any
+    /// test's coverage context is open -- so per-test coverage alone can never
+    /// account for it. A function called by a module-level assignment, a class
+    /// body, or a decorator runs exactly there, and without this nothing in the
+    /// graph depends on it: changing it selected no tests while real pytest
+    /// failed.
+    ///
+    /// Deliberately NOT `#[serde(default)]`. Every other optional field on this
+    /// struct defaults toward "know less, run more", but an absent import map
+    /// would default toward running LESS -- it would silently reinstate exactly
+    /// the under-selection this field exists to close. A worker too old to send it
+    /// must fail the parse instead, which `WarmWorker::recv_response` reports as a
+    /// version mismatch.
+    pub import_coverage: CoveredLines,
     /// Set when pytest could not complete a normal run at all -- e.g. a genuine
     /// `SyntaxError` in a file under test, or a requested test ID that no longer
     /// exists -- rather than a test simply failing. Distinguishes "ran zero tests
@@ -215,14 +254,18 @@ mod tests {
     /// which is how a worker predating the probe is recognised.
     #[test]
     fn collected_test_ids_distinguishes_absent_from_empty() {
-        let legacy = r#"{"results":[],"coverage":{}}"#;
+        // `import_coverage` is present on both fixtures below (required, no
+        // default -- see `a_worker_response_omitting_import_coverage_is_rejected`)
+        // so this test isolates `collected_test_ids`'s own absent-vs-empty
+        // distinction rather than tripping the unrelated required-field check.
+        let legacy = r#"{"results":[],"coverage":{},"import_coverage":{}}"#;
         let response: WorkerResponse = serde_json::from_str(legacy).unwrap();
         assert_eq!(
             response.collected_test_ids, None,
             "an older worker's response must not look like an empty collection"
         );
 
-        let empty = r#"{"results":[],"coverage":{},"collected_test_ids":[]}"#;
+        let empty = r#"{"results":[],"coverage":{},"import_coverage":{},"collected_test_ids":[]}"#;
         let response: WorkerResponse = serde_json::from_str(empty).unwrap();
         assert_eq!(
             response.collected_test_ids,
@@ -254,19 +297,77 @@ mod tests {
         }
     }
 
-    /// A worker response predating the `executed` field must still parse, and the
-    /// result must come back NOT known to have executed -- so a daemon paired with an
-    /// older worker simply never caches anything rather than caching a skip as a
-    /// confirmed pass. The mismatch costs speed, never safety.
+    /// A result without the `executed` field must come back NOT known to have
+    /// executed, so nothing about it is ever cached. That default is the one that
+    /// costs speed rather than safety, which is why `executed` keeps its
+    /// `#[serde(default)]` while `import_coverage` deliberately does not: absence
+    /// of `executed` means "run it anyway", absence of `import_coverage` would mean
+    /// "skip more", and only the first is safe to guess at.
     #[test]
-    fn a_worker_response_without_the_executed_field_parses_as_not_known_to_have_executed() {
-        let legacy = r#"{"results":[{"id":"test_a","passed":true,"duration_ms":3,"failure_detail":null}],"coverage":{}}"#;
+    fn a_result_without_the_executed_field_parses_as_not_known_to_have_executed() {
+        let partial = r#"{"results":[{"id":"test_a","passed":true,"duration_ms":3,"failure_detail":null}],"coverage":{},"import_coverage":{}}"#;
         let response: WorkerResponse =
-            serde_json::from_str(legacy).expect("an older worker's response must still parse");
+            serde_json::from_str(partial).expect("a response without `executed` must still parse");
         assert!(response.results[0].passed);
         assert!(
             !response.results[0].executed,
             "absence of the field must not be read as 'it executed'"
+        );
+    }
+
+    /// `coverage` carrying line numbers is a DELIBERATE BREAKING CHANGE to the
+    /// worker protocol, pinned here so it is a decision rather than a surprise.
+    ///
+    /// It is safe to break because nothing external speaks this protocol: it is
+    /// internal to a single workspace at version 0.1.0 with no release, and the
+    /// daemon and the worker it spawns always ship together. A compatibility shim
+    /// would have been worse than useless -- the old shape carries no line numbers
+    /// at all, so accepting it would mean silently running with the feature off.
+    ///
+    /// The failure mode when versions really do skew (a stale editable install of
+    /// `nitro_worker`, which is exactly how this bit during development) is a
+    /// parse error that fails the run loudly, not a run that quietly selects the
+    /// wrong tests.
+    #[test]
+    fn a_worker_response_using_the_old_file_list_coverage_shape_no_longer_parses() {
+        let old = r#"{"results":[],"coverage":{"test_a":["foo.py"]}}"#;
+        assert!(
+            serde_json::from_str::<WorkerResponse>(old).is_err(),
+            "a version-skewed worker must fail loudly, not be silently reinterpreted"
+        );
+    }
+
+    #[test]
+    fn coverage_round_trips_with_its_line_numbers() {
+        let response = WorkerResponse {
+            results: vec![],
+            coverage: HashMap::from([(
+                "test_a".to_string(),
+                HashMap::from([("foo.py".to_string(), vec![2u32, 3])]),
+            )]),
+            import_coverage: HashMap::from([("foo.py".to_string(), vec![1u32])]),
+            error: None,
+            missing_test_ids: vec![],
+            collected_test_ids: None,
+        };
+        let back: WorkerResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(back.coverage["test_a"]["foo.py"], vec![2u32, 3]);
+        assert_eq!(back.import_coverage["foo.py"], vec![1u32]);
+    }
+
+    /// The counterpart to the test above, and the reason `import_coverage` is the
+    /// one field on this struct with no default: a response that omits it must
+    /// FAIL, not quietly parse as "nothing runs at import". Guessing empty there
+    /// would silently reinstate the under-selection it exists to close -- a
+    /// function called by a module-level statement would go back to being depended
+    /// on by nobody.
+    #[test]
+    fn a_worker_response_omitting_import_coverage_is_rejected_rather_than_assumed_empty() {
+        let without = r#"{"results":[],"coverage":{}}"#;
+        assert!(
+            serde_json::from_str::<WorkerResponse>(without).is_err(),
+            "absence of import coverage must never be read as 'there is none'"
         );
     }
 

@@ -1255,6 +1255,55 @@ def test_worker_coexists_with_a_target_repo_that_runs_its_own_coverage(tmp_path:
     assert "alpha.py" not in beta_cov
 
 
+def test_worker_reports_import_time_code_in_import_coverage(tmp_path: Path):
+    """Pins the `pytest_sessionstart` fix: tracing must start before collection,
+    so a function CALLED from module-level code (not just the module-level
+    statement itself) is measured and reported back under `import_coverage`,
+    keyed by file, even though no test's coverage context was ever open while
+    it ran. Before that fix, tracing only started at `pytest_runtestloop` --
+    after collection -- so this line was never recorded anywhere at all, and
+    `import_coverage` for this file would come back without it (or absent
+    entirely).
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "helper.py").write_text(
+        textwrap.dedent(
+            """
+            def compute():
+                return 1 + 1
+
+            RESULT = compute()  # runs at import/collection time, in no test's context
+            """
+        )
+    )
+    (project / "test_uses_helper.py").write_text(
+        textwrap.dedent(
+            """
+            from helper import RESULT
+
+            def test_result():
+                assert RESULT == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None
+    assert len(response["results"]) == 1
+    assert response["results"][0]["passed"] is True
+    import_coverage = response["import_coverage"]
+    assert "helper.py" in import_coverage, (
+        f"helper.py's import-time execution was not recorded at all: {import_coverage}"
+    )
+    # Line 2 is `return 1 + 1`, inside `compute()` -- only reachable if tracing
+    # was active before collection ran `RESULT = compute()`.
+    assert 2 in import_coverage["helper.py"], (
+        f"compute()'s body must be measured as import-time-executed: {import_coverage}"
+    )
+
+
 def test_worker_attributes_a_shared_helper_to_every_test_that_uses_it(tmp_path: Path):
     """Two tests that both call the SAME helper must BOTH report the helper's file.
 
@@ -1550,6 +1599,61 @@ def test_worker_reports_whether_each_test_actually_executed(tmp_path: Path):
             f"a test that never ran its body must not be reported as having executed, or nitro's "
             f"result cache would treat a skip as a confirmed pass: {result}"
         )
+
+
+def test_worker_reports_the_line_numbers_each_test_executed_not_just_the_file(tmp_path: Path):
+    """Per-test coverage must carry LINE NUMBERS, per file, not merely file names.
+
+    This is what lets the daemon tell "this file changed" apart from "this file
+    changed somewhere this test can reach". Without it, appending a comment to a
+    module re-runs every test that has ever executed a line in it -- which is
+    exactly what nitro used to do, and what made it benchmark several times slower
+    than pytest-testmon on a session of inert edits.
+
+    The assertions are on the EXACT lines, not on "some lines were reported": a
+    plausible-but-wrong implementation (reporting every executable line in the
+    file rather than the ones this test's own context executed) would satisfy any
+    weaker check while destroying the per-test attribution the whole graph is
+    built on. `alpha` and `beta` live in one file precisely so that a test calling
+    only `alpha` must come back with only `alpha`'s lines.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    # 1 def alpha(n):
+    # 2     total = n + 1
+    # 3     return total
+    # 4
+    # 5
+    # 6 def beta(n):
+    # 7     return n - 1
+    (project / "lib.py").write_text(
+        "def alpha(n):\n    total = n + 1\n    return total\n\n\ndef beta(n):\n    return n - 1\n"
+    )
+    (project / "test_lib.py").write_text(
+        textwrap.dedent(
+            """
+            from lib import alpha
+
+            def test_alpha():
+                assert alpha(1) == 2
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None, response
+    covered = response["coverage"]["test_lib.py::test_alpha"]
+    assert isinstance(covered, dict), (
+        f"coverage must map each file to its executed lines, got {covered!r}"
+    )
+    assert covered["lib.py"] == [2, 3], (
+        "only the body of the function this test actually called may be reported -- "
+        f"the def lines run at import, and beta is never called: {covered}"
+    )
+    # The test file itself is covered too, and its own lines must be reported the
+    # same way, since a test file is just another file the graph tracks.
+    assert covered["test_lib.py"], covered
 
 
 def _find_pyc_files(root: Path):

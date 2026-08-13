@@ -373,7 +373,10 @@ def response_for(ids):
             {{"id": i, "passed": True, "duration_ms": 1, "failure_detail": None}}
             for i in ids
         ],
-        "coverage": {{i: ["shared.py", i.split("::")[0]] for i in ids}},
+        "coverage": {{
+            i: {{"shared.py": [2], i.split("::")[0]: [1]}} for i in ids
+        }},
+        "import_coverage": {{}},
         "error": None,
         "missing_test_ids": [],
     }}
@@ -392,7 +395,13 @@ def main():
             # The pool's warm-up ping: answer immediately, record nothing.
             sys.stdout.write(
                 json.dumps(
-                    {{"results": [], "coverage": {{}}, "error": None, "missing_test_ids": []}}
+                    {{
+                        "results": [],
+                        "coverage": {{}},
+                        "import_coverage": {{}},
+                        "error": None,
+                        "missing_test_ids": [],
+                    }}
                 )
                 + "\n"
             )

@@ -106,6 +106,61 @@ pub struct DependencyGraph {
     /// cache-eligible until it next runs and passes.
     #[serde(default)]
     pass_fingerprints: HashMap<String, Vec<String>>,
+    /// file path -> test ID -> the hashes of the regions of that file the test
+    /// actually depends on, as of the last run in which the test executed.
+    ///
+    /// This is what turns "this file changed" into "this file changed in a way
+    /// this test can see". `file_to_tests` alone can only answer the first, which
+    /// is why a comment appended to a 6000-line module used to re-run every test
+    /// that had ever touched it. The hashes themselves are opaque here on purpose:
+    /// `crate::pyblocks` decides what a region is and how it is hashed, and this
+    /// module only ever asks whether a recorded hash is still among the ones the
+    /// file currently offers.
+    ///
+    /// Three properties keep this from ever under-selecting:
+    ///
+    /// - ABSENCE MEANS SELECT. No entry for a (file, test) pair -- a
+    ///   non-Python file, a file whose structure could not be scanned
+    ///   confidently, a graph written before this field existed, a test whose
+    ///   coverage was recorded by a `--base-ref` run -- resolves to the old
+    ///   behavior: the test is selected whenever the file changes.
+    /// - REPLACED, NEVER ACCUMULATED. Recording overwrites a (file, test) entry
+    ///   rather than merging into it, because the hashes describe one specific
+    ///   content and merging in an older content's hashes would leave hashes that
+    ///   can never be satisfied again. That would be safe (the test would simply
+    ///   always be selected) but it would silently undo this whole feature.
+    /// - EMPTY MEANS SELECT. An entry recorded as an empty list is treated
+    ///   exactly like a missing one, so no arrangement of empty data can ever
+    ///   satisfy the subset check vacuously.
+    ///
+    /// `#[serde(default)]` so a `.nitro/graph.json` written before this field
+    /// existed still loads; it comes back empty, which is the pre-feature
+    /// behavior, and refills as tests run.
+    #[serde(default)]
+    file_test_regions: HashMap<String, HashMap<String, Vec<String>>>,
+    /// file path -> the regions of that file that ran at IMPORT time, as of the
+    /// last run that measured it. Every test covering the file depends on all of
+    /// them, so this is stored once per file rather than repeated per test.
+    ///
+    /// Import-time code -- a function called by a module-level assignment, by a
+    /// class body, or by a decorator -- belongs to no test by construction: it runs
+    /// before any test's coverage context is open. So per-test regions alone can
+    /// never account for it, and without this a change to such a function selected
+    /// nothing at all.
+    ///
+    /// EMPTY (but present) means "this file was measured and has no
+    /// import-executed definitions" -- the ordinary case, and vacuously
+    /// satisfied. ABSENT means "this file has never been measured at all",
+    /// which is NOT the same claim and is NOT satisfied: it resolves toward
+    /// running every test that covers the file, same as any other unmeasured
+    /// dependency (see `record_import_regions`'s doc for why `None` must
+    /// never overwrite a present entry with absence). The field rename above
+    /// (from `file_test_blocks`) is what stops a `graph.json` written before
+    /// this existed from pairing stale per-test regions with a missing
+    /// import map -- such a graph now loads with no region data at all and
+    /// over-selects once.
+    #[serde(default)]
+    file_import_regions: HashMap<String, Vec<String>>,
 }
 
 /// Fingerprint of a test's complete dependency set at a given moment: a BLAKE3
@@ -163,6 +218,66 @@ impl DependencyGraph {
                 .entry(file.clone())
                 .or_default()
                 .insert(test_id.to_string());
+        }
+    }
+
+    /// Records which regions of `file` the test `test_id` depends on, replacing
+    /// whatever was recorded for that pair before (see the `file_test_regions`
+    /// field comment for why replacement, not accumulation).
+    ///
+    /// `None` -- the file has no usable block structure, or the test's line
+    /// numbers could not be resolved against it -- deliberately ERASES any
+    /// previous entry rather than leaving it in place. A stale entry describing
+    /// content nitro can no longer verify is precisely the shape of record that
+    /// could declare a test unaffected by a change it really does see.
+    ///
+    /// Callers must pass regions derived from the content the test actually
+    /// executed against (the pre-run scan), never from a later re-read.
+    pub fn record_covered_regions(
+        &mut self,
+        test_id: &str,
+        file: &str,
+        regions: Option<Vec<String>>,
+    ) {
+        match regions {
+            Some(regions) if !regions.is_empty() => {
+                self.file_test_regions
+                    .entry(file.to_string())
+                    .or_default()
+                    .insert(test_id.to_string(), regions);
+            }
+            _ => {
+                if let Some(per_test) = self.file_test_regions.get_mut(file) {
+                    per_test.remove(test_id);
+                    if per_test.is_empty() {
+                        self.file_test_regions.remove(file);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records which regions of `file` ran at import time, replacing whatever was
+    /// recorded for it before. Applies to every test covering the file.
+    ///
+    /// `Some(regions)` -- including an EMPTY vec -- means this run actually measured
+    /// `file`'s import-time behavior and found exactly `regions` (possibly none) of
+    /// it executed. That is positive evidence and is stored as-is: an empty vec is a
+    /// real "measured, nothing to see" record, distinct from having no record at
+    /// all, and `import_intact`'s absence check (`graph.rs`) relies on that
+    /// distinction to treat a genuinely-measured-empty file as satisfied while still
+    /// treating a never-measured file as uncertain.
+    ///
+    /// `None` means this run did NOT measure `file` at all -- not imported this time,
+    /// or its import lines could not be resolved against the scan -- and leaves any
+    /// existing record untouched. Unlike `record_covered_regions`, `None` here must
+    /// never erase: a selective run only measures what its own tests import, so
+    /// erasing on every file it didn't touch would silently destroy the only
+    /// evidence recorded for the rest of the tree, reopening the exact hole this
+    /// mechanism exists to close.
+    pub fn record_import_regions(&mut self, file: &str, regions: Option<Vec<String>>) {
+        if let Some(regions) = regions {
+            self.file_import_regions.insert(file.to_string(), regions);
         }
     }
 
@@ -303,6 +418,36 @@ impl DependencyGraph {
     /// a selection that's a strict subset of what's actually needed; when in doubt
     /// it must over-select, never under-select.
     pub fn impacted_tests(&self, changed_files: &[String]) -> SelectionResult {
+        self.impacted_tests_with_regions(changed_files, None)
+    }
+
+    /// `impacted_tests`, refined by what each changed file currently contains.
+    ///
+    /// `available` maps a changed file to the complete set of region hashes its
+    /// CURRENT content offers (`pyblocks::FileBlocks::available_hashes`). A test
+    /// covering that file is skipped only when every region it was recorded as
+    /// depending on is still among them -- i.e. when the file changed somewhere
+    /// this test cannot reach. Comparison is by content identity, never by
+    /// position, so a region that merely moved still counts as present.
+    ///
+    /// Everything about this narrowing fails toward selecting:
+    ///
+    /// - The unknown-file fallback is evaluated FIRST and is untouched. A changed
+    ///   file the graph has no coverage for still runs every known test, which is
+    ///   the case that keeps `__init__.py`-style collection-time-only files safe.
+    /// - `None` for `available`, or no entry for a file, means "no information",
+    ///   and the file selects every test covering it exactly as before. The
+    ///   `--base-ref` path passes `None` and is therefore bit-for-bit unchanged.
+    /// - No recorded regions for a (file, test) pair means the same thing.
+    ///
+    /// So the only way a test is dropped from the selection is on positive
+    /// evidence, recorded from a real run, that the content it depends on is still
+    /// there.
+    pub fn impacted_tests_with_regions(
+        &self,
+        changed_files: &[String],
+        available: Option<&HashMap<String, HashSet<String>>>,
+    ) -> SelectionResult {
         if changed_files.is_empty() {
             return SelectionResult {
                 test_ids: vec![],
@@ -330,8 +475,39 @@ impl DependencyGraph {
 
         let mut selected: HashSet<String> = HashSet::new();
         for file in changed_files {
-            if let Some(tests) = self.file_to_tests.get(file) {
-                selected.extend(tests.iter().cloned());
+            let Some(tests) = self.file_to_tests.get(file) else {
+                continue;
+            };
+            let present = available.and_then(|a| a.get(file));
+            let recorded = self.file_test_regions.get(file);
+            // Import-time regions apply to EVERY test covering this file, so they
+            // are checked once here rather than per test. If any of them is gone,
+            // no test covering the file can be skipped: import-time code runs for
+            // all of them.
+            // ABSENCE MEANS UNCERTAIN, NOT "NOTHING TO SEE HERE". No record for a
+            // file means nitro has never measured what that file runs at import --
+            // which is not evidence that it runs nothing, and reading it that way
+            // is what let one selective run silently reinstate the import-time
+            // hole. A file that genuinely has no import-executed definitions gets
+            // an explicit EMPTY record from the run that measured it, and an empty
+            // record is vacuously satisfied. So "measured, nothing" and "never
+            // measured" are now different states, and only the first can let a test
+            // be skipped.
+            let import_intact = match (present, self.file_import_regions.get(file)) {
+                (Some(present), Some(regions)) => regions.iter().all(|r| present.contains(r)),
+                _ => false,
+            };
+            for test in tests {
+                let unaffected = import_intact
+                    && match (present, recorded.and_then(|r| r.get(test))) {
+                        (Some(present), Some(regions)) => {
+                            !regions.is_empty() && regions.iter().all(|r| present.contains(r))
+                        }
+                        _ => false,
+                    };
+                if !unaffected {
+                    selected.insert(test.clone());
+                }
             }
         }
         let mut ids: Vec<String> = selected.into_iter().collect();
@@ -366,6 +542,15 @@ impl DependencyGraph {
         for tests in self.file_to_tests.values_mut() {
             tests.remove(test_id);
         }
+        // The same removal for the region records, through the same loop shape
+        // rather than a second mechanism: a pruned test that kept its recorded
+        // regions would leave `graph.json` growing forever with entries for a
+        // test the graph has otherwise forgotten, and would hand a resurrected ID
+        // (same name, new body) a dependency record describing the OLD body.
+        self.file_test_regions.retain(|_, per_test| {
+            per_test.remove(test_id);
+            !per_test.is_empty()
+        });
         // A pruned test has been confirmed gone from the codebase, so its cached
         // passes describe a test that no longer exists. Dropping them keeps the
         // cache from ever answering for an ID the graph has otherwise forgotten,
