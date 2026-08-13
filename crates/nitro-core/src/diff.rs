@@ -138,18 +138,35 @@ pub fn changed_files(repo_path: &Path, base_ref: Option<&str>) -> anyhow::Result
 /// derived-artifact shape (a dependency install only changes because a
 /// scanned manifest changed), it is near-universally gitignored, and an npm
 /// install mid-session must not read as ten thousand changed files.
+/// The test-tool artifacts (`.testmondata`, `.coverage*`, `.hypothesis`,
+/// `.mypy_cache`, `.ruff_cache`, `.tox`) are the same derived-churn shape
+/// found the hard way: pytest-testmon rewrites `.testmondata` on every run,
+/// the file is rarely gitignored, and one testmon invocation in the same
+/// tree made EVERY following nitro run fall back to the full suite ("no
+/// coverage data for .testmondata; running all 1978 known tests") --
+/// reproduced live on click, and it silently handicapped a whole benchmark
+/// fleet before being caught. None of these can alter a test's outcome;
+/// they only ever change because a tool ran.
 const NEVER_SCANNED_COMPONENTS: &[&str] = &[
     ".git",
     ".nitro",
     "__pycache__",
     ".pytest_cache",
     "node_modules",
+    ".testmondata",
+    ".hypothesis",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
 ];
 
 fn is_never_scanned(rel_path: &str) -> bool {
-    rel_path
-        .split('/')
-        .any(|component| NEVER_SCANNED_COMPONENTS.contains(&component))
+    rel_path.split('/').any(|component| {
+        NEVER_SCANNED_COMPONENTS.contains(&component)
+            // `.coverage` plus its parallel-mode variants (`.coverage.host.pid.rand`),
+            // which no fixed list can enumerate.
+            || component.starts_with(".coverage")
+    })
 }
 
 /// Recursion limit for nested submodules. Nesting more than a level or two is
@@ -654,6 +671,27 @@ mod tests {
             "githubs/thing.py",
         ] {
             assert!(!is_presumed_inert(live), "{live} must NOT be inert");
+        }
+    }
+
+    /// The benchmark-fleet finding, pinned: one testmon (or coverage.py) run
+    /// in the same tree must not make every later nitro run fall back.
+    #[test]
+    fn test_tool_artifacts_are_never_scanned() {
+        for artifact in [
+            ".testmondata",
+            ".coverage",
+            ".coverage.myhost.12345.789",
+            ".hypothesis/examples/deadbeef",
+            ".mypy_cache/3.14/foo.meta.json",
+            ".tox/py314/lib/thing.py",
+        ] {
+            assert!(is_never_scanned(artifact), "{artifact} must be excluded");
+        }
+        // Names that merely resemble artifacts stay scanned: a project source
+        // file named coverage.py is real code.
+        for real in ["coverage.py", "src/coverage.py", "tests/test_tox.py"] {
+            assert!(!is_never_scanned(real), "{real} must stay scanned");
         }
     }
 }
