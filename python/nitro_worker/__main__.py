@@ -703,6 +703,207 @@ class _SingleIdCollectPlugin:
         self.collection_finished = True
 
 
+class _WholeSuiteCollectPlugin:
+    """Used only by `_collect_tests`: records what a no-explicit-targets
+    `pytest --collect-only` pass actually resolved to, plus the signals needed to
+    decide whether that answer can be trusted.
+
+    The list itself comes from `session.items` at `pytest_collection_finish`, and
+    the choice of that hook over the `pytest_itemcollected` /
+    `pytest_collection_modifyitems` union that `_SingleIdCollectPlugin` uses is
+    load-bearing, because the two plugins are answering opposite questions.
+    `_SingleIdCollectPlugin` asks "does this ID exist at all", so it wants the
+    WIDEST possible view and unions every signal -- an ID seen anywhere means "not
+    gone". This plugin asks "what would a run execute", so it wants the NARROWEST
+    accurate view: the item list after every `pytest_collection_modifyitems`
+    implementation has run. `pytest_itemcollected` fires during pytest's `genitems`
+    walk, BEFORE `modifyitems`, so a union would resurrect items the target repo
+    deliberately deselected (a `-m` marker expression in its own `addopts`, a
+    conftest that filters `items[:]`) -- and naming a deselected ID explicitly on
+    the command line RUNS it. That would make a pooled fallback execute strictly
+    more tests than the sequential one it replaces: a different answer, not a
+    faster one. `pytest_collection_finish` fires after `modifyitems`, and
+    `session.items` at that point is precisely the list `pytest_runtestloop` is
+    about to be handed.
+
+    The trust signals mirror `_SingleIdCollectPlugin`'s, with ONE deliberate
+    difference: a SKIPPED collect report is not disqualifying here.
+
+    A module that opts itself out at import time -- `pytest.importorskip(...)`, or
+    `pytest.skip(..., allow_module_level=True)` -- produces `skipped=True` with zero
+    items. For `_check_single_id` that is fatally ambiguous, because pytest never
+    looked inside the module for names and therefore said nothing about whether a
+    particular ID exists. Here the question is different and the same fact answers
+    it cleanly: pytest will not run anything from that module, and it will not run
+    anything from it in the real fallback run either, because BOTH passes perform
+    the identical no-argument discovery from the same working directory. Excluding
+    it from the list is not an omission, it is the correct answer. A FAILED collect
+    report is disqualifying, because that is a module pytest tried and could not
+    read -- the run itself would have failed too, and the whole list is then
+    suspect.
+    """
+
+    def __init__(self):
+        self.item_ids = []
+        self.rootpath = None
+        self.collection_error = False
+        self.session_started = False
+        self.collection_finished = False
+
+    def pytest_sessionstart(self, session):
+        self.session_started = True
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.collection_error = True
+
+    def pytest_collection_finish(self, session):
+        self.collection_finished = True
+        self.item_ids = [item.nodeid for item in session.items]
+        # Captured because a node ID is only meaningful RELATIVE TO ROOTDIR, and
+        # the caller is going to hand these IDs back to pytest as command-line
+        # targets resolved from the WORKING DIRECTORY. Those are the same string
+        # only when rootdir is the working directory. See `_collect_tests`.
+        self.rootpath = str(getattr(session.config, "rootpath", "") or "")
+
+
+def _collect_response(test_ids, error):
+    """The one response shape a `collect_only` probe ever produces.
+
+    `collected_test_ids` is ALWAYS a list here, never absent, even when `error` is
+    set. That is what lets the caller tell "this worker understands the probe and
+    is telling me the answer is untrustworthy" apart from "this worker predates the
+    probe and just ran the whole suite instead" -- the latter is the only way the
+    field can be missing. See `WorkerResponse::collected_test_ids` on the Rust side.
+    """
+    return {
+        "results": [],
+        "coverage": {},
+        "error": error,
+        "missing_test_ids": [],
+        "collected_test_ids": test_ids,
+    }
+
+
+def _collect_tests():
+    """Discover, live, exactly which tests a `test_ids: None` ("run everything")
+    command would execute right now -- without executing them.
+
+    This exists so the daemon can spread a full-suite safety-fallback run across a
+    pool of workers instead of running it on one. Partitioning needs a concrete list
+    of IDs, and the ONLY list that preserves the completeness of today's fallback is
+    the one pytest itself produces from the same discovery it would perform for the
+    real run: same working directory, same config, same conftests, same
+    `testpaths`/`python_files`/`norecursedirs`/`collect_ignore`, same
+    `modifyitems` hooks, no explicit targets. Any list assembled from remembered
+    state instead -- e.g. every test ID a dependency graph has previously recorded
+    coverage for -- is a list that cannot contain a test function or test file added
+    since it was last written, and partitioning against it would silently drop that
+    brand-new test from a run whose entire purpose is to be complete.
+
+    No coverage instrumentation is installed for this pass, deliberately: nothing is
+    executed, so there is nothing to attribute, and the real run that follows
+    re-imports everything from scratch anyway (`_run_tests` calls
+    `_purge_project_modules` first). It is also the reason this pass is much cheaper
+    than the run it plans.
+
+    That re-import has a consequence worth stating: collection IS importing, so on
+    whichever worker answers the probe, every test module's IMPORT-TIME side effects
+    execute twice for one fallback -- once here, once in the run. Test bodies do not
+    (pinned by `test_collect_only_does_not_execute_anything`), and module-level side
+    effects are already a thing pytest users are warned about, but a module that
+    e.g. appends to a file on import will do it one extra time on that one worker.
+
+    Every failure mode returns an `error` rather than raising, and every path
+    returns a response, so `main` always writes exactly one line per command. A
+    missing line would leave the daemon blocked on a read until its own timeout
+    fired -- turning a speed feature into a stall.
+    """
+    _purge_project_modules()
+    plugin = _WholeSuiteCollectPlugin()
+    try:
+        exit_code = pytest.main(
+            ["--collect-only", "-q", "-p", "no:terminalreporter"], plugins=[plugin]
+        )
+    except Exception as e:  # noqa: BLE001 -- see `_check_single_id` for the same reasoning
+        # `pytest.main` normally converts failures into an exit code, but it can
+        # still raise straight through (e.g. an unimportable plugin named in the
+        # target repo's own `addopts`). That establishes nothing about the suite,
+        # and must never kill this long-lived worker.
+        return _collect_response([], f"pytest raised during collection: {e}")
+
+    if plugin.collection_error:
+        return _collect_response(
+            [], "a collect report failed -- at least one module could not be collected"
+        )
+    if not (plugin.session_started and plugin.collection_finished):
+        # A broken `conftest.py`, a bad plugin, or any other setup-level failure
+        # aborts before collection completes, so `session.items` describes nothing.
+        return _collect_response(
+            [], "pytest did not reach and complete a collection phase"
+        )
+    # THE ADDRESSABILITY PRECONDITION. A node ID is relative to pytest's ROOTDIR,
+    # and the caller is going to hand these IDs straight back to pytest as
+    # command-line targets, resolved from the WORKING DIRECTORY. Those two are the
+    # same string only when rootdir IS the working directory.
+    #
+    # pytest resolves rootdir by walking the working directory's ANCESTORS for an
+    # inifile anchor, so an anchor in any parent directory pulls rootdir above cwd
+    # -- the ordinary shape of a monorepo sub-package, or any repo whose packaging
+    # config sits at the root while nitro is run inside a package. The IDs then come
+    # back prefixed (`sub/test_x.py::test_a`) and none of them resolve from cwd.
+    # Measured on pytest 9.0.3 (see `ROOTDIR_ANCHORS` in the worker's tests): a
+    # parent `pytest.ini`, `setup.py`, or `pyproject.toml` anchors it even with no
+    # pytest config in it at all, and a `tox.ini`/`setup.cfg` anchors it only when
+    # it carries a `[pytest]`/`[tool:pytest]` section. This check does not depend on
+    # that list being complete -- it asks pytest where rootdir actually landed.
+    #
+    # Left unchecked that is not a slow run, it is a silent catastrophe, and the
+    # whole chain was reproduced end to end: pytest cannot find any target and exits
+    # 4; `_run_tests`' stale-ID self-heal then asks `_check_single_id` about each
+    # one; that helper sees `os.path.exists("sub/test_x.py")` is False from cwd and
+    # -- correctly, by its own rules -- confirms every ID GONE; the worker answers
+    # `error: None, results: [], missing_test_ids: <the entire suite>`; and the
+    # daemon prunes the whole graph, advances the file-hash baseline as though the
+    # edit had been tested, and reports a clean run with zero failures. The graph is
+    # then empty, so every later run falls back, probes, and does it again. The
+    # sequential fallback this feature replaces was IMMUNE, because it named no IDs
+    # at all -- so the one path that must never be lost is exactly the one that
+    # would have been lost.
+    #
+    # Two independent checks, because they fail for different reasons and either
+    # alone would be a single point of failure. Both err only toward `Sequential`,
+    # which costs speed and nothing else.
+    cwd = os.path.realpath(os.getcwd())
+    if plugin.rootpath and os.path.realpath(plugin.rootpath) != cwd:
+        # The exact structural condition. rootdir is always cwd or an ancestor of
+        # it, so "not equal" means "an ancestor", which means "prefixed IDs".
+        return _collect_response(
+            [],
+            "pytest's rootdir is not the working directory "
+            f"({plugin.rootpath!r} vs {os.getcwd()!r}), so collected node IDs are "
+            "rootdir-relative and cannot be used as targets from here",
+        )
+    unaddressable = next(
+        (i for i in plugin.item_ids if not os.path.exists(i.split("::")[0])), None
+    )
+    if unaddressable is not None:
+        # Belt and braces: whatever else could ever make an ID unusable as a target
+        # -- a plugin rewriting node IDs, a future pytest changing how they are
+        # composed -- shows up here without needing to have been predicted.
+        return _collect_response(
+            [],
+            f"collected node ID {unaddressable!r} does not resolve to a file in the "
+            "working directory, so this collection cannot be used as a target list",
+        )
+    # 0 = collected something, 5 = NO_TESTS_COLLECTED, which is a legitimate empty
+    # answer for a project with no tests, not a failure. Anything else (2/3/4) means
+    # pytest could not complete the pass.
+    if int(exit_code) not in (0, 5):
+        return _collect_response([], f"pytest exited with code {int(exit_code)} during collection")
+    return _collect_response(list(plugin.item_ids), None)
+
+
 _VALID = "valid"
 _STALE = "stale"
 _INCONCLUSIVE = "inconclusive"
@@ -1071,7 +1272,17 @@ def main():
             continue
         command = json.loads(line)
         if command.get("cmd") == "run_tests":
-            response = _run_tests(command.get("test_ids"))
+            # `collect_only` rides on `run_tests` rather than being its own `cmd`
+            # value on purpose -- see `WorkerCommand::RunTests::collect_only` on the
+            # Rust side. The short version: an unrecognised `cmd` gets no reply at
+            # all from this loop, so a worker predating a new command would leave
+            # the daemon reading a pipe that never produces a line. Riding on
+            # `run_tests` means such a worker instead ignores the flag and runs the
+            # whole suite, which is exactly the work the probe was planning.
+            if command.get("collect_only"):
+                response = _collect_tests()
+            else:
+                response = _run_tests(command.get("test_ids"))
             sys.stdout.write(json.dumps(response) + "\n")
             sys.stdout.flush()
 

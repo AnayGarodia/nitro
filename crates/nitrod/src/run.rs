@@ -308,9 +308,18 @@ pub fn all_cached(
 /// observed -- over-invalidation, in the safe direction, costing one real run of a
 /// test that might not have needed one.
 ///
-/// Only for a `Selective` dispatch. A fallback run passes no explicit IDs and stays
-/// on the primary worker alone (see `crate::pool::WorkerPool::run_tests`), so it
-/// has no siblings whose results could be discarded.
+/// Applies to a fallback run too, not only a `Selective` one. A fallback passes no
+/// explicit IDs to `crate::pool::WorkerPool::run_tests`, but the pool now derives
+/// them itself from a live pytest collection and partitions them, so a fallback has
+/// siblings whose observed results can be lost in exactly the same way. That is why
+/// the caller reads the dispatched list off `WorkerPool::dispatched` rather than
+/// from the request: the request no longer knows.
+///
+/// An empty `dispatched` means nothing was handed to a worker whose outcome could
+/// have been observed and lost -- a sequential fallback (which names no IDs and,
+/// being one process, delivers either all its results or none), or a failure before
+/// any dispatch at all. There is nothing to wipe, so there is nothing to persist
+/// either.
 ///
 /// Records NO file hashes, deliberately: this is an errored run, the hashes stay
 /// stale, and the next run therefore re-selects exactly these tests. That is what
@@ -320,6 +329,9 @@ pub fn invalidate_dispatched(
     graph: &mut DependencyGraph,
     dispatched: &[String],
 ) {
+    if dispatched.is_empty() {
+        return;
+    }
     for test_id in dispatched {
         graph.record_non_pass(test_id);
     }

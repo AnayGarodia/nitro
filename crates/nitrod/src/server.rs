@@ -16,9 +16,10 @@ use tokio::sync::Mutex;
 /// lifetime.
 ///
 /// The pool starts as exactly one warm worker (the process the daemon has always
-/// had) and grows on demand, only for selections large enough to earn the extra
-/// processes. See `crate::pool` for the sizing rules and for why a fallback
-/// "run everything" run always stays on the primary worker.
+/// had) and grows on demand, only for runs large enough to earn the extra
+/// processes. See `crate::pool` for the sizing rules, and for how a fallback
+/// "run everything" run gets a list of IDs to spread over them without giving up
+/// the completeness of letting pytest discover the suite itself.
 type ProjectState = Arc<Mutex<HashMap<PathBuf, (WorkerPool, DependencyGraph)>>>;
 
 /// Ceiling on a single worker round trip. The worker's own `read_line` has no
@@ -208,12 +209,12 @@ async fn handle_run_with_config(
     // by the same ceiling a sequential batch was -- which is the right comparison,
     // since the pool exists to make that batch finish sooner, not to be allowed
     // longer.
-    // Kept for the error arms below, which have to know exactly which tests were
-    // dispatched into a run whose outcomes never came back -- see
-    // `run::invalidate_dispatched`. `None` (a fallback run) stays `None`: it has no
-    // explicit IDs, and runs on the primary worker alone, so it cannot lose a
-    // sibling partition's observed results.
-    let dispatched = test_ids.clone();
+    // Which tests were dispatched into a run whose outcomes never came back is
+    // read off the POOL in the error arms below (`WorkerPool::dispatched`), not
+    // from `test_ids` here. A fallback run passes `None` and yet can now be
+    // partitioned across workers -- the pool derives its IDs from a live pytest
+    // collection this function never sees -- so `test_ids` is no longer a complete
+    // record of what was dispatched. The pool records it at dispatch time instead.
     let timeout_result =
         tokio::time::timeout(worker_timeout, pool.run_tests(test_ids, &pool_config)).await;
 
@@ -245,11 +246,10 @@ async fn handle_run_with_config(
             // before the graph is discarded -- a pooled run can have received a real
             // failure from one worker and then been failed by another, and that
             // observation must not be lost while a stale passing fingerprint
-            // survives. See `run::invalidate_dispatched`. Dropping `_pool` still
+            // survives. See `run::invalidate_dispatched`. Dropping the pool still
             // kills every process in it.
-            let evicted = state.remove(&path);
-            if let (Some((_pool, mut graph)), Some(ids)) = (evicted, dispatched) {
-                run::invalidate_dispatched(&path, &mut graph, &ids);
+            if let Some((pool, mut graph)) = state.remove(&path) {
+                run::invalidate_dispatched(&path, &mut graph, pool.dispatched());
             }
             return ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
@@ -280,9 +280,8 @@ async fn handle_run_with_config(
             // before another one hung, and that observation dies with the cancelled
             // future. Every dispatched test's outcome is unknown here, and unknown
             // resolves toward running.
-            let evicted = state.remove(&path);
-            if let (Some((_pool, mut graph)), Some(ids)) = (evicted, dispatched) {
-                run::invalidate_dispatched(&path, &mut graph, &ids);
+            if let Some((pool, mut graph)) = state.remove(&path) {
+                run::invalidate_dispatched(&path, &mut graph, pool.dispatched());
             }
             return ClientResponse::Error {
                 message: format!(
@@ -1315,6 +1314,18 @@ mod tests {
     /// every test in the project (they all cover `shared.py`), which is exactly
     /// the shape a pool is meant to handle.
     fn write_wide_fixture_project(dir: &std::path::Path, files: usize, per_file: usize) {
+        write_wide_fixture_project_without_git(dir, files, per_file);
+        git_init_and_commit(dir);
+    }
+
+    /// The same fixture, but leaving the git repository to the caller -- for tests
+    /// that need the repo (and any packaging anchor) to live in a PARENT directory
+    /// rather than in the project directory itself.
+    fn write_wide_fixture_project_without_git(
+        dir: &std::path::Path,
+        files: usize,
+        per_file: usize,
+    ) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("shared.py"), "def step(n):\n    return n + 1\n").unwrap();
         for file in 0..files {
@@ -1333,7 +1344,6 @@ mod tests {
             }
             fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
         }
-        git_init_and_commit(dir);
     }
 
     fn git_init_and_commit(dir: &std::path::Path) {
@@ -1476,8 +1486,11 @@ mod tests {
             let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
 
             // Run 1: nothing is known yet, so this falls back and runs everything,
-            // recording coverage for every test. The fallback path is single-worker
-            // by construction in both arms (no explicit IDs exist to partition).
+            // recording coverage for every test. Since fallback runs are pooled too
+            // (see `a_pooled_fallback_run_produces_exactly_the_same_results_and_coverage_as_the_sequential_one`),
+            // this step already differs between the two arms -- which is fine and
+            // in fact useful here: the selective run compared below therefore starts
+            // from a graph each arm built its own way.
             match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
             {
                 ClientResponse::RunResult(r) => {
@@ -1567,6 +1580,514 @@ mod tests {
             persisted_coverage(&pooled_dir).len(),
             expected_total,
             "sanity: every test must have persisted coverage, otherwise the comparison above is vacuous"
+        );
+    }
+
+    /// A pool config wide enough that a 36-test / 6-file fixture genuinely has to
+    /// be split, without depending on how many cores the machine running the tests
+    /// happens to have.
+    fn forced_pool_config() -> PoolConfig {
+        PoolConfig {
+            max_workers: 4,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        }
+    }
+
+    /// THE LOAD-BEARING PROOF for parallel execution of a FALLBACK run -- the
+    /// counterpart of the selective-run equivalence test above, and the one that
+    /// matters most in practice, because a full-suite fallback is where nitro
+    /// spends the overwhelming majority of its remaining time.
+    ///
+    /// A fallback carries no selected IDs. To spread it over a pool the pool has to
+    /// produce a list itself, and it does that by asking pytest, live, what it would
+    /// run right now (see `crate::pool`'s module doc for why nothing remembered may
+    /// be used instead). This test is what pins that the substitution changed
+    /// nothing observable: two byte-identical projects, the first (falling back) run
+    /// driven through each, one on a forced pool and one on the single-worker path,
+    /// then every observable compared -- the client-visible summary, each test's
+    /// pass/fail outcome, and per-test coverage as it landed in the persisted
+    /// `.nitro/graph.json`.
+    ///
+    /// The fixture is half-failing by construction, so an outcome attributed to the
+    /// wrong test shows up; with all-green results, swapping two tests' verdicts
+    /// would be invisible.
+    #[tokio::test]
+    async fn a_pooled_fallback_run_produces_exactly_the_same_results_and_coverage_as_the_sequential_one(
+    ) {
+        let files = 6;
+        let per_file = 6;
+        let expected_total = files * per_file;
+
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-equivalence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let pooled_dir = root.join("pooled");
+        let single_dir = root.join("single");
+        write_wide_fixture_project(&pooled_dir, files, per_file);
+        write_wide_fixture_project(&single_dir, files, per_file);
+
+        let timeout = std::time::Duration::from_secs(120);
+        let mut summaries = Vec::new();
+        for (dir, config) in [
+            (&pooled_dir, forced_pool_config()),
+            (&single_dir, PoolConfig::single()),
+        ] {
+            let project_path = dir.to_string_lossy().to_string();
+            let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+            // The first run for a project has no recorded coverage at all, so every
+            // file reads as unknown and the safety invariant fires: this IS the
+            // fallback path, reached the way real runs reach it.
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
+            {
+                ClientResponse::RunResult(r) => {
+                    assert!(
+                        r.fallback_reason.is_some(),
+                        "the first run must fall back, or this test is not exercising the fallback path at all: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "a fallback must run every test in the project, pooled or not: {r:?}"
+                    );
+                    summaries.push(r);
+                }
+                ClientResponse::Error { message: e } => {
+                    panic!("expected a RunResult for the fallback run, got error: {e}")
+                }
+            }
+
+            let locked = state.lock().await;
+            let (pool, _) = locked
+                .get(&PathBuf::from(&project_path))
+                .expect("the project must still be in state");
+            if config.max_workers > 1 {
+                assert!(
+                    pool.size() > 1,
+                    "the pooled arm must actually have partitioned the fallback across several processes, \
+                     otherwise this test compares the sequential path to itself; got {} worker(s)",
+                    pool.size()
+                );
+            } else {
+                assert_eq!(
+                    pool.size(),
+                    1,
+                    "the single-worker arm must never spawn extra workers"
+                );
+            }
+        }
+
+        let pooled = &summaries[0];
+        let single = &summaries[1];
+        assert_eq!(
+            comparable(pooled),
+            comparable(single),
+            "a pooled fallback must report exactly what the sequential fallback reports -- same selected \
+             count, same pass/fail per test, same failure set, same fallback reason. pooled={pooled:?} \
+             single={single:?}"
+        );
+        assert_eq!(
+            pooled.failed,
+            expected_total / 2,
+            "sanity: the fixture is half failing, so the comparison above has teeth"
+        );
+        assert_eq!(
+            persisted_coverage(&pooled_dir),
+            persisted_coverage(&single_dir),
+            "coverage merged from several pool workers must land in the persisted graph exactly as one \
+             sequential worker's would -- same tests, same files per test, nothing dropped, duplicated, or \
+             attributed to the wrong test"
+        );
+        assert_eq!(
+            persisted_coverage(&pooled_dir).len(),
+            expected_total,
+            "sanity: every test must have persisted coverage, otherwise the comparison above is vacuous"
+        );
+    }
+
+    /// The completeness proof, and the reason a pooled fallback partitions a LIVE
+    /// collection rather than anything the graph remembers.
+    ///
+    /// After a first run has built a full graph, a brand-new test file AND a
+    /// brand-new test function inside an already-known file are added. Neither
+    /// exists in any record nitro holds. The next run falls back (the new file is
+    /// unknown), and a pooled fallback must still run both of them -- which it can
+    /// only do if its list came from pytest's own discovery at that moment.
+    ///
+    /// Partitioning against the graph's remembered test IDs would pass every other
+    /// test in this file and silently drop exactly these two, turning a complete
+    /// fallback into an incomplete one. That is the specific failure this asserts
+    /// cannot happen.
+    #[tokio::test]
+    async fn a_pooled_fallback_runs_tests_that_did_not_exist_when_the_graph_was_built() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-new-tests-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_wide_fixture_project(&dir, 6, 6);
+        let project_path = dir.to_string_lossy().to_string();
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = std::time::Duration::from_secs(120);
+        let config = forced_pool_config();
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => assert_eq!(r.selected, 36, "{r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
+        }
+
+        // A whole new test file the graph has never seen...
+        let mut new_file = String::from("from shared import step\n\n");
+        for test in 0..6 {
+            new_file.push_str(&format!(
+                "def test_brand_new_{test}():\n    assert step(1) == 2\n\n"
+            ));
+        }
+        fs::write(dir.join("test_brand_new.py"), new_file).unwrap();
+
+        // ...and a new test function appended to a file the graph DOES know, which
+        // is the subtler half: the file is known, so nothing about it looks new.
+        let mut existing = fs::read_to_string(dir.join("test_mod0.py")).unwrap();
+        existing.push_str("def test_appended_later():\n    assert step(1) == 2\n\n");
+        fs::write(dir.join("test_mod0.py"), existing).unwrap();
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => {
+                assert!(
+                    r.fallback_reason.is_some(),
+                    "the new file is unknown to the graph, so this run must fall back: {r:?}"
+                );
+                assert_eq!(
+                    r.selected, 43,
+                    "a pooled fallback must run all 36 known tests PLUS the 6 in the new file PLUS the one \
+                     appended to a known file -- a list taken from the graph's memory instead of from a live \
+                     collection would have run only the 36 it already knew about: {r:?}"
+                );
+            }
+            ClientResponse::Error { message: e } => {
+                panic!("expected a RunResult for the second fallback run, got error: {e}")
+            }
+        }
+
+        let locked = state.lock().await;
+        let (pool, _) = locked.get(&PathBuf::from(&project_path)).unwrap();
+        assert!(
+            pool.size() > 1,
+            "this must have been a pooled fallback for the assertion above to mean anything, got {} worker(s)",
+            pool.size()
+        );
+
+        let covered: Vec<String> = persisted_coverage(&dir)
+            .into_iter()
+            .map(|(test, _)| test)
+            .collect();
+        for new_id in [
+            "test_brand_new.py::test_brand_new_0",
+            "test_mod0.py::test_appended_later",
+        ] {
+            assert!(
+                covered.contains(&new_id.to_string()),
+                "the new test must have real coverage recorded from that run, not merely have been counted: \
+                 {covered:?}"
+            );
+        }
+    }
+
+    /// The safety proof: when the live collection pass cannot be trusted, the run
+    /// must go back to the sequential `test_ids: None` path rather than partition
+    /// whatever partial list the collection managed to gather.
+    ///
+    /// A file with a syntax error makes pytest's collection fail. The worker reports
+    /// that the collected list is untrustworthy, and the pool must then hand pytest
+    /// no targets at all and let it behave exactly as it did before this feature
+    /// existed -- which here means surfacing the breakage as an error, identically
+    /// to the single-worker arm.
+    ///
+    /// `pool.size() == 1` is the load-bearing assertion, not the error message: it
+    /// is the observable that distinguishes "declined to partition" from "partitioned
+    /// a bad list and happened to fail anyway". Had the pool trusted the partial
+    /// collection it would have grown to run it.
+    #[tokio::test]
+    async fn a_fallback_whose_live_collection_cannot_be_trusted_runs_sequentially() {
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-bad-collection-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let pooled_dir = root.join("pooled");
+        let single_dir = root.join("single");
+
+        let timeout = std::time::Duration::from_secs(120);
+        let mut messages = Vec::new();
+        for (dir, config) in [
+            (&pooled_dir, forced_pool_config()),
+            (&single_dir, PoolConfig::single()),
+        ] {
+            // Big enough that a trustworthy collection WOULD have been partitioned,
+            // so declining to is a real decision and not just the small-batch floor.
+            write_wide_fixture_project(dir, 6, 6);
+            fs::write(
+                dir.join("test_unparseable.py"),
+                "def test_broken(:\n    pass\n",
+            )
+            .unwrap();
+
+            let project_path = dir.to_string_lossy().to_string();
+            let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+                ClientResponse::RunResult(r) => panic!(
+                    "a suite pytest cannot collect must not report a clean run -- that is the pre-existing \
+                     behaviour this path must preserve: {r:?}"
+                ),
+                ClientResponse::Error { message } => messages.push(message),
+            }
+
+            let locked = state.lock().await;
+            let (pool, _) = locked.get(&PathBuf::from(&project_path)).unwrap();
+            assert_eq!(
+                pool.size(),
+                1,
+                "an untrustworthy collection must never be partitioned -- the pool must have declined to grow \
+                 and run the original 'no targets, let pytest discover' command instead; got {} worker(s)",
+                pool.size()
+            );
+        }
+
+        assert_eq!(
+            messages[0], messages[1],
+            "the pooled configuration must report exactly what the single-worker one reports for a suite that \
+             cannot be collected"
+        );
+    }
+
+    /// THE REGRESSION TEST for the worst defect this feature could have shipped.
+    ///
+    /// pytest node IDs are relative to ROOTDIR, and rootdir is found by walking the
+    /// working directory's ANCESTORS for an inifile anchor. Put a `pyproject.toml`
+    /// one level above the project -- an ordinary monorepo sub-package, and
+    /// `nitro run` uses `PathBuf::from(".")`, so this is wherever a user happens to
+    /// stand -- and the probe's IDs come back as `sub/test_mod0.py::test_m0_0`
+    /// while the worker's cwd is `sub/`.
+    ///
+    /// Dispatching those as targets found nothing, pytest exited 4, and the
+    /// stale-ID self-heal then confirmed every single test in the project GONE,
+    /// because `os.path.exists("sub/test_mod0.py")` is false from `sub/`. The
+    /// daemon obeyed: it pruned the entire graph, advanced the file-hash baseline
+    /// as though the edit had been tested, and returned a clean
+    /// `selected: 0, passed: 0, failed: 0` -- hiding all 18 real failures. With the
+    /// graph then empty, every later run fell back, probed, and did it again.
+    /// Permanently, silently, and looking healthy the whole time.
+    ///
+    /// The sequential fallback this feature replaces was IMMUNE to all of that,
+    /// because it names no IDs, so nothing can fail to resolve. That is what makes
+    /// this the one place the bug was intolerable rather than merely bad: the
+    /// fallback is the mechanism the system recovers THROUGH.
+    ///
+    /// The assertion is deliberately about RESULTS, not about which path was taken:
+    /// the pooled arm must report exactly what the sequential arm reports. Whether a
+    /// future fix achieves that by declining to partition or by making the IDs
+    /// addressable is not this test's business -- being complete is.
+    #[tokio::test]
+    async fn a_fallback_is_still_complete_when_pytests_rootdir_is_above_the_project_directory() {
+        let files = 6;
+        let per_file = 6;
+        let expected_total = files * per_file;
+
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-rootdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let timeout = std::time::Duration::from_secs(120);
+        let mut summaries = Vec::new();
+        for (arm, config) in [
+            ("pooled", forced_pool_config()),
+            ("single", PoolConfig::single()),
+        ] {
+            // The monorepo shape: the packaging anchor and the git repo live at the
+            // top, the project nitro is pointed at is a sub-package below it.
+            let outer = root.join(arm);
+            let project = outer.join("sub");
+            fs::create_dir_all(&project).unwrap();
+            write_wide_fixture_project_without_git(&project, files, per_file);
+            fs::write(
+                outer.join("pyproject.toml"),
+                "[project]\nname = \"outer\"\nversion = \"0.1\"\n",
+            )
+            .unwrap();
+            git_init_and_commit(&outer);
+
+            let project_path = project.to_string_lossy().to_string();
+            let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
+            {
+                ClientResponse::RunResult(r) => {
+                    assert!(
+                        r.fallback_reason.is_some(),
+                        "{arm}: the first run must fall back: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "{arm}: a fallback must run every test in the project. Zero here is the silent \
+                         catastrophe this test exists for: the whole suite reported deleted, the graph \
+                         pruned, the hash baseline advanced, and a clean result returned: {r:?}"
+                    );
+                    summaries.push(r);
+                }
+                ClientResponse::Error { message: e } => {
+                    panic!("{arm}: expected a RunResult, got error: {e}")
+                }
+            }
+        }
+
+        let pooled = &summaries[0];
+        let single = &summaries[1];
+        assert_eq!(
+            pooled.failed,
+            expected_total / 2,
+            "the pooled arm must surface all {} real failures, not hide them behind an empty run: {pooled:?}",
+            expected_total / 2
+        );
+        assert_eq!(
+            comparable(pooled),
+            comparable(single),
+            "in a rootdir-above-cwd project a pooled fallback must report exactly what the sequential \
+             fallback reports. pooled={pooled:?} single={single:?}"
+        );
+        assert_eq!(
+            persisted_coverage(&root.join("pooled").join("sub")).len(),
+            expected_total,
+            "and every test must still have coverage persisted -- an emptied graph is how this defect \
+             perpetuated itself across runs"
+        );
+    }
+
+    /// The other half of the rootdir fix: it must not fire on the ordinary layout.
+    ///
+    /// A project with its OWN `pyproject.toml` has rootdir == cwd and perfectly
+    /// addressable IDs. If the addressability check were too blunt it would route
+    /// every such project to the sequential path, silently disabling this whole
+    /// feature everywhere while every other test still passed. `pool.size() > 1` is
+    /// what pins that it did not.
+    #[tokio::test]
+    async fn a_project_holding_its_own_pyproject_toml_still_pools_its_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-own-rootdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_wide_fixture_project_without_git(&dir, 6, 6);
+        fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"inner\"\nversion = \"0.1\"\n",
+        )
+        .unwrap();
+        git_init_and_commit(&dir);
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        match handle_run_with_config(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(120),
+            forced_pool_config(),
+        )
+        .await
+        {
+            ClientResponse::RunResult(r) => assert_eq!(r.selected, 36, "{r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
+        }
+
+        let locked = state.lock().await;
+        let (pool, _) = locked.get(&PathBuf::from(&project_path)).unwrap();
+        assert!(
+            pool.size() > 1,
+            "a project whose rootdir IS its own directory must still get a pooled fallback -- an \
+             addressability check that rejects this would disable the feature everywhere while looking \
+             fine; got {} worker(s)",
+            pool.size()
+        );
+    }
+
+    /// The second, independent layer, exercised end to end rather than only as a
+    /// pure function: when a partitioned fallback comes back CONTRADICTING the
+    /// collection that planned it, the pool must throw that answer away and run the
+    /// suite sequentially instead of letting it prune the graph.
+    ///
+    /// Provoked with a `conftest.py` that rewrites every collected item's node ID to
+    /// a name that does not exist, while leaving the FILE part real. That slips past
+    /// the addressability check on purpose -- the file resolves fine -- so what is
+    /// being tested here is genuinely the second layer and not the first. The probe
+    /// then reports IDs that pytest cannot resolve when they come back as targets,
+    /// which is exactly the signature of the rootdir defect: exit 4, every ID
+    /// "confirmed stale", zero results, no error.
+    ///
+    /// Without the cross-check this run reports `selected: 0` and empties the graph.
+    /// With it, the contradiction is refused and the sequential fallback produces
+    /// the real answer.
+    #[tokio::test]
+    async fn a_fallback_whose_run_contradicts_its_own_probe_is_discarded_and_re_run_sequentially() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-contradiction-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_wide_fixture_project_without_git(&dir, 6, 6);
+        // Real file part, unresolvable name part, and still one distinct ID per test
+        // (a suffix, not a replacement -- collapsing them onto one name per file
+        // would make the coverage assertion below measure the fixture rather than
+        // the fix). `_nodeid` is what `item.nodeid` reads, so the probe reports
+        // these and the dispatch cannot match any of them.
+        fs::write(
+            dir.join("conftest.py"),
+            "def pytest_collection_modifyitems(items):\n\
+             \x20   for item in items:\n\
+             \x20       item._nodeid = item.nodeid + '_does_not_exist'\n",
+        )
+        .unwrap();
+        git_init_and_commit(&dir);
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        let summary = match handle_run_with_config(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(180),
+            forced_pool_config(),
+        )
+        .await
+        {
+            ClientResponse::RunResult(r) => r,
+            ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
+        };
+
+        assert_eq!(
+            summary.selected, 36,
+            "the contradictory partitioned result must be discarded and the suite re-run sequentially, \
+             which runs everything: {summary:?}"
+        );
+        assert_eq!(
+            summary.failed, 18,
+            "and the real failures must surface rather than being erased with the discarded result: \
+             {summary:?}"
+        );
+        assert_eq!(
+            persisted_coverage(&dir).len(),
+            36,
+            "the graph must be intact -- believing the contradiction would have pruned every test out \
+             of it"
         );
     }
 
@@ -1810,6 +2331,275 @@ mod tests {
         }
         println!("(a ratio below 1.00 here is expected, not a bug: with no real per-test work there is nothing for a");
         println!(" second process to absorb, so the extra pytest invocation is pure overhead. It is why the floor exists.)\n");
+    }
+
+    /// A fixture whose tests live outside a package that they import from, so that
+    /// touching `pkg/__init__.py` genuinely trips the safety fallback.
+    ///
+    /// That is not a contrivance, it is the real-world case this whole feature
+    /// exists for. `pkg/__init__.py`'s lines execute at IMPORT time, and this
+    /// worker's coverage tracer is started at `pytest_runtestloop` -- after
+    /// collection and therefore after every test module (and everything it imports)
+    /// has already been imported. So no test ever records coverage for it, it never
+    /// enters the graph's `known_files`, and any edit to it is an unknown changed
+    /// file: `impacted_tests` cannot say what it affects and correctly falls back to
+    /// running everything.
+    fn write_package_fixture(
+        dir: &std::path::Path,
+        files: usize,
+        per_file: usize,
+        burn_iterations: u64,
+    ) {
+        fs::create_dir_all(dir.join("pkg")).unwrap();
+        fs::write(dir.join("pkg").join("__init__.py"), "VERSION = 1\n").unwrap();
+        fs::write(
+            dir.join("pkg").join("step.py"),
+            "def step(n):\n    return n + 1\n",
+        )
+        .unwrap();
+        for file in 0..files {
+            let mut src = String::from("from pkg.step import step\n\n");
+            for test in 0..per_file {
+                src.push_str(&format!(
+                    "def test_m{file}_{test}():\n    total = 0\n    for i in range({burn_iterations}):\n        total += i * i\n    assert step(total) == total + 1\n\n"
+                ));
+            }
+            fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
+        }
+        git_init_and_commit(dir);
+    }
+
+    /// Drives one project through a warm-up fallback plus `timed_runs` more
+    /// fallbacks, each triggered by a real edit to `pkg/__init__.py`, returning each
+    /// timed run's wall clock.
+    ///
+    /// Run 1 is untimed: it is the run that builds the graph and leaves the primary
+    /// worker warm, so the timed runs compare like with like. Every timed run is
+    /// asserted to really be a fallback that really ran every test -- a benchmark
+    /// that quietly measured a selective run, or an incomplete one, would be worse
+    /// than no benchmark.
+    async fn time_fallback_runs(
+        dir: &std::path::Path,
+        config: PoolConfig,
+        timed_runs: usize,
+        expected_total: usize,
+    ) -> Vec<Duration> {
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = Duration::from_secs(600);
+
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await {
+            ClientResponse::RunResult(r) => {
+                assert_eq!(r.selected, expected_total, "warm-up run: {r:?}")
+            }
+            ClientResponse::Error { message: e } => panic!("warm-up run failed: {e}"),
+        }
+
+        let mut timings = Vec::new();
+        for run in 0..timed_runs {
+            fs::write(
+                dir.join("pkg").join("__init__.py"),
+                format!("VERSION = {}\n", run + 2),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let response =
+                handle_run_with_config(&project_path, None, state.clone(), timeout, config).await;
+            timings.push(started.elapsed());
+            match response {
+                ClientResponse::RunResult(r) => {
+                    assert!(
+                        r.fallback_reason.is_some(),
+                        "a timed run must really be a fallback: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "a timed fallback must really have run everything: {r:?}"
+                    );
+                }
+                ClientResponse::Error { message: e } => panic!("timed run failed: {e}"),
+            }
+        }
+        timings
+    }
+
+    /// The cost of the live collection pass alone -- the overhead a pooled fallback
+    /// adds before any parallelism can start paying for it. Measured directly rather
+    /// than inferred from a difference of run times, so it can be reported honestly.
+    ///
+    /// Returns TWO numbers, because they are very different and only one of them is
+    /// representative:
+    ///
+    /// - the FIRST probe in a worker process, which is also the first `pytest.main()`
+    ///   that process has ever run, so it carries pytest's own one-off startup
+    ///   (plugin manager, config, conftest loading) on top of the collection itself;
+    /// - a probe on a worker that has already completed a full run, which is the
+    ///   state the daemon's primary worker is actually in every time it is asked --
+    ///   the daemon keeps it alive across requests, and a project's very first
+    ///   request is the one that warms it.
+    ///
+    /// Reporting only the first would overstate the recurring cost several-fold.
+    async fn time_collection_probe(
+        dir: &std::path::Path,
+        expected_total: usize,
+    ) -> (Duration, Duration) {
+        let mut worker = crate::worker::WarmWorker::spawn(dir)
+            .await
+            .expect("worker should spawn");
+        // `Some(vec![])` is the existing "run nothing" command the pool itself uses to
+        // warm a worker: the interpreter and the `import pytest` are paid, but pytest
+        // has never been invoked.
+        worker.run_tests(Some(vec![])).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let response = worker.collect_tests().await.unwrap();
+        let first = started.elapsed();
+        assert_eq!(response.error, None, "the probe must have succeeded");
+        assert_eq!(
+            response.collected_test_ids.map(|ids| ids.len()),
+            Some(expected_total)
+        );
+
+        worker.run_tests(None).await.unwrap();
+        let started = std::time::Instant::now();
+        let response = worker.collect_tests().await.unwrap();
+        let steady = started.elapsed();
+        assert_eq!(response.error, None);
+
+        (first, steady)
+    }
+
+    /// The timing evidence for pooling the FALLBACK path, including the cost of the
+    /// live collection pass it depends on.
+    ///
+    /// Ignored by default: it burns real CPU. Run with
+    /// `cargo test -p nitrod -- --ignored --nocapture the_pool_is_measurably_faster_on_a_fallback`.
+    ///
+    /// Two fixtures, because the honest answer differs:
+    ///
+    /// - 240 tests with real per-test work, in a package whose `__init__.py` is
+    ///   edited to trigger the fallback -- the case this feature exists for.
+    /// - 240 near-instant tests, same shape -- where there is nothing for extra
+    ///   processes to absorb and the collection pass is pure additive cost. Measured
+    ///   and printed rather than asserted as a win.
+    #[tokio::test]
+    #[ignore = "timing benchmark: burns real CPU, run explicitly with --ignored --nocapture"]
+    async fn the_pool_is_measurably_faster_on_a_fallback_run() {
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-bench-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let files = 12;
+        let per_file = 20;
+        let total = files * per_file;
+        let pooled_config = PoolConfig {
+            max_workers: 8,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        };
+        let single_config = PoolConfig::single();
+
+        for (label, burn) in [("real per-test work", 80_000u64), ("near-instant", 1u64)] {
+            let single_dir = root.join(format!("single-{burn}"));
+            let pooled_dir = root.join(format!("pooled-{burn}"));
+            write_package_fixture(&single_dir, files, per_file, burn);
+            write_package_fixture(&pooled_dir, files, per_file, burn);
+
+            let (first_probe, steady_probe) = time_collection_probe(&pooled_dir, total).await;
+            let single_times = time_fallback_runs(&single_dir, single_config, 3, total).await;
+            let pooled_times = time_fallback_runs(&pooled_dir, pooled_config, 3, total).await;
+
+            println!(
+                "\n== {total} tests over {files} files, {label}: full-suite fallback (touch pkg/__init__.py) =="
+            );
+            println!(
+                "live collection pass alone: {:.0}ms on a worker that has never run pytest, {:.0}ms on one that has \
+                 (the daemon's primary worker is always the latter)",
+                first_probe.as_secs_f64() * 1000.0,
+                steady_probe.as_secs_f64() * 1000.0
+            );
+            for (run, (s, p)) in single_times.iter().zip(pooled_times.iter()).enumerate() {
+                println!(
+                    "run {}: sequential {:>7.0}ms   pooled {:>7.0}ms   speedup {:.2}x{}",
+                    run + 1,
+                    s.as_secs_f64() * 1000.0,
+                    p.as_secs_f64() * 1000.0,
+                    s.as_secs_f64() / p.as_secs_f64(),
+                    if run == 0 {
+                        "   (pooled run also pays pool spawn + warm-up)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            let steady_single: f64 = single_times[1..].iter().map(|d| d.as_secs_f64()).sum();
+            let steady_pooled: f64 = pooled_times[1..].iter().map(|d| d.as_secs_f64()).sum();
+            println!(
+                "steady-state speedup: {:.2}x",
+                steady_single / steady_pooled
+            );
+        }
+    }
+
+    /// How the fallback's wall clock actually scales with pool width -- the evidence
+    /// behind `crate::pool::MAX_POOL_WORKERS`.
+    ///
+    /// Worth measuring separately from the speedup benchmark above because the cap
+    /// is the one number in `PoolConfig` that pooling the fallback path could
+    /// plausibly have invalidated: it was chosen when the pool only ever ran
+    /// selections, which for an agent's edit/rerun loop are usually small. A
+    /// full-suite fallback is the largest batch nitro ever runs, so if the 9th
+    /// through 16th worker were ever going to earn their keep, this is where it
+    /// would show.
+    ///
+    /// Widths above the machine's core count are included deliberately: the answer
+    /// that matters is whether the curve keeps improving or flattens, and it can
+    /// only flatten against something.
+    ///
+    /// Note this builds `PoolConfig` literals, so widths above `MAX_POOL_WORKERS`
+    /// are reachable HERE and nowhere else -- production goes through
+    /// `PoolConfig::from_env`, which clamps. That is what makes measuring past the
+    /// cap possible; it is not a way around it.
+    #[tokio::test]
+    #[ignore = "timing benchmark: burns real CPU, run explicitly with --ignored --nocapture"]
+    async fn fallback_wall_clock_against_pool_width() {
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-width-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let files = 16;
+        let per_file = 20;
+        let total = files * per_file;
+
+        println!("\n== {total} tests over {files} files, real per-test work: fallback wall clock by pool width ==");
+        println!(
+            "(this machine reports {} available cores)",
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0)
+        );
+        let mut baseline: Option<f64> = None;
+        for width in [1usize, 2, 4, 8, 10, 12, 16] {
+            let dir = root.join(format!("width-{width}"));
+            write_package_fixture(&dir, files, per_file, 80_000);
+            let config = PoolConfig {
+                max_workers: width,
+                min_tests_for_pool: 12,
+                min_tests_per_worker: 6,
+            };
+            let times = time_fallback_runs(&dir, config, 2, total).await;
+            let mean =
+                times.iter().map(|d| d.as_secs_f64()).sum::<f64>() / times.len() as f64 * 1000.0;
+            let base = *baseline.get_or_insert(mean);
+            println!(
+                "{width:>2} worker(s): {mean:>7.0}ms   {:.2}x vs one worker",
+                base / mean
+            );
+        }
     }
 
     // --- the result cache: a selected test that is already known to pass on exactly

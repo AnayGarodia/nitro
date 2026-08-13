@@ -156,11 +156,6 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
         .await
         .context(run::WORKER_START_ERROR)?;
 
-    // Kept for the error arms below, which have to know exactly which tests were
-    // dispatched into a run whose outcomes never came back -- see
-    // `nitrod::run::invalidate_dispatched`.
-    let dispatched = test_ids.clone();
-
     // Same ceiling the daemon applies to its own worker calls (see
     // `nitrod::server::WORKER_RUN_TIMEOUT`'s doc for why a wedged
     // `nitro_worker` needs one at all). As in the daemon, it bounds the whole
@@ -186,10 +181,14 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
             // worker before another failed the call, and that observation must not
             // be lost while a stale passing fingerprint survives on disk for the
             // next job to serve. See `nitrod::run::invalidate_dispatched`.
+            //
+            // What was dispatched is read off the pool, not from `test_ids`: a
+            // fallback run passes `None` and yet is partitioned across workers from
+            // a list the pool derives itself, so `test_ids` is not a complete
+            // record. Read before the drop, for the obvious reason.
+            let dispatched = pool.dispatched().to_vec();
             drop(pool);
-            if let Some(ids) = dispatched {
-                run::invalidate_dispatched(project_path, &mut graph, &ids);
-            }
+            run::invalidate_dispatched(project_path, &mut graph, &dispatched);
             return Ok(ClientResponse::Error {
                 message: format!("worker run failed: {e}"),
             });
@@ -203,10 +202,9 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
             //
             // Cache wipe as above: every dispatched test's outcome is unknown once
             // the call is cancelled, and unknown resolves toward running.
+            let dispatched = pool.dispatched().to_vec();
             drop(pool);
-            if let Some(ids) = dispatched {
-                run::invalidate_dispatched(project_path, &mut graph, &ids);
-            }
+            run::invalidate_dispatched(project_path, &mut graph, &dispatched);
             return Ok(ClientResponse::Error {
                 message: format!(
                     "worker run timed out after {}s -- the nitro_worker process may be wedged",

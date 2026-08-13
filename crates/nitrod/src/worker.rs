@@ -126,7 +126,32 @@ impl WarmWorker {
         &mut self,
         test_ids: Option<Vec<String>>,
     ) -> anyhow::Result<()> {
-        let command = WorkerCommand::RunTests { test_ids };
+        self.send(WorkerCommand::RunTests {
+            test_ids,
+            collect_only: false,
+        })
+        .await
+    }
+
+    /// Ask the worker what a `test_ids: None` run would execute right now, without
+    /// executing it -- one live `pytest --collect-only` pass over the whole suite.
+    ///
+    /// Answered with `WorkerResponse::collected_test_ids`, whose three states
+    /// (trustworthy list / untrustworthy / not a probe at all, i.e. a worker
+    /// predating this) are interpreted by `crate::pool::classify_probe`. Kept as a
+    /// paired send+recv rather than split like `send_run_tests`, because nothing
+    /// pipelines a probe: only the primary worker is ever asked, and the pool needs
+    /// its answer before it can decide anything else.
+    pub(crate) async fn collect_tests(&mut self) -> anyhow::Result<WorkerResponse> {
+        self.send(WorkerCommand::RunTests {
+            test_ids: None,
+            collect_only: true,
+        })
+        .await?;
+        self.recv_response().await
+    }
+
+    async fn send(&mut self, command: WorkerCommand) -> anyhow::Result<()> {
         let mut line = serde_json::to_string(&command)?;
         line.push('\n');
         self.stdin.write_all(line.as_bytes()).await?;
