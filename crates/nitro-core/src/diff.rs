@@ -23,6 +23,39 @@ use anyhow::{bail, Context};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
+/// Content-addressed memo for `pyblocks::analyze`, shared across scans.
+///
+/// The scan re-reads and re-hashes every file each invocation (that is what
+/// makes change detection trustworthy), but re-PARSING every unchanged Python
+/// file too was most of a measured ~70ms no-op invocation on click. The key is
+/// the file's own BLAKE3 content hash, so a hit can never serve blocks for
+/// different bytes than the ones just read -- correctness is carried by the
+/// key, not by any invalidation logic. Bounded by wholesale clearing at a size
+/// far above any real working set (a long-lived daemon serving many projects
+/// accumulates one entry per distinct file content it has ever seen).
+static BLOCK_MEMO: Mutex<Option<HashMap<String, FileBlocks>>> = Mutex::new(None);
+const BLOCK_MEMO_MAX_ENTRIES: usize = 50_000;
+
+fn analyze_memoized(content_hash: &str, bytes: &[u8]) -> Option<FileBlocks> {
+    let mut guard = match BLOCK_MEMO.lock() {
+        Ok(guard) => guard,
+        // A poisoned lock means a panic mid-insert on some other thread; the
+        // memo is only a cache, so skip it rather than propagate.
+        Err(_) => return pyblocks::analyze(bytes),
+    };
+    let memo = guard.get_or_insert_with(HashMap::new);
+    if let Some(blocks) = memo.get(content_hash) {
+        return Some(blocks.clone());
+    }
+    let blocks = pyblocks::analyze(bytes)?;
+    if memo.len() >= BLOCK_MEMO_MAX_ENTRIES {
+        memo.clear();
+    }
+    memo.insert(content_hash.to_string(), blocks.clone());
+    Some(blocks)
+}
 
 /// One pass over the working tree, producing both answers nitro needs about it.
 ///
@@ -277,12 +310,13 @@ fn scan_git_tree(
                 // `WorkingTreeScan`. A file that cannot be scanned confidently is
                 // simply left out of `blocks`, which reads downstream as "no
                 // block data" and keeps the old whole-file behavior for it.
+                let hash = hash_bytes(&bytes);
                 if pyblocks::is_python_path(&path) {
-                    if let Some(blocks) = pyblocks::analyze(&bytes) {
+                    if let Some(blocks) = analyze_memoized(&hash, &bytes) {
                         out.blocks.insert(path.clone(), blocks);
                     }
                 }
-                out.hashes.insert(path, hash_bytes(&bytes));
+                out.hashes.insert(path, hash);
             }
             continue;
         }
