@@ -296,6 +296,7 @@ pub fn nothing_to_run(
         fallback_reason: None,
         cached: 0,
         cached_test_ids: vec![],
+        flaky_test_ids: vec![],
     })
 }
 
@@ -329,6 +330,7 @@ pub fn all_cached(
         fallback_reason: None,
         cached,
         cached_test_ids: cached_ids,
+        flaky_test_ids: vec![],
     })
 }
 
@@ -590,7 +592,11 @@ pub fn apply_run_result(
     if let Some(current) = scanned_hashes {
         let index = graph.dependency_index();
         for result in &worker_response.results {
-            if result.passed && result.executed {
+            // `!flaky`: a pass produced only by the quarantine retry is real
+            // for THIS run's summary, but caching it would let a test known
+            // to flake on this exact content be reported as passing without
+            // ever running again.
+            if result.passed && result.executed && !result.flaky {
                 graph.record_pass(&result.id, &index, current);
             }
         }
@@ -614,6 +620,13 @@ pub fn apply_run_result(
         .filter(|r| !r.passed)
         .cloned()
         .collect();
+    let mut flaky_test_ids: Vec<String> = worker_response
+        .results
+        .iter()
+        .filter(|r| r.flaky)
+        .map(|r| r.id.clone())
+        .collect();
+    flaky_test_ids.sort();
 
     // Cache-skipped tests count as selected and as passed: they were selected, and
     // they are known to pass on this exact content. `cached` is what keeps that
@@ -630,6 +643,7 @@ pub fn apply_run_result(
         fallback_reason,
         cached,
         cached_test_ids: cached_ids,
+        flaky_test_ids,
     })
 }
 

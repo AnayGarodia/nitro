@@ -1033,6 +1033,7 @@ mod tests {
             passed,
             duration_ms: 1,
             failure_detail: None,
+            flaky: false,
             // These are merge/partition tests: `executed` plays no part in either,
             // but a result that really ran is the honest default for a fixture
             // standing in for one pytest produced.

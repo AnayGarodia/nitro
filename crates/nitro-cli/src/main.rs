@@ -179,6 +179,12 @@ fn print_response(response: ClientResponse, verbose: bool) {
                     }
                 }
             }
+            for id in &summary.flaky_test_ids {
+                println!(
+                    "  FLAKY {id} (failed, then passed alone in a fresh process -- \
+                     not caused by your change)"
+                );
+            }
             if summary.failed > 0 || verbose {
                 for failure in &summary.failures {
                     println!("  FAIL {}", failure.id);

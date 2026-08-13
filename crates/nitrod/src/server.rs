@@ -143,6 +143,62 @@ pub(crate) async fn handle_run_for_speculation(
     handle_run_with_timeout(project_path, None, state, WORKER_RUN_TIMEOUT).await
 }
 
+/// At most this many failures are retried; past it, the edit is just broken
+/// and a second run of a large failing set would double the worst case's
+/// wall clock for nothing.
+const MAX_FLAKE_RETRIES: usize = 10;
+
+async fn quarantine_flaky_failures(
+    project: &std::path::Path,
+    mut response: nitro_core::protocol::WorkerResponse,
+    worker_timeout: Duration,
+) -> nitro_core::protocol::WorkerResponse {
+    if matches!(
+        std::env::var("NITRO_RETRIES").as_deref().map(str::trim),
+        Ok("0")
+    ) {
+        return response;
+    }
+    if response.error.is_some() {
+        return response;
+    }
+    let failed_ids: Vec<String> = response
+        .results
+        .iter()
+        .filter(|r| !r.passed && r.executed)
+        .map(|r| r.id.clone())
+        .collect();
+    if failed_ids.is_empty() || failed_ids.len() > MAX_FLAKE_RETRIES {
+        return response;
+    }
+    // A dedicated fresh process, shut down afterwards -- never the pool.
+    let Ok(mut retry_worker) = crate::worker::WarmWorker::spawn(project).await else {
+        return response;
+    };
+    let retry = tokio::time::timeout(
+        worker_timeout,
+        retry_worker.run_tests(Some(failed_ids.clone())),
+    )
+    .await;
+    let _ = retry_worker.shutdown().await;
+    let Ok(Ok(retry_response)) = retry else {
+        return response;
+    };
+    if retry_response.error.is_some() {
+        return response;
+    }
+    for retried in &retry_response.results {
+        if retried.passed && retried.executed {
+            if let Some(original) = response.results.iter_mut().find(|r| r.id == retried.id) {
+                original.passed = true;
+                original.flaky = true;
+                original.failure_detail = None;
+            }
+        }
+    }
+    response
+}
+
 /// Runs one request through the real daemon-path logic
 /// (`handle_run_with_timeout`) against a brand-new, empty in-memory
 /// `ProjectState` -- i.e. exactly as if this were the first request a freshly
@@ -351,6 +407,19 @@ async fn handle_run_with_config(
             };
         }
     };
+
+    // Flake quarantine, before anything is recorded: each failed test gets ONE
+    // retry, alone, in a FRESH worker process. A genuine edit-caused failure
+    // fails both times and reports exactly as before; a failure the suite
+    // cannot reproduce in a clean process (test-order dependence, leaked
+    // module state, timing) flips to a labeled flaky pass -- reported, kept
+    // out of the failure signal an agent acts on, and barred from the pass
+    // cache (see `run.rs`). The fresh process is the point: retrying in the
+    // pooled worker would re-run under the same leaked state that may have
+    // caused the failure. Bounded to a handful of failures so a genuinely
+    // broken edit (hundreds of failures) never pays a second full run.
+    // `NITRO_RETRIES=0` disables.
+    let worker_response = quarantine_flaky_failures(&path, worker_response, worker_timeout).await;
 
     // Prune, record, persist, and build the final response -- exactly the same
     // way `nitro-cli`'s one-shot CI path does for its own `WorkerResponse`. See
@@ -2872,7 +2941,8 @@ mod tests {
             "the broken edit must make the test fail: {second:?}"
         );
         assert_eq!(second.cached, 0);
-        assert_eq!(executions(&counter), 2);
+        // 2 real runs + 1 flake-quarantine retry of the failure on a fresh worker.
+        assert_eq!(executions(&counter), 3);
 
         // Run 3: the agent reverts to `good` -- content the test DID pass on, back in
         // run 1. It must still run for real: the test's last recorded outcome is a
@@ -2889,7 +2959,7 @@ mod tests {
         assert_eq!(third.passed, 1);
         assert_eq!(
             executions(&counter),
-            3,
+            4,
             "the test must have really re-executed after its failure, not been served a cached pass"
         );
 
@@ -2909,8 +2979,9 @@ mod tests {
         assert_eq!(fourth.failures[0].id, "test_foo.py::test_math");
         assert_eq!(
             executions(&counter),
-            4,
-            "the previously-failing content must be re-executed, not cached"
+            6,
+            "the previously-failing content must be re-executed, not cached \
+             (5th execution; the 6th is its flake-quarantine retry, which also fails)"
         );
     }
 
@@ -3172,8 +3243,9 @@ mod tests {
         );
         assert_eq!(
             executions(&counter),
-            3,
-            "the base-ref run must really have executed the test"
+            4,
+            "the base-ref run must really have executed the test \
+             (3rd execution; the 4th is the flake-quarantine retry, which also fails)"
         );
 
         // Run 4 (plain): the tree is still C1, which differs from the recorded baseline
@@ -3192,8 +3264,9 @@ mod tests {
         );
         assert_eq!(
             executions(&counter),
-            4,
-            "the test must really have re-executed rather than being served from cache"
+            6,
+            "the test must really have re-executed rather than being served from cache \
+             (5th execution; the 6th is its flake-quarantine retry, which also fails)"
         );
         assert_eq!(
             fourth.failed, 1,
@@ -3515,8 +3588,9 @@ mod tests {
         assert_eq!(third.failures[0].id, "test_bar.py::test_bar");
         assert_eq!(
             (executions_of(&counter, 'f'), executions_of(&counter, 'b')),
-            (2, 2),
-            "foo's test must not have been executed a third time, and bar's must really have run"
+            (2, 3),
+            "foo's test must not have been executed a third time, and bar's must really have run \
+             (twice on this run: the real failure plus its flake-quarantine retry, which also fails)"
         );
     }
 
@@ -3633,5 +3707,91 @@ mod tests {
             }
             ClientResponse::Error { message: e } => panic!("run 3: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod flake_quarantine_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    /// End to end through the real daemon path: a test that fails on its
+    /// first execution in any given process and passes on the next (leaked
+    /// module state, the #133 shape -- modeled with an on-disk sentinel so it
+    /// spans processes deterministically) comes back as a labeled FLAKY pass,
+    /// not a failure. A genuinely failing test (fails every time, anywhere)
+    /// stays a failure -- the quarantine must never launder real breakage.
+    #[tokio::test]
+    async fn a_first_run_only_failure_is_quarantined_as_flaky_and_a_real_failure_is_not() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-flake-quarantine-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("test_mixed.py"),
+            r#"
+import os
+
+def test_flaky_until_retried():
+    # Fails the FIRST time it runs after the sentinel is cleared, passes on
+    # every later attempt -- including the quarantine's fresh-process retry.
+    if not os.path.exists("sentinel.txt"):
+        with open("sentinel.txt", "w") as f:
+            f.write("seen")
+        assert False, "first-attempt failure (leaked-state shape)"
+    assert True
+
+def test_genuinely_broken():
+    assert 1 == 2
+"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+        }
+
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let response = handle_run_with_timeout(
+            &dir.to_string_lossy(),
+            None,
+            state,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let summary = match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("run errored: {message}"),
+        };
+        assert_eq!(
+            summary.flaky_test_ids,
+            vec!["test_mixed.py::test_flaky_until_retried".to_string()],
+            "{summary:?}"
+        );
+        assert_eq!(
+            summary.failed, 1,
+            "only the real failure remains: {summary:?}"
+        );
+        assert_eq!(
+            summary.failures[0].id, "test_mixed.py::test_genuinely_broken",
+            "{summary:?}"
+        );
+        assert_eq!(
+            summary.passed, 1,
+            "the flaky pass counts as a pass: {summary:?}"
+        );
     }
 }

@@ -17,6 +17,14 @@ pub struct TestResult {
     pub passed: bool,
     pub duration_ms: u64,
     pub failure_detail: Option<String>,
+    /// Set by the DAEMON's flake quarantine, never by the worker: this test
+    /// failed in the run and then passed when retried alone in a fresh
+    /// process. `passed` is flipped true when this is set -- the pass is
+    /// real, the label keeps it distinguishable -- but the result is barred
+    /// from the pass cache (a test observed to flake on this content could
+    /// flake again, and a cached pass would report it without running).
+    #[serde(default)]
+    pub flaky: bool,
     /// True only when the test really ran its body to a verdict. False for a test
     /// that was collected but never executed -- a `skip`, a `skipif`, an
     /// `importorskip`, an `xfail`. The worker reports such a test with
@@ -186,6 +194,11 @@ pub struct RunSummary {
     /// produce is a tool nobody can debug.
     #[serde(default)]
     pub cached: usize,
+    /// Tests that failed in this run and passed on a fresh-process retry --
+    /// counted in `passed`, named here so an agent never burns a session
+    /// chasing a failure the suite itself cannot reproduce.
+    #[serde(default)]
+    pub flaky_test_ids: Vec<String>,
     /// The IDs behind `cached`, for `--verbose` output. Empty when `cached` is 0.
     #[serde(default)]
     pub cached_test_ids: Vec<String>,
@@ -285,6 +298,7 @@ mod tests {
             fallback_reason: None,
             cached: 0,
             cached_test_ids: vec![],
+            flaky_test_ids: vec![],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();
