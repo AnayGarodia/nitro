@@ -508,6 +508,72 @@ pub fn changed_files_since_hashes(
     changed
 }
 
+/// Whether a changed path is PRESUMED INERT: structurally incapable of
+/// affecting a test outcome, and therefore excluded from impact analysis
+/// before the unknown-file check ever sees it.
+///
+/// ## Why this exists (measured, not hypothetical)
+///
+/// Coverage can only ever attribute files that EXECUTE, so a doc or CI file
+/// is unknown to the graph forever -- and the unknown-file safety fallback
+/// read that permanent unknown-ness as danger, every time. On a real repo
+/// walk this was the single dominant cost: a boltons commit touching only
+/// `CHANGELOG.md` ran all 468 tests ("no coverage data for CHANGELOG.md;
+/// running all 468 known tests to stay safe") while the code-only commit
+/// next to it selected 1. Every project's history is full of doc commits, so
+/// the fallback fired constantly on exactly the files least able to break a
+/// test.
+///
+/// ## The honesty budget being spent, stated plainly
+///
+/// This is a PRESUMPTION, not evidence. A suite genuinely CAN read its own
+/// README (doctest-style codeblock checks exist); for such a file this list
+/// under-selects, and no coverage mechanism can ever catch it (the file is
+/// read, not imported -- pytest-testmon has exactly the same blind spot,
+/// so this puts nitro at parity with the incumbent rather than behind it).
+/// The list is therefore deliberately TIGHT: prose docs, license/changelog
+/// files, git bookkeeping, and `.github/` CI config -- nothing that plausibly
+/// feeds a test. Data-shaped files (`.json`, `.yaml`, `.txt`, `.toml`,
+/// `.cfg`, `.ini`) are all ABSENT on purpose: fixtures and configs really do
+/// change test outcomes, and they keep the full fallback treatment.
+/// `NITRO_INERT=off` (read by the callers in `nitrod::run`, not here --
+/// this stays a pure function) restores the old behavior for suites that
+/// do test their own docs.
+pub fn is_presumed_inert(path: &str) -> bool {
+    let mut components = path.split('/');
+    let first = components.next().unwrap_or("");
+    if first == ".github" {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if matches!(
+        name,
+        ".gitignore" | ".gitattributes" | ".mailmap" | ".editorconfig"
+    ) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some(extension) = lower.rsplit_once('.').map(|(_, ext)| ext) {
+        if matches!(extension, "md" | "rst" | "markdown") {
+            return true;
+        }
+    }
+    const INERT_STEMS: &[&str] = &[
+        "license",
+        "licence",
+        "changelog",
+        "changes",
+        "news",
+        "authors",
+        "contributors",
+        "code_of_conduct",
+        "notice",
+        "copying",
+    ];
+    let stem = lower.split('.').next().unwrap_or(&lower);
+    INERT_STEMS.contains(&stem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +619,41 @@ mod tests {
             project_relative_key("backend2/app.py", "backend/"),
             "../backend2/app.py"
         );
+    }
+
+    #[test]
+    fn inert_paths_are_docs_git_bookkeeping_and_ci_config_and_nothing_else() {
+        for inert in [
+            "README.md",
+            "docs/api.rst",
+            "CHANGELOG.md",
+            "CHANGELOG",
+            "LICENSE",
+            "LICENSE.txt",
+            "AUTHORS",
+            ".gitignore",
+            ".github/workflows/tests.yaml",
+            "notes/design.markdown",
+        ] {
+            assert!(is_presumed_inert(inert), "{inert} should be inert");
+        }
+        // The other side is the load-bearing one: everything that can feed a
+        // test -- source, fixtures, configs -- must keep full fallback
+        // treatment. `.txt`/`.json`/`.yaml`/`.toml` are data until proven
+        // otherwise.
+        for live in [
+            "app.py",
+            "tests/fixtures/data.json",
+            "tests/expected_output.txt",
+            "config.yaml",
+            "pyproject.toml",
+            "setup.cfg",
+            "tox.ini",
+            "conftest.py",
+            "src/readme_parser.py",
+            "githubs/thing.py",
+        ] {
+            assert!(!is_presumed_inert(live), "{live} must NOT be inert");
+        }
     }
 }

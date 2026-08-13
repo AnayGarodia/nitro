@@ -120,8 +120,10 @@ pub fn scan_changes(project_path: &Path, base_ref: Option<&str>) -> anyhow::Resu
 pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
     match scan {
         ChangeScan::WorkingTree(current) => {
-            let files =
-                nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &current.hashes);
+            let files = drop_presumed_inert(nitro_core::diff::changed_files_since_hashes(
+                graph.file_hashes(),
+                &current.hashes,
+            ));
             // Built only for the files that actually changed -- the whole-file
             // hash comparison above is the cheap first pass, and hashing regions
             // for a file nothing touched would be work with no possible effect.
@@ -136,8 +138,29 @@ pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
                 .collect();
             graph.impacted_tests_with_regions(&files, Some(&available))
         }
-        ChangeScan::BaseRef(files) => graph.impacted_tests(files),
+        ChangeScan::BaseRef(files) => graph.impacted_tests(&drop_presumed_inert(files.clone())),
     }
+}
+
+/// Strips presumed-inert paths (docs, license/changelog files, `.github/` --
+/// see `nitro_core::diff::is_presumed_inert` for the full argument and the
+/// honesty budget it spends) from a changed-file list before selection sees
+/// it. Applied identically to both scan shapes and by every caller of
+/// `select`, so the daemon path, the CI path, and `nitro impact` can never
+/// disagree about what a doc edit means. `NITRO_INERT=off` restores the old
+/// behavior -- every changed file, inert or not, faces the unknown-file
+/// check -- for the rare suite that reads its own docs.
+fn drop_presumed_inert(files: Vec<String>) -> Vec<String> {
+    if matches!(
+        std::env::var("NITRO_INERT").as_deref().map(str::trim),
+        Ok("off")
+    ) {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|file| !nitro_core::diff::is_presumed_inert(file))
+        .collect()
 }
 
 /// What a `SelectionResult` means for the caller to actually do next.
@@ -849,5 +872,42 @@ mod first_run_baseline {
             plan(graph.impacted_tests(&[]), &graph, None),
             RunPlan::NothingToRun
         ));
+    }
+
+    /// The boltons finding, pinned: a commit that touches only a doc file
+    /// must not stampede the whole suite through the unknown-file fallback,
+    /// while an unknown file that could actually feed a test still must.
+    #[test]
+    fn a_doc_only_change_selects_nothing_instead_of_falling_back() {
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("test_a.py::t", &["a.py".to_string()]);
+        graph.record_file_hashes(HashMap::from([("a.py".to_string(), "h1".to_string())]));
+
+        // CHANGELOG.md appears with no recorded hash -- exactly how a fresh
+        // doc edit looks -- and would have read as an unknown changed file.
+        let scan = ChangeScan::WorkingTree(WorkingTreeScan {
+            hashes: HashMap::from([
+                ("a.py".to_string(), "h1".to_string()),
+                ("CHANGELOG.md".to_string(), "dochash".to_string()),
+            ]),
+            blocks: HashMap::new(),
+        });
+        let selection = select(&scan, &graph);
+        assert_eq!(selection.fallback_reason, None, "{selection:?}");
+        assert!(selection.test_ids.is_empty(), "{selection:?}");
+
+        // Control: a non-inert unknown file (a fixture) keeps the fallback.
+        let scan = ChangeScan::WorkingTree(WorkingTreeScan {
+            hashes: HashMap::from([
+                ("a.py".to_string(), "h1".to_string()),
+                ("tests/data.json".to_string(), "fixturehash".to_string()),
+            ]),
+            blocks: HashMap::new(),
+        });
+        let selection = select(&scan, &graph);
+        assert!(
+            selection.fallback_reason.is_some(),
+            "an unknown fixture-shaped file must still run everything: {selection:?}"
+        );
     }
 }

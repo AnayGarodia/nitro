@@ -151,6 +151,7 @@ const MAX_FLAKE_RETRIES: usize = 10;
 async fn quarantine_flaky_failures(
     project: &std::path::Path,
     mut response: nitro_core::protocol::WorkerResponse,
+    standing_failures: &std::collections::HashSet<String>,
     worker_timeout: Duration,
 ) -> nitro_core::protocol::WorkerResponse {
     if matches!(
@@ -165,7 +166,7 @@ async fn quarantine_flaky_failures(
     let failed_ids: Vec<String> = response
         .results
         .iter()
-        .filter(|r| !r.passed && r.executed)
+        .filter(|r| !r.passed && r.executed && !standing_failures.contains(&r.id))
         .map(|r| r.id.clone())
         .collect();
     if failed_ids.is_empty() || failed_ids.len() > MAX_FLAKE_RETRIES {
@@ -419,7 +420,16 @@ async fn handle_run_with_config(
     // caused the failure. Bounded to a handful of failures so a genuinely
     // broken edit (hundreds of failures) never pays a second full run.
     // `NITRO_RETRIES=0` disables.
-    let worker_response = quarantine_flaky_failures(&path, worker_response, worker_timeout).await;
+    //
+    // Only NEWLY failing tests are eligible. A standing failure already got
+    // its fresh-process retry the run it first failed; it is genuinely
+    // failing, and re-retrying it would pay a full worker spawn on EVERY run
+    // for as long as the suite stays red -- measured as a dominant fixed
+    // cost on small suites walked across red history.
+    let standing_failures: std::collections::HashSet<String> =
+        graph.known_failing().cloned().collect();
+    let worker_response =
+        quarantine_flaky_failures(&path, worker_response, &standing_failures, worker_timeout).await;
 
     // Prune, record, persist, and build the final response -- exactly the same
     // way `nitro-cli`'s one-shot CI path does for its own `WorkerResponse`. See
@@ -3264,9 +3274,9 @@ mod tests {
         );
         assert_eq!(
             executions(&counter),
-            6,
+            5,
             "the test must really have re-executed rather than being served from cache \
-             (5th execution; the 6th is its flake-quarantine retry, which also fails)"
+             (no quarantine retry here: run 3 already recorded it as a standing failure)"
         );
         assert_eq!(
             fourth.failed, 1,
