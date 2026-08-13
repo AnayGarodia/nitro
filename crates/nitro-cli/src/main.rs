@@ -141,13 +141,10 @@ fn run_bench(
 /// contract is identical to the human path: nonzero on any failure or error.
 fn print_response_json(response: ClientResponse) {
     let (payload, failed) = match &response {
-        ClientResponse::RunResult(summary) => (
-            serde_json::json!({ "run": summary }),
-            summary.failed > 0,
-        ),
-        ClientResponse::Error { message } => {
-            (serde_json::json!({ "error": message }), true)
+        ClientResponse::RunResult(summary) => {
+            (serde_json::json!({ "run": summary }), summary.failed > 0)
         }
+        ClientResponse::Error { message } => (serde_json::json!({ "error": message }), true),
     };
     println!("{payload}");
     if failed {

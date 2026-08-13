@@ -218,6 +218,17 @@ pub fn plan(
 ) -> RunPlan {
     if let Some(reason) = selection.fallback_reason {
         RunPlan::Fallback(reason)
+    } else if let Some(broken) = graph.last_run_broken() {
+        // The last real pytest invocation could not complete (typically a
+        // collection failure -- a test file that no longer imports). Nothing
+        // recorded since then can be trusted to say "safe to skip": a
+        // 0-selected or all-cached answer here would report a green summary
+        // on a tree where plain pytest aborts. Force a real discovery run;
+        // while the tree is still broken it errors out in milliseconds, and
+        // the first run after the fix rebuilds what the breakage hid.
+        RunPlan::Fallback(format!(
+            "last run could not complete ({broken}); running everything until a run completes"
+        ))
     } else if selection.test_ids.is_empty() {
         RunPlan::NothingToRun
     } else {
@@ -442,11 +453,9 @@ pub fn apply_run_result(
     // partition's results into the one `worker_response` this loop walks, so a failure
     // seen by any worker in the pool invalidates exactly as it would have from a single
     // sequential worker.
-    let mut invalidated_any = false;
     for result in &worker_response.results {
         if !(result.passed && result.executed) {
             graph.record_non_pass(&result.id);
-            invalidated_any = true;
         }
         // Verdicts feed the standing-failure set: a failed test joins every
         // future selection until it passes for real; a skip carries no
@@ -457,15 +466,17 @@ pub fn apply_run_result(
     }
 
     if let Some(err) = worker_response.error {
+        // Remember that this tree could not complete a run: until a later
+        // invocation completes cleanly, `plan` refuses to answer "nothing to
+        // run" from the graph alone (see `DependencyGraph::last_run_broken`).
+        graph.record_run_broken(&err);
         // This arm is the only one that returns between the invalidation above and the
         // save at the end of a completed run, so it has to persist that invalidation
         // itself. A wipe held only in memory would be undone by the next daemon restart
         // reloading the stale fingerprints from `.nitro/graph.json` -- which is the same
         // bug again, just deferred. Nothing else about the graph is saved here: the
         // hashes deliberately stay stale on an errored run.
-        if invalidated_any {
-            let _ = crate::persist::save(project_path, graph);
-        }
+        let _ = crate::persist::save(project_path, graph);
 
         // The worker process itself is healthy and answered normally -- this
         // is pytest reporting it could not complete a collect-and-run pass at
@@ -574,6 +585,7 @@ pub fn apply_run_result(
         }
     }
 
+    graph.record_run_completed();
     // The run completed: pytest collected and ran, and every result is in
     // hand. Only now is it true that nitro has reacted to these file
     // contents, so only now may their hashes be recorded as the baseline the
@@ -658,5 +670,45 @@ mod tests {
         let selection = select(&ChangeScan::WorkingTree(scan), &graph);
         assert_eq!(selection.test_ids, vec!["test_alpha".to_string()]);
         assert_eq!(selection.fallback_reason, None);
+    }
+}
+
+#[cfg(test)]
+mod broken_run_gate {
+    use super::*;
+    use nitro_core::graph::DependencyGraph;
+
+    /// A tree whose last pytest invocation could not complete (a collection
+    /// error: a test file that no longer imports) must not be answered from
+    /// the graph alone. Every plan shape that would SKIP invoking pytest --
+    /// nothing-to-run, all-cached -- resolves to a forced fallback while the
+    /// marker is set, and the marker clears only on a completed run. Found
+    /// by the OSS soak: a missing test dependency made plain pytest abort on
+    /// every commit while nitro's 0-selected runs reported "0 failed".
+    #[test]
+    fn a_broken_last_run_forces_a_real_invocation_until_one_completes() {
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("test_a", &["foo.py".to_string()]);
+        graph.record_run_broken("pytest exited with code 2");
+
+        let empty = graph.impacted_tests(&[]);
+        match plan(empty, &graph, None) {
+            RunPlan::Fallback(reason) => {
+                assert!(
+                    reason.contains("could not complete"),
+                    "the forced fallback must say why: {reason}"
+                );
+            }
+            _ => panic!("a 0-selected plan on a broken tree must force a real run"),
+        }
+
+        graph.record_run_completed();
+        match plan(graph.impacted_tests(&[]), &graph, None) {
+            RunPlan::NothingToRun => {}
+            other => panic!(
+                "after a completed run the marker must clear: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
     }
 }

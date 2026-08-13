@@ -194,12 +194,26 @@ def setup_venv(repo_dir: Path, venv_dir: Path, nitro_python_dir: Path, nitro_rel
     run([str(bin_dir / "pip"), "install", "-q", "pytest", "pytest-testmon"])
 
     if any((repo_dir / f).exists() for f in ("pyproject.toml", "setup.py", "setup.cfg")):
-        install = run([str(bin_dir / "pip"), "install", "-q", "-e", "."], cwd=repo_dir, check=False)
-        if install.returncode != 0:
-            print(f"warning: '{repo_dir.name}' own package failed to install editable, continuing anyway: {install.stderr.strip()[:500]}", file=sys.stderr)
-    requirements = repo_dir / "requirements.txt"
-    if requirements.exists():
-        run([str(bin_dir / "pip"), "install", "-q", "-r", str(requirements)], check=False)
+        # Try the test/dev extras first -- a repo whose test suite needs
+        # packages beyond its runtime deps (freezegun, trio, ...) otherwise
+        # ERRORS at collection in the ground-truth arm, poisoning the gate
+        # with environment noise instead of measuring nitro. Each attempt is
+        # best-effort: an extra that doesn't exist just falls through to the
+        # plain editable install.
+        installed = False
+        for spec in (".[tests]", ".[test]", ".[dev]"):
+            attempt = run([str(bin_dir / "pip"), "install", "-q", "-e", spec], cwd=repo_dir, check=False)
+            if attempt.returncode == 0:
+                installed = True
+                break
+        if not installed:
+            install = run([str(bin_dir / "pip"), "install", "-q", "-e", "."], cwd=repo_dir, check=False)
+            if install.returncode != 0:
+                print(f"warning: '{repo_dir.name}' own package failed to install editable, continuing anyway: {install.stderr.strip()[:500]}", file=sys.stderr)
+    for req in ("requirements.txt", "requirements-dev.txt", "requirements/dev.txt", "requirements/tests.txt", "requirements/requirements-tests.txt"):
+        requirements = repo_dir / req
+        if requirements.exists():
+            run([str(bin_dir / "pip"), "install", "-q", "-r", str(requirements)], check=False)
 
     run([str(bin_dir / "pip"), "install", "-q", "-e", str(nitro_python_dir)])
 

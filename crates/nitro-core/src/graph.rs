@@ -171,6 +171,17 @@ pub struct DependencyGraph {
     /// daemon restart cannot forget a known failure either.
     #[serde(default)]
     failing_tests: HashSet<String>,
+    /// Set when the last real pytest invocation could not complete -- most
+    /// importantly a COLLECTION failure (a test file that no longer imports),
+    /// which produces no test items, no verdicts, and therefore nothing the
+    /// failing-test set could remember. While this is set, no run may skip
+    /// invoking pytest: a 0-selected diff would otherwise report "0 failed"
+    /// on a tree where plain pytest aborts outright -- an agent ships broken
+    /// code on nitro's word (found by the OSS soak: a test file with a
+    /// missing import was invisible to every later 0-selected run). Cleared
+    /// by the next invocation that completes without a worker error.
+    #[serde(default)]
+    last_run_broken: Option<String>,
     /// True when in-memory state has diverged from what `to_json` last
     /// described at load/save time. Set by every mutator that actually
     /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
@@ -467,6 +478,26 @@ impl DependencyGraph {
             self.failing_tests.insert(test_id.to_string())
         };
         if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// See the `last_run_broken` field: while `Some`, callers must not skip
+    /// invoking pytest, however empty the selection.
+    pub fn last_run_broken(&self) -> Option<&str> {
+        self.last_run_broken.as_deref()
+    }
+
+    pub fn record_run_broken(&mut self, reason: &str) {
+        if self.last_run_broken.as_deref() != Some(reason) {
+            self.last_run_broken = Some(reason.to_string());
+            self.dirty = true;
+        }
+    }
+
+    pub fn record_run_completed(&mut self) {
+        if self.last_run_broken.is_some() {
+            self.last_run_broken = None;
             self.dirty = true;
         }
     }
