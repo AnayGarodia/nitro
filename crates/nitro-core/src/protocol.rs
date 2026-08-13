@@ -32,7 +32,28 @@ pub struct TestResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum WorkerCommand {
-    RunTests { test_ids: Option<Vec<String>> },
+    RunTests {
+        test_ids: Option<Vec<String>>,
+        /// Ask the worker to DISCOVER what a `test_ids: None` run would execute,
+        /// instead of executing it: one whole-suite `pytest --collect-only` pass
+        /// with no explicit targets, answered with `collected_test_ids`.
+        ///
+        /// Only ever sent alongside `test_ids: None`, and that pairing is what
+        /// makes this safe to add to an existing command rather than as a new
+        /// one. A worker predating this field ignores it and runs the whole
+        /// suite -- which is exactly the sequential fallback the caller was
+        /// asking about, so an old worker answers the probe by simply doing the
+        /// work, and the caller (see `nitrod::pool::classify_probe`) recognises
+        /// that from the absent `collected_test_ids` and returns it as the run's
+        /// result. A separate `cmd` value would instead have gone unanswered by
+        /// an old worker -- no reply line at all -- hanging every fallback run
+        /// until the daemon's 120s timeout fired and evicted the pool.
+        ///
+        /// Defaults to `false` on deserialize so a command from an older daemon,
+        /// which never sends this field, still parses as an ordinary run.
+        #[serde(default)]
+        collect_only: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +90,29 @@ pub struct WorkerResponse {
     /// without this field still parse.
     #[serde(default)]
     pub missing_test_ids: Vec<String>,
+    /// The answer to a `collect_only` probe: every test ID a `test_ids: None`
+    /// run would execute right now, discovered live by one whole-suite
+    /// `pytest --collect-only` with no explicit targets.
+    ///
+    /// Three states, and they are not interchangeable:
+    ///
+    /// - `Some(ids)` with `error: None` -- a trustworthy list. It is read off
+    ///   `session.items` at `pytest_collection_finish`, i.e. after every
+    ///   `pytest_collection_modifyitems` implementation has had its say, so it is
+    ///   post-deselection and post-reordering: exactly the item list the run loop
+    ///   would have been handed.
+    /// - `Some(_)` with `error: Some(..)` -- the collection pass ran but its
+    ///   result cannot be trusted (a failed collect report, a session that never
+    ///   started or never finished collecting, a non-clean exit code, an exception
+    ///   out of `pytest.main`). The caller must NOT partition on it.
+    /// - `None` -- this response did not come from a `collect_only` probe at all.
+    ///   That is the ordinary case for every normal run, and also how a worker
+    ///   predating the probe identifies itself: it ignored `collect_only`, ran the
+    ///   whole suite, and this is that run's real result.
+    ///
+    /// Defaults to `None` on deserialize, which is what makes the last case work.
+    #[serde(default)]
+    pub collected_test_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,15 +175,60 @@ mod tests {
     fn worker_command_round_trips_through_json() {
         let cmd = WorkerCommand::RunTests {
             test_ids: Some(vec!["test_a".into(), "test_b".into()]),
+            collect_only: false,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: WorkerCommand = serde_json::from_str(&json).unwrap();
         match back {
-            WorkerCommand::RunTests { test_ids } => assert_eq!(
+            WorkerCommand::RunTests {
                 test_ids,
-                Some(vec!["test_a".to_string(), "test_b".to_string()])
+                collect_only,
+            } => {
+                assert_eq!(
+                    test_ids,
+                    Some(vec!["test_a".to_string(), "test_b".to_string()])
+                );
+                assert!(!collect_only);
+            }
+        }
+    }
+
+    /// A command from a daemon predating the collection probe must still parse,
+    /// and must read as an ordinary run -- never as a probe, which would make an
+    /// old daemon's plain run silently collect instead of executing.
+    #[test]
+    fn a_worker_command_without_the_collect_only_field_parses_as_an_ordinary_run() {
+        let legacy = r#"{"cmd":"run_tests","test_ids":null}"#;
+        let command: WorkerCommand =
+            serde_json::from_str(legacy).expect("an older daemon's command must still parse");
+        match command {
+            WorkerCommand::RunTests { collect_only, .. } => assert!(
+                !collect_only,
+                "absence of the field must not be read as 'collect only'"
             ),
         }
+    }
+
+    /// The three states of `collected_test_ids` have to survive a JSON round trip
+    /// distinctly, because `nitrod::pool::classify_probe` routes on exactly that
+    /// distinction -- and in particular an absent field must come back as `None`,
+    /// which is how a worker predating the probe is recognised.
+    #[test]
+    fn collected_test_ids_distinguishes_absent_from_empty() {
+        let legacy = r#"{"results":[],"coverage":{}}"#;
+        let response: WorkerResponse = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            response.collected_test_ids, None,
+            "an older worker's response must not look like an empty collection"
+        );
+
+        let empty = r#"{"results":[],"coverage":{},"collected_test_ids":[]}"#;
+        let response: WorkerResponse = serde_json::from_str(empty).unwrap();
+        assert_eq!(
+            response.collected_test_ids,
+            Some(vec![]),
+            "a genuine empty collection must be distinguishable from no collection at all"
+        );
     }
 
     #[test]

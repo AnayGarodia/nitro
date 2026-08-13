@@ -14,12 +14,11 @@
 //! around the pool (long-lived and evictable vs. spawn-run-shutdown), which is
 //! the same boundary `crate::run`'s module doc draws.
 //!
-//! This changes only HOW an already-selected set of tests is executed. It never
-//! touches WHAT gets selected: the selection still comes entirely from
-//! `DependencyGraph::impacted_tests`, and this module receives it as a finished
-//! list of node IDs. The safety invariant is therefore unaffected by anything in
-//! here -- the worst a bug in this file can do is run the right tests slowly or
-//! report a transport error, never silently drop a test from the selection.
+//! This changes only HOW an already-decided run is executed. It never touches
+//! WHAT the run is: a selective run's IDs come entirely from
+//! `DependencyGraph::impacted_tests`, and this module receives them as a finished
+//! list; a fallback run is a decision `crate::run::plan` has already made, and
+//! this module only makes it finish sooner.
 //!
 //! The one thing it must get exactly right is aggregation: every dispatched test
 //! ID must come back exactly once, with its own pass/fail outcome and its own
@@ -27,6 +26,32 @@
 //! running the whole batch sequentially would have produced. `merge_responses`
 //! and `partition_test_ids` are pure functions for that reason -- they are the
 //! part worth testing directly rather than only end to end.
+//!
+//! # Where a fallback run's test IDs come from, and why it has to be this way
+//!
+//! A fallback run ("the graph could not establish confident coverage for
+//! something that changed, so run everything") reaches this module as
+//! `test_ids: None`, which has always meant "hand pytest no targets and let it
+//! discover the suite itself". That is a completeness GUARANTEE, not merely a
+//! convenience: whatever pytest would run, runs. Partitioning needs a concrete
+//! list to split, so this module has to produce one -- and the only list that
+//! preserves that guarantee is one pytest itself produces from the identical
+//! discovery, live, immediately before the run (`WarmWorker::collect_tests`, and
+//! `nitro_worker`'s `_collect_tests` for what it does and does not accept).
+//!
+//! What must NEVER be used here is the graph's own record of the tests it has
+//! seen. A graph is a memory of past runs: a test function added since the last
+//! run, or a whole new test file, is by construction absent from it. Partitioning
+//! against that list would silently drop exactly those tests from the one run
+//! whose entire purpose is to be complete -- converting a safe fallback into an
+//! incomplete one, in the direction this project exists to prevent. The graph is
+//! not consulted from this module at all; it is not even reachable from here.
+//!
+//! And when the live collection is anything less than fully trustworthy, this
+//! module does not partition at all: it runs the original `test_ids: None` on the
+//! primary worker, exactly as before. Uncertainty resolves toward the slower,
+//! already-proven behaviour. `classify_probe` is where that decision lives, as a
+//! pure function, for the same reason `merge_responses` is one.
 
 use crate::worker::WarmWorker;
 use nitro_core::protocol::WorkerResponse;
@@ -42,6 +67,35 @@ use std::path::{Path, PathBuf};
 /// 64th worker is close to nothing for the selection sizes an agent's edit/rerun
 /// loop actually produces (typically a handful to a few hundred tests). 8 also
 /// keeps the pool from monopolising the machine the agent is working on.
+///
+/// That reasoning was written when the pool only ever ran SELECTIONS, so pooling
+/// the full-suite fallback -- the largest batch nitro ever runs, and the case where
+/// extra workers would earn their keep if they ever did -- is exactly the change
+/// that could have invalidated it. It was re-measured rather than assumed.
+/// `fallback_wall_clock_against_pool_width` runs a 320-test fallback at each width;
+/// on a 10-core machine (mean of two runs each):
+///
+/// ```text
+///  1 worker   20011ms  1.00x      8 workers   6615ms  3.02x
+///  2 workers  16499ms  1.21x     10 workers   7647ms  2.62x
+///  4 workers  12864ms  1.56x     12 workers   7048ms  2.84x
+///                                16 workers   5822ms  3.44x
+/// ```
+///
+/// The cap stays at 8 because past it the curve is not a curve. It is
+/// non-monotonic -- 10 and 12 both measured WORSE than 8, while 16 measured 12%
+/// better -- and the run-to-run variance measured in the same session on a fixed
+/// 8-worker configuration was larger than any of those gaps (three consecutive
+/// runs of one config: 6521 / 9193 / 7576ms, a 40% spread). So nothing above 8 is
+/// distinguishable from noise here, and the honest reading is "no evidence to
+/// raise it", not "proved flat".
+///
+/// The measurement also cannot speak for a bigger machine: past ~10 these widths
+/// are oversubscribing 10 cores, so they say nothing about whether 16 workers
+/// would help on a 32-core box. `NITRO_MAX_WORKERS` is clamped by this constant,
+/// so raising the ceiling for such a machine is a one-line change here backed by a
+/// measurement on that machine -- which is the right way round, since the evidence
+/// available today does not support it.
 const MAX_POOL_WORKERS: usize = 8;
 
 /// Below this many selected tests, run everything on the single primary worker.
@@ -263,15 +317,88 @@ pub fn merge_responses(responses: Vec<WorkerResponse>) -> WorkerResponse {
         coverage,
         error,
         missing_test_ids: missing,
+        // A merged run is never a collection probe -- probes are answered by one
+        // worker and are never partitioned, so no partition can carry this.
+        collected_test_ids: None,
     }
 }
 
+/// What the primary worker's answer to a collection probe means for how the
+/// fallback run should proceed. See `classify_probe`.
+#[derive(Debug)]
+pub enum ProbeOutcome {
+    /// A trustworthy live list of everything pytest would run: partition it.
+    Partition(Vec<String>),
+    /// The list cannot be trusted, or is too small to be worth splitting. Run the
+    /// original `test_ids: None` on the primary worker -- today's behaviour.
+    Sequential,
+    /// This worker predates the probe: it ignored `collect_only` and ran the whole
+    /// suite instead. That IS the sequential fallback, already done, so its result
+    /// is the run's result.
+    AlreadyRan(Box<WorkerResponse>),
+}
+
+/// Decide what a probe response permits, in one place, as a pure function.
+///
+/// The three branches, and why each resolves the way it does:
+///
+/// - `collected_test_ids: None` -- the field is ABSENT, which a worker that
+///   understands the probe never does (`nitro_worker::_collect_tests` always
+///   sends a list, even alongside an error). So this response came from a worker
+///   predating the probe, which ignored the flag and executed the whole suite.
+///   That is precisely the sequential fallback, so it is returned as the run's
+///   result rather than being thrown away and repeated.
+/// - `error` set -- the worker ran a collection pass and is reporting that its
+///   result is not trustworthy: a module that failed to collect, a session that
+///   never reached or completed collection, a non-clean exit code, an exception
+///   out of `pytest.main`. Partitioning a list gathered under any of those would
+///   risk running less than the whole suite. Sequential.
+/// - a trustworthy list -- partition it, unless the pool's own sizing rules say
+///   this suite is too small (or too concentrated in too few files) to earn the
+///   split, in which case there is nothing to gain and the original
+///   `test_ids: None` path is kept.
+///
+/// Note what is NOT handled here: a transport-level failure of the probe (the
+/// worker died, the pipe hit EOF). That is an `Err` from `collect_tests` and must
+/// propagate so the daemon evicts the pool -- a worker whose reply may still be in
+/// flight cannot then be handed a different command, or that reply would be read
+/// as the answer to it. In-band ambiguity degrades to sequential; a missing or
+/// failed reply evicts.
+pub fn classify_probe(response: WorkerResponse, config: &PoolConfig) -> ProbeOutcome {
+    let ids = match response.collected_test_ids {
+        None => return ProbeOutcome::AlreadyRan(Box::new(response)),
+        Some(_) if response.error.is_some() => return ProbeOutcome::Sequential,
+        Some(ids) => ids,
+    };
+    if config.workers_for(ids.len(), distinct_file_count(&ids)) <= 1 {
+        return ProbeOutcome::Sequential;
+    }
+    ProbeOutcome::Partition(ids)
+}
+
 /// One project's warm worker processes. `workers[0]` is the primary -- the exact
-/// worker the daemon has always had -- and is the only one used for a fallback
-/// ("run everything") run or a selection too small to be worth splitting.
+/// worker the daemon has always had -- and is the only one used for a run too
+/// small to be worth splitting, for a fallback whose live collection could not be
+/// trusted, and for the collection probe itself.
 pub struct WorkerPool {
     project_path: PathBuf,
     workers: Vec<WarmWorker>,
+    /// Every test ID handed to a worker by the most recent `run_tests` call, or
+    /// empty if that call dispatched no explicit IDs (a sequential fallback, which
+    /// names none).
+    ///
+    /// Exists because the daemon's error and timeout arms have to invalidate the
+    /// cached passes of everything a lost run dispatched (see
+    /// `crate::run::invalidate_dispatched`), and since a fallback run's IDs are now
+    /// derived HERE -- from a live collection the daemon never sees -- the daemon
+    /// can no longer reconstruct that list from the request it made. The pool
+    /// records it instead, and the daemon reads it off the evicted pool.
+    ///
+    /// Set before the first byte is written to any worker, so it is populated even
+    /// when the run is cancelled mid-flight by a timeout: the `&mut self` borrow
+    /// ends with the dropped future, and mutations made before the cancellation
+    /// point stand.
+    dispatched: Vec<String>,
 }
 
 impl WorkerPool {
@@ -281,21 +408,29 @@ impl WorkerPool {
     /// behaviour byte for byte, where `spawn` returns immediately and the first
     /// real `run_tests` absorbs the interpreter startup once. Warming it here
     /// would move that cost into the daemon's first request for the project for
-    /// no benefit -- and in practice the primary is warm before any parallel run
-    /// ever happens, because a project's first run has no recorded coverage and
-    /// therefore always takes the "run everything" fallback path, which runs on
-    /// the primary alone.
+    /// no benefit -- the primary is the worker that answers the collection probe,
+    /// so on a project's very first run (which always falls back, having no
+    /// recorded coverage) that probe absorbs the startup exactly as the first real
+    /// run used to, and every worker grown afterwards is warmed before it is given
+    /// any work.
     ///
     /// The same holds for the one-shot CI path, which spawns a pool per
-    /// invocation: a cold CI cache falls back and runs everything on the
-    /// primary, and a warm one runs a selection that only grows the pool if it
-    /// is large enough to pay for the extra interpreters.
+    /// invocation.
     pub async fn spawn(project_path: &Path) -> anyhow::Result<Self> {
         let primary = WarmWorker::spawn(project_path).await?;
         Ok(Self {
             project_path: project_path.to_path_buf(),
             workers: vec![primary],
+            dispatched: Vec::new(),
         })
+    }
+
+    /// The test IDs the most recent `run_tests` call handed to workers -- see the
+    /// `dispatched` field. Empty when that call named no explicit IDs, which is
+    /// also the correct answer for "nothing was dispatched whose outcome could be
+    /// lost".
+    pub fn dispatched(&self) -> &[String] {
+        &self.dispatched
     }
 
     /// How many worker processes this pool currently holds. Used by tests to
@@ -378,6 +513,14 @@ impl WorkerPool {
 
     /// Run `test_ids`, using the pool if this batch is big enough to earn it.
     ///
+    /// `None` -- a fallback run -- first asks the primary worker what pytest would
+    /// discover right now, and partitions THAT. See this module's doc for why the
+    /// list has to come from a live collection rather than from any remembered
+    /// state, and `classify_probe` for the three ways that answer can come back.
+    /// When it is anything other than a trustworthy, worth-splitting list, this
+    /// runs the original `None` on the primary worker: byte for byte the behaviour
+    /// that existed before the probe did.
+    ///
     /// An `Err` from here means the pool may be contaminated -- some worker was
     /// sent a command whose reply was never read, and that reply would be picked
     /// up as if it answered the NEXT command. The daemon's response is to evict
@@ -392,13 +535,45 @@ impl WorkerPool {
         test_ids: Option<Vec<String>>,
         config: &PoolConfig,
     ) -> anyhow::Result<WorkerResponse> {
+        // Cleared first so a previous run's IDs can never be read as this one's by
+        // the daemon's error arms. Every early return below therefore reports
+        // "nothing dispatched", which is exactly right for all of them: they either
+        // dispatched no explicit IDs, or dispatched nothing at all.
+        self.dispatched.clear();
+
+        // Whether `ids` below were DERIVED here from a live collection (a fallback
+        // run) rather than handed in by the caller. It changes only what happens if
+        // the pool then fails to grow: a selection has to run its explicit IDs
+        // either way, but a fallback still has its original, strictly safer
+        // instruction available -- "no targets, let pytest discover the suite" --
+        // and there is no reason to run a snapshot of that on one worker when the
+        // real thing costs the same.
+        let mut derived_from_probe = false;
+
         let ids = match test_ids {
             // A fallback run: the graph could not establish confident coverage, so
-            // the worker is told to run the whole suite and no explicit IDs exist
-            // to partition. Stays on the primary, exactly as before. (Splitting
-            // this would mean first collecting the suite's node IDs, which is a
-            // separate round trip and a separate feature.)
-            None => return self.workers[0].run_tests(None).await,
+            // there are no selected IDs to partition. Ask pytest itself what it
+            // would run, right now, and partition that.
+            None => {
+                // Skip the probe entirely when the pool cannot grow: there is
+                // nothing a list could buy, and the probe is a real cost (it walks
+                // the whole test tree). `NITRO_MAX_WORKERS=1` therefore still
+                // restores the exact pre-pooling path, probe included.
+                if config.max_workers <= 1 {
+                    return self.workers[0].run_tests(None).await;
+                }
+                // A transport failure here propagates rather than degrading to the
+                // sequential path -- see `classify_probe`'s note on why.
+                let probe = self.workers[0].collect_tests().await?;
+                match classify_probe(probe, config) {
+                    ProbeOutcome::Partition(ids) => {
+                        derived_from_probe = true;
+                        ids
+                    }
+                    ProbeOutcome::Sequential => return self.workers[0].run_tests(None).await,
+                    ProbeOutcome::AlreadyRan(response) => return Ok(*response),
+                }
+            }
             Some(ids) => ids,
         };
 
@@ -409,9 +584,14 @@ impl WorkerPool {
         }
         let effective = desired.min(self.workers.len());
         if effective <= 1 {
+            if derived_from_probe {
+                return self.workers[0].run_tests(None).await;
+            }
+            self.dispatched.clone_from(&ids);
             return self.workers[0].run_tests(Some(ids)).await;
         }
 
+        self.dispatched.clone_from(&ids);
         let partitions = partition_test_ids(&ids, effective);
         for (worker, partition) in self.workers.iter_mut().zip(partitions.iter()) {
             worker.send_run_tests(Some(partition.clone())).await?;
@@ -600,6 +780,99 @@ mod tests {
         }
     }
 
+    fn probe(collected: Option<Vec<String>>, error: Option<&str>) -> WorkerResponse {
+        WorkerResponse {
+            results: vec![],
+            coverage: HashMap::new(),
+            error: error.map(|e| e.to_string()),
+            missing_test_ids: vec![],
+            collected_test_ids: collected,
+        }
+    }
+
+    fn wide_config() -> PoolConfig {
+        PoolConfig {
+            max_workers: 4,
+            min_tests_for_pool: 12,
+            min_tests_per_worker: 6,
+        }
+    }
+
+    #[test]
+    fn a_trustworthy_collection_is_partitioned() {
+        let collected = ids(&[("a.py", 10), ("b.py", 10), ("c.py", 10)]);
+        match classify_probe(probe(Some(collected.clone()), None), &wide_config()) {
+            ProbeOutcome::Partition(ids) => assert_eq!(ids, collected),
+            other => panic!("expected the live list to be partitioned, got {other:?}"),
+        }
+    }
+
+    /// The safety rule of the whole feature: a collection the worker could not
+    /// vouch for must never be partitioned. Uncertainty resolves to the sequential
+    /// `test_ids: None` path, which is pytest's own proven full-suite behaviour --
+    /// not to a list that might be missing a test.
+    #[test]
+    fn a_collection_the_worker_could_not_vouch_for_is_never_partitioned() {
+        let plenty = ids(&[("a.py", 50), ("b.py", 50), ("c.py", 50)]);
+        let outcome = classify_probe(
+            probe(Some(plenty), Some("a collect report failed")),
+            &wide_config(),
+        );
+        assert!(
+            matches!(outcome, ProbeOutcome::Sequential),
+            "an errored probe must run sequentially however many IDs it managed to gather, got {outcome:?}"
+        );
+    }
+
+    /// A worker predating the probe ignores `collect_only` and runs the whole suite,
+    /// so its response is not a collection at all -- it is the completed sequential
+    /// fallback. Recognised by the ABSENT field (never an empty list, which a
+    /// probe-aware worker does send), and returned as the run's result rather than
+    /// thrown away and repeated.
+    #[test]
+    fn a_worker_that_ran_the_suite_instead_of_collecting_has_its_run_used_as_the_result() {
+        let mut ran = probe(None, None);
+        ran.results = vec![result("a.py::test_0", true), result("a.py::test_1", false)];
+        ran.coverage = HashMap::from([("a.py::test_0".to_string(), vec!["a.py".to_string()])]);
+
+        match classify_probe(ran, &wide_config()) {
+            ProbeOutcome::AlreadyRan(response) => {
+                assert_eq!(response.results.len(), 2);
+                assert_eq!(response.coverage.len(), 1);
+            }
+            other => panic!(
+                "an absent collected_test_ids means the suite was already run, got {other:?}"
+            ),
+        }
+    }
+
+    /// The pool's existing sizing rules apply to a fallback exactly as they do to a
+    /// selection: a suite too small (or too concentrated in one file) to earn a
+    /// split keeps the single-worker path, and does not pay for extra interpreters
+    /// it cannot use.
+    #[test]
+    fn a_suite_too_small_to_split_stays_sequential() {
+        let tiny = ids(&[("a.py", 3), ("b.py", 3)]);
+        assert!(matches!(
+            classify_probe(probe(Some(tiny), None), &wide_config()),
+            ProbeOutcome::Sequential
+        ));
+
+        let one_file = ids(&[("a.py", 500)]);
+        assert!(
+            matches!(
+                classify_probe(probe(Some(one_file), None), &wide_config()),
+                ProbeOutcome::Sequential
+            ),
+            "a file is never split, so a single-file suite has nowhere to spread to"
+        );
+
+        assert!(matches!(
+            classify_probe(probe(Some(vec![]), None), &wide_config()),
+            ProbeOutcome::Sequential
+        ));
+    }
+
     #[test]
     fn merging_keeps_every_result_and_every_coverage_entry() {
         let a = WorkerResponse {
@@ -613,6 +886,7 @@ mod tests {
             ]),
             error: None,
             missing_test_ids: vec![],
+            collected_test_ids: None,
         };
         let b = WorkerResponse {
             results: vec![result("b.py::test_0", true)],
@@ -622,6 +896,7 @@ mod tests {
             )]),
             error: None,
             missing_test_ids: vec![],
+            collected_test_ids: None,
         };
 
         let merged = merge_responses(vec![a, b]);
@@ -647,12 +922,14 @@ mod tests {
             coverage: HashMap::from([("a.py::test_0".to_string(), vec!["a.py".to_string()])]),
             error: None,
             missing_test_ids: vec![],
+            collected_test_ids: None,
         };
         let broken = WorkerResponse {
             results: vec![],
             coverage: HashMap::new(),
             error: Some("pytest exited with code 4".to_string()),
             missing_test_ids: vec![],
+            collected_test_ids: None,
         };
 
         let merged = merge_responses(vec![ok, broken]);
@@ -670,12 +947,14 @@ mod tests {
             coverage: HashMap::new(),
             error: None,
             missing_test_ids: vec!["b.py::gone".to_string(), "a.py::gone".to_string()],
+            collected_test_ids: None,
         };
         let b = WorkerResponse {
             results: vec![],
             coverage: HashMap::new(),
             error: Some("something else broke".to_string()),
             missing_test_ids: vec!["a.py::gone".to_string(), "c.py::gone".to_string()],
+            collected_test_ids: None,
         };
 
         let merged = merge_responses(vec![a, b]);

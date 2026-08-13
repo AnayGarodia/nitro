@@ -1548,3 +1548,265 @@ def test_worker_reports_whether_each_test_actually_executed(tmp_path: Path):
             f"a test that never ran its body must not be reported as having executed, or nitro's "
             f"result cache would treat a skip as a confirmed pass: {result}"
         )
+
+
+# ---------------------------------------------------------------------------
+# The `collect_only` probe: what a "run everything" fallback would execute.
+#
+# The probe exists so the daemon can partition a full-suite safety-fallback run
+# across a pool instead of running it on one worker. Its whole value rests on one
+# property -- the list it returns is exactly what a `test_ids: None` run would
+# execute -- and on one safety rule: when it cannot establish that, it says so,
+# and the caller runs sequentially instead of partitioning on a bad list.
+# ---------------------------------------------------------------------------
+
+
+def _collect(project: Path, timeout: int = 60) -> dict:
+    return _run_worker(project, {"cmd": "run_tests", "test_ids": None, "collect_only": True}, timeout)
+
+
+def test_collect_only_returns_exactly_what_a_full_run_executes(tmp_path: Path):
+    """THE property the whole feature rests on, asserted against ground truth --
+    the real result set of a real `test_ids: null` run of the same project, not a
+    hand-written expectation.
+
+    The fixture is deliberately awkward in the ways that break naive collection:
+    tests spread over several files, a parametrized test (node IDs full of regex
+    metacharacters), a class-based test, and a nested package.
+    """
+    project = tmp_path / "proj"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "__init__.py").write_text("VALUE = 1\n")
+    (project / "test_plain.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            def test_a():
+                assert True
+
+            @pytest.mark.parametrize("n", [1, 2, 3])
+            def test_param(n):
+                assert n
+
+            class TestGroup:
+                def test_method(self):
+                    assert True
+            """
+        )
+    )
+    (project / "pkg" / "test_nested.py").write_text(
+        textwrap.dedent(
+            """
+            from pkg import VALUE
+
+            def test_nested():
+                assert VALUE == 1
+            """
+        )
+    )
+
+    collected = _collect(project)
+    assert collected["error"] is None, collected
+    executed = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, timeout=60)
+
+    assert sorted(collected["collected_test_ids"]) == sorted(r["id"] for r in executed["results"]), (
+        "the probe must report exactly the tests a full run executes -- an ID missing here is a "
+        "test that a partitioned fallback would silently never run"
+    )
+    assert len(collected["collected_test_ids"]) == 6
+
+
+def test_collect_only_reports_an_error_when_a_module_cannot_be_collected(tmp_path: Path):
+    """A file pytest cannot even read makes the whole collected list untrustworthy,
+    so the probe must say so rather than hand back the tests it did manage to find.
+
+    Handing back the partial list would be the exact failure this feature must not
+    introduce: the caller would partition it and never run whatever the broken file
+    was hiding. The caller's response to an error here is to run sequentially --
+    pytest's own proven behaviour, which will report the same breakage itself.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_fine.py").write_text("def test_fine():\n    assert True\n")
+    (project / "test_broken.py").write_text("def test_broken(:\n    pass\n")
+
+    collected = _collect(project)
+
+    assert collected["error"] is not None, (
+        f"a syntax error in a collected file must make the probe report an untrustworthy "
+        f"collection, not a partial list: {collected}"
+    )
+    assert collected["collected_test_ids"] == [], (
+        "an untrustworthy probe must not offer a list at all -- but the field must still be "
+        f"present, since its ABSENCE means something else entirely: {collected}"
+    )
+
+
+def test_collect_only_reports_an_error_when_a_broken_conftest_aborts_collection(tmp_path: Path):
+    """A `conftest.py` that fails to import aborts pytest before the session even
+    starts, so no collection phase runs at all. That produces an empty item list
+    that looks exactly like "this project has no tests" -- which is why the probe
+    checks that a collection phase genuinely started AND finished rather than
+    trusting an empty list.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "conftest.py").write_text("import a_module_that_does_not_exist\n")
+    (project / "test_fine.py").write_text("def test_fine():\n    assert True\n")
+
+    collected = _collect(project)
+
+    assert collected["error"] is not None, (
+        f"a broken conftest means nothing was established about the suite: {collected}"
+    )
+    assert collected["collected_test_ids"] == []
+
+
+def test_collect_only_excludes_a_module_that_skips_itself_at_import(tmp_path: Path):
+    """A module-level skip is the one collect-report outcome the probe deliberately
+    accepts rather than treating as ambiguous, and this pins why that is correct:
+    the real run does not execute those tests either.
+
+    `_check_single_id` treats the same signal as inconclusive, because it is asking
+    a different question ("does this ID exist?" -- and pytest never looked inside
+    the module, so its silence proves nothing). The probe asks "what would run?",
+    and both the probe and the run perform the identical no-argument discovery from
+    the same directory, so the module opting itself out is a definite exclusion in
+    both. Asserted against the real run's own results, so if that symmetry ever
+    breaks this fails.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_optional.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            pytest.importorskip("a_dependency_that_is_not_installed")
+
+            def test_needs_optional():
+                assert True
+            """
+        )
+    )
+    (project / "test_normal.py").write_text("def test_normal():\n    assert True\n")
+
+    collected = _collect(project)
+    executed = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, timeout=60)
+
+    assert collected["error"] is None, (
+        f"a module opting itself out is not a collection failure: {collected}"
+    )
+    assert collected["collected_test_ids"] == ["test_normal.py::test_normal"]
+    assert sorted(collected["collected_test_ids"]) == sorted(r["id"] for r in executed["results"]), (
+        "the probe and the real run must agree about the skipped module -- neither runs it"
+    )
+
+
+def test_collect_only_excludes_items_the_project_deselects(tmp_path: Path):
+    """Deselected tests must NOT appear in the probe's list.
+
+    This is why the probe reads `session.items` at `pytest_collection_finish`
+    rather than unioning `pytest_itemcollected`, which fires before
+    `pytest_collection_modifyitems` has had its say. Naming a deselected ID
+    explicitly on pytest's command line RUNS it, so a probe built on the earlier
+    signal would make a pooled fallback execute strictly MORE tests than the
+    sequential run it replaces -- a different answer, not a faster one.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pytest.ini").write_text(
+        textwrap.dedent(
+            """
+            [pytest]
+            addopts = -m "not slow"
+            markers =
+                slow: marked slow
+            """
+        )
+    )
+    (project / "test_marked.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            def test_quick():
+                assert True
+
+            @pytest.mark.slow
+            def test_slow():
+                assert True
+            """
+        )
+    )
+
+    collected = _collect(project)
+    executed = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, timeout=60)
+
+    assert collected["error"] is None, collected
+    assert collected["collected_test_ids"] == ["test_marked.py::test_quick"], (
+        f"a deselected test must not be offered for partitioning: {collected}"
+    )
+    assert sorted(collected["collected_test_ids"]) == sorted(r["id"] for r in executed["results"])
+
+
+def test_collect_only_reports_an_empty_list_for_a_project_with_no_tests(tmp_path: Path):
+    """Zero tests is a legitimate answer, not a failure -- pytest exits 5
+    (NO_TESTS_COLLECTED) and the probe must not read that as a broken collection.
+    The list is empty and present, which the caller reads as "nothing to
+    partition" and handles on the ordinary sequential path.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "just_code.py").write_text("VALUE = 1\n")
+
+    collected = _collect(project)
+
+    assert collected["error"] is None, collected
+    assert collected["collected_test_ids"] == []
+
+
+def test_collect_only_does_not_execute_anything(tmp_path: Path):
+    """The probe must be a discovery pass, not a run: it reports no results and no
+    coverage, and -- proved by a test whose body writes a file -- never executes a
+    test body. If it did, a pooled fallback would run the whole suite twice.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_side_effect.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+
+            def test_writes_a_file():
+                Path("ran.txt").write_text("yes")
+                assert True
+            """
+        )
+    )
+
+    collected = _collect(project)
+
+    assert collected["collected_test_ids"] == ["test_side_effect.py::test_writes_a_file"]
+    assert collected["results"] == []
+    assert collected["coverage"] == {}
+    assert not (project / "ran.txt").exists(), "the probe must not have run the test body"
+
+
+def test_a_normal_run_carries_no_collected_test_ids_field(tmp_path: Path):
+    """The ABSENCE of `collected_test_ids` is meaningful on the Rust side: it is how
+    a worker predating this feature is recognised (it ignores `collect_only`, runs
+    the whole suite, and its response has no such field). So an ordinary run must
+    never emit the field, or a future reader could not tell the two apart.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_one.py").write_text("def test_one():\n    assert True\n")
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert "collected_test_ids" not in response, (
+        f"an ordinary run must not look like a collection probe: {response}"
+    )
+    assert len(response["results"]) == 1
