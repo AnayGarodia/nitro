@@ -161,6 +161,14 @@ pub struct DependencyGraph {
     /// over-selects once.
     #[serde(default)]
     file_import_regions: HashMap<String, Vec<String>>,
+    /// True when in-memory state has diverged from what `to_json` last
+    /// described at load/save time. Set by every mutator that actually
+    /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
+    /// serializing and rewriting a multi-MB graph.json after a run that
+    /// changed nothing (measured 70ms per no-op invocation on click's
+    /// 12.7MB graph). Never serialized: a loaded graph starts clean.
+    #[serde(skip)]
+    dirty: bool,
 }
 
 /// Fingerprint of a test's complete dependency set at a given moment: a BLAKE3
@@ -206,11 +214,24 @@ impl DependencyGraph {
         Self::default()
     }
 
+    /// Has any state changed since the last `mark_saved` (or since load)?
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Called by persistence after a successful write (and by `from_json`
+    /// semantics -- a freshly loaded graph is clean by construction, since
+    /// `dirty` is `#[serde(skip)]` and defaults to false).
+    pub fn mark_saved(&mut self) {
+        self.dirty = false;
+    }
+
     /// Records that `test_id` covers each file in `touched_files`. Coverage
     /// accumulates across calls -- calling this again for the same test_id
     /// adds to its known coverage rather than replacing it, so a test's
     /// history of what it has ever touched is never lost.
     pub fn record_coverage(&mut self, test_id: &str, touched_files: &[String]) {
+        self.dirty = true;
         self.all_tests.insert(test_id.to_string());
         for file in touched_files {
             self.known_files.insert(file.clone());
@@ -239,6 +260,7 @@ impl DependencyGraph {
         file: &str,
         regions: Option<Vec<String>>,
     ) {
+        self.dirty = true;
         match regions {
             Some(regions) if !regions.is_empty() => {
                 self.file_test_regions
@@ -277,7 +299,10 @@ impl DependencyGraph {
     /// mechanism exists to close.
     pub fn record_import_regions(&mut self, file: &str, regions: Option<Vec<String>>) {
         if let Some(regions) = regions {
-            self.file_import_regions.insert(file.to_string(), regions);
+            if self.file_import_regions.get(file) != Some(&regions) {
+                self.dirty = true;
+                self.file_import_regions.insert(file.to_string(), regions);
+            }
         }
     }
 
@@ -305,6 +330,13 @@ impl DependencyGraph {
     /// sees the file as changed and silently skips the tests that change should
     /// have triggered.
     pub fn record_file_hashes(&mut self, hashes: HashMap<String, String>) {
+        // The one mutator that runs on EVERY invocation including no-ops, so
+        // it compares before dirtying: an unchanged tree must leave a clean
+        // graph clean, or no-op runs pay the full rewrite forever.
+        if self.file_hashes == hashes {
+            return;
+        }
+        self.dirty = true;
         self.file_hashes = hashes;
     }
 
@@ -380,6 +412,7 @@ impl DependencyGraph {
         let Some(new_fingerprint) = fingerprint(deps, current) else {
             return;
         };
+        self.dirty = true;
         let entry = self
             .pass_fingerprints
             .entry(test_id.to_string())
@@ -407,7 +440,9 @@ impl DependencyGraph {
     /// before -- until it passes again. That costs one real run and removes any
     /// possibility of a cache entry outliving a failure.
     pub fn record_non_pass(&mut self, test_id: &str) {
-        self.pass_fingerprints.remove(test_id);
+        if self.pass_fingerprints.remove(test_id).is_some() {
+            self.dirty = true;
+        }
     }
 
     /// Selects tests impacted by `changed_files`. If every changed file is one the
@@ -538,6 +573,7 @@ impl DependencyGraph {
     /// test ID is exactly the class of silent under-selection this whole crate
     /// exists to prevent.
     pub fn prune_test(&mut self, test_id: &str) {
+        self.dirty = true;
         self.all_tests.remove(test_id);
         for tests in self.file_to_tests.values_mut() {
             tests.remove(test_id);
