@@ -376,6 +376,45 @@ pub fn classify_probe(response: WorkerResponse, config: &PoolConfig) -> ProbeOut
     ProbeOutcome::Partition(ids)
 }
 
+/// Does a probe-derived fallback's result contradict the probe that produced it?
+///
+/// A probe-derived fallback is the one dispatch in the system where the caller has
+/// INDEPENDENT, RECENT evidence about what it dispatched: seconds earlier, a live
+/// pytest session collected exactly these node IDs. That makes two of the worker's
+/// possible answers not merely surprising but self-contradictory, and this function
+/// is where they are refused rather than believed:
+///
+/// - **Any confirmed-stale ID.** `missing_test_ids` means "pytest looked for this
+///   and it is genuinely gone". It cannot be gone; it was collected moments ago.
+/// - **Zero results with no error.** A dispatch of N > 0 tests that completes
+///   normally and produces no verdict for any of them is not a description of any
+///   real run.
+///
+/// Believing either is expensive in a way that believing an ordinary failure is
+/// not, because `missing_test_ids` is a PRUNE instruction: the daemon deletes those
+/// tests from the graph, and an errorless empty run also advances the file-hash
+/// baseline as though the edit had been tested. So the failure mode is not "this
+/// run was wrong", it is "this run was wrong, silently, and destroyed the state
+/// that would have caused the next run to notice".
+///
+/// This exists because that is not hypothetical -- it is precisely what a
+/// rootdir-above-cwd project produced before `nitro_worker`'s addressability check
+/// (see `_collect_tests`) closed the trigger. This is the second, independent layer:
+/// the first stops the known cause, this one stops the SHAPE, so a different cause
+/// with the same signature does not have to be predicted in advance to be survived.
+///
+/// Deliberately NOT applied to a selective run. There, the IDs come from the graph
+/// -- a memory of past runs -- and "these tests really are gone" is the ordinary,
+/// correct answer that the self-healing prune exists to act on. Only the probe
+/// provides evidence recent enough to contradict.
+pub fn probe_run_contradicts_the_probe(response: &WorkerResponse, dispatched: &[String]) -> bool {
+    if dispatched.is_empty() {
+        return false;
+    }
+    !response.missing_test_ids.is_empty()
+        || (response.error.is_none() && response.results.is_empty())
+}
+
 /// One project's warm worker processes. `workers[0]` is the primary -- the exact
 /// worker the daemon has always had -- and is the only one used for a run too
 /// small to be worth splitting, for a fallback whose live collection could not be
@@ -601,7 +640,35 @@ impl WorkerPool {
             responses.push(worker.recv_response().await?);
         }
 
-        Ok(merge_responses(responses))
+        let merged = merge_responses(responses);
+        if derived_from_probe && probe_run_contradicts_the_probe(&merged, &self.dispatched) {
+            // The run disagrees with the collection that planned it, so neither can
+            // be acted on -- and the merged response is the dangerous one to keep,
+            // because its `missing_test_ids` is a prune instruction the daemon obeys.
+            // Discard it entirely and run the fallback the way it was always run:
+            // no targets, one worker, pytest's own discovery. That is both the safe
+            // answer and the correct one.
+            //
+            // Safe to issue here: every partition's reply has already been read
+            // above, so no worker is holding an unread response and the pool is not
+            // in the contaminated state that would require eviction instead.
+            //
+            // `dispatched` is cleared first because the sequential run that follows
+            // names no IDs, and if IT then fails, the daemon must not invalidate the
+            // cached passes of a batch this pool is no longer running.
+            eprintln!(
+                "nitrod: a pooled fallback of {} test(s) came back contradicting the collection that \
+                 planned it ({} reported missing, {} results). Discarding it and re-running the whole \
+                 suite sequentially.",
+                self.dispatched.len(),
+                merged.missing_test_ids.len(),
+                merged.results.len()
+            );
+            self.dispatched.clear();
+            return self.workers[0].run_tests(None).await;
+        }
+
+        Ok(merged)
     }
 
     /// Shut every worker in the pool down cleanly (see `WarmWorker::shutdown`),
@@ -871,6 +938,75 @@ mod tests {
             classify_probe(probe(Some(vec![]), None), &wide_config()),
             ProbeOutcome::Sequential
         ));
+    }
+
+    /// The two answers a probe-derived fallback is not allowed to give, and why
+    /// each is a contradiction rather than merely a bad result: the probe collected
+    /// these exact IDs from a live pytest session seconds earlier, so they cannot
+    /// have been "confirmed deleted", and a dispatch of N > 0 tests cannot complete
+    /// normally having produced no verdict for any of them.
+    ///
+    /// Both are cheap to detect and ruinous to believe: `missing_test_ids` is a
+    /// prune instruction the daemon obeys, and an errorless empty run also advances
+    /// the file-hash baseline as if the edit had been tested.
+    #[test]
+    fn a_probe_derived_run_reporting_stale_ids_or_no_results_is_a_contradiction() {
+        let dispatched = ids(&[("a.py", 3), ("b.py", 3)]);
+
+        let mut all_stale = probe(None, None);
+        all_stale.missing_test_ids = dispatched.clone();
+        assert!(
+            probe_run_contradicts_the_probe(&all_stale, &dispatched),
+            "IDs collected moments ago cannot have been confirmed gone"
+        );
+
+        let mut one_stale = probe(None, None);
+        one_stale.results = vec![result("a.py::test_0", true)];
+        one_stale.missing_test_ids = vec!["b.py::test_0".to_string()];
+        assert!(
+            probe_run_contradicts_the_probe(&one_stale, &dispatched),
+            "a single impossible stale ID is enough -- it is still a prune instruction, and a partial \
+             version of the same wrong answer"
+        );
+
+        let empty = probe(None, None);
+        assert!(
+            probe_run_contradicts_the_probe(&empty, &dispatched),
+            "six tests dispatched, no error, and no verdict for any of them is not a real run"
+        );
+    }
+
+    /// It must not fire on any answer a real run can legitimately give, or a pooled
+    /// fallback would re-run the whole suite sequentially every time and silently
+    /// erase its own speedup.
+    #[test]
+    fn an_ordinary_probe_derived_run_is_not_a_contradiction() {
+        let dispatched = ids(&[("a.py", 3), ("b.py", 3)]);
+
+        let mut ordinary = probe(None, None);
+        ordinary.results = dispatched.iter().map(|id| result(id, true)).collect();
+        assert!(!probe_run_contradicts_the_probe(&ordinary, &dispatched));
+
+        let mut with_failures = probe(None, None);
+        with_failures.results = dispatched
+            .iter()
+            .enumerate()
+            .map(|(i, id)| result(id, i % 2 == 0))
+            .collect();
+        assert!(
+            !probe_run_contradicts_the_probe(&with_failures, &dispatched),
+            "failing tests are a normal outcome, not a contradiction"
+        );
+
+        // A genuine pytest-level error with no results: the run says plainly that it
+        // could not complete, which is honest rather than contradictory, and the
+        // daemon's existing error path already declines to record anything.
+        let mut errored = probe(None, Some("pytest exited with code 4"));
+        errored.results = vec![];
+        assert!(!probe_run_contradicts_the_probe(&errored, &dispatched));
+
+        // Nothing was dispatched, so there is nothing to contradict.
+        assert!(!probe_run_contradicts_the_probe(&probe(None, None), &[]));
     }
 
     #[test]

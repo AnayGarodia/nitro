@@ -557,6 +557,7 @@ class _WholeSuiteCollectPlugin:
 
     def __init__(self):
         self.item_ids = []
+        self.rootpath = None
         self.collection_error = False
         self.session_started = False
         self.collection_finished = False
@@ -571,6 +572,11 @@ class _WholeSuiteCollectPlugin:
     def pytest_collection_finish(self, session):
         self.collection_finished = True
         self.item_ids = [item.nodeid for item in session.items]
+        # Captured because a node ID is only meaningful RELATIVE TO ROOTDIR, and
+        # the caller is going to hand these IDs back to pytest as command-line
+        # targets resolved from the WORKING DIRECTORY. Those are the same string
+        # only when rootdir is the working directory. See `_collect_tests`.
+        self.rootpath = str(getattr(session.config, "rootpath", "") or "")
 
 
 def _collect_response(test_ids, error):
@@ -613,6 +619,13 @@ def _collect_tests():
     `_purge_project_modules` first). It is also the reason this pass is much cheaper
     than the run it plans.
 
+    That re-import has a consequence worth stating: collection IS importing, so on
+    whichever worker answers the probe, every test module's IMPORT-TIME side effects
+    execute twice for one fallback -- once here, once in the run. Test bodies do not
+    (pinned by `test_collect_only_does_not_execute_anything`), and module-level side
+    effects are already a thing pytest users are warned about, but a module that
+    e.g. appends to a file on import will do it one extra time on that one worker.
+
     Every failure mode returns an `error` rather than raising, and every path
     returns a response, so `main` always writes exactly one line per command. A
     missing line would leave the daemon blocked on a read until its own timeout
@@ -640,6 +653,60 @@ def _collect_tests():
         # aborts before collection completes, so `session.items` describes nothing.
         return _collect_response(
             [], "pytest did not reach and complete a collection phase"
+        )
+    # THE ADDRESSABILITY PRECONDITION. A node ID is relative to pytest's ROOTDIR,
+    # and the caller is going to hand these IDs straight back to pytest as
+    # command-line targets, resolved from the WORKING DIRECTORY. Those two are the
+    # same string only when rootdir IS the working directory.
+    #
+    # pytest resolves rootdir by walking the working directory's ANCESTORS for an
+    # inifile anchor, so an anchor in any parent directory pulls rootdir above cwd
+    # -- the ordinary shape of a monorepo sub-package, or any repo whose packaging
+    # config sits at the root while nitro is run inside a package. The IDs then come
+    # back prefixed (`sub/test_x.py::test_a`) and none of them resolve from cwd.
+    # Measured on pytest 9.0.3 (see `ROOTDIR_ANCHORS` in the worker's tests): a
+    # parent `pytest.ini`, `setup.py`, or `pyproject.toml` anchors it even with no
+    # pytest config in it at all, and a `tox.ini`/`setup.cfg` anchors it only when
+    # it carries a `[pytest]`/`[tool:pytest]` section. This check does not depend on
+    # that list being complete -- it asks pytest where rootdir actually landed.
+    #
+    # Left unchecked that is not a slow run, it is a silent catastrophe, and the
+    # whole chain was reproduced end to end: pytest cannot find any target and exits
+    # 4; `_run_tests`' stale-ID self-heal then asks `_check_single_id` about each
+    # one; that helper sees `os.path.exists("sub/test_x.py")` is False from cwd and
+    # -- correctly, by its own rules -- confirms every ID GONE; the worker answers
+    # `error: None, results: [], missing_test_ids: <the entire suite>`; and the
+    # daemon prunes the whole graph, advances the file-hash baseline as though the
+    # edit had been tested, and reports a clean run with zero failures. The graph is
+    # then empty, so every later run falls back, probes, and does it again. The
+    # sequential fallback this feature replaces was IMMUNE, because it named no IDs
+    # at all -- so the one path that must never be lost is exactly the one that
+    # would have been lost.
+    #
+    # Two independent checks, because they fail for different reasons and either
+    # alone would be a single point of failure. Both err only toward `Sequential`,
+    # which costs speed and nothing else.
+    cwd = os.path.realpath(os.getcwd())
+    if plugin.rootpath and os.path.realpath(plugin.rootpath) != cwd:
+        # The exact structural condition. rootdir is always cwd or an ancestor of
+        # it, so "not equal" means "an ancestor", which means "prefixed IDs".
+        return _collect_response(
+            [],
+            "pytest's rootdir is not the working directory "
+            f"({plugin.rootpath!r} vs {os.getcwd()!r}), so collected node IDs are "
+            "rootdir-relative and cannot be used as targets from here",
+        )
+    unaddressable = next(
+        (i for i in plugin.item_ids if not os.path.exists(i.split("::")[0])), None
+    )
+    if unaddressable is not None:
+        # Belt and braces: whatever else could ever make an ID unusable as a target
+        # -- a plugin rewriting node IDs, a future pytest changing how they are
+        # composed -- shows up here without needing to have been predicted.
+        return _collect_response(
+            [],
+            f"collected node ID {unaddressable!r} does not resolve to a file in the "
+            "working directory, so this collection cannot be used as a target list",
         )
     # 0 = collected something, 5 = NO_TESTS_COLLECTED, which is a legitimate empty
     # answer for a project with no tests, not a failure. Anything else (2/3/4) means

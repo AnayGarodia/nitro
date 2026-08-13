@@ -5,6 +5,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 
 _THIS_CHECKOUT_PYTHON = str(Path(__file__).resolve().parents[1])
 
@@ -1810,3 +1812,136 @@ def test_a_normal_run_carries_no_collected_test_ids_field(tmp_path: Path):
         f"an ordinary run must not look like a collection probe: {response}"
     )
     assert len(response["results"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Addressability: a collected node ID is only usable as a target if it resolves
+# from the worker's working directory.
+#
+# Node IDs are relative to pytest's ROOTDIR, and rootdir is resolved by walking
+# the working directory's ANCESTORS for an inifile anchor. So in a monorepo
+# sub-package -- or any repo whose packaging config lives at the root while nitro
+# runs inside a package -- the IDs come back prefixed and none of them resolve.
+# Dispatching them makes pytest exit 4, which sends the stale-ID self-heal down
+# the whole list and gets every single test "confirmed gone", which prunes the
+# graph and reports a clean run with zero tests. The probe must refuse first.
+# ---------------------------------------------------------------------------
+
+
+# Every file that was verified, empirically, to pull pytest's rootdir above the
+# working directory and so make node IDs come back prefixed. Note the two that need
+# their pytest section to do it: a BARE `tox.ini` or `setup.cfg` (no `[pytest]` /
+# `[tool:pytest]`) is not an inifile and does NOT anchor -- measured, not assumed,
+# on pytest 9.0.3 -- whereas a bare `pyproject.toml` with no pytest config at all
+# does. Getting that backwards would leave two of these five cases silently
+# testing the ordinary layout instead of the broken one.
+ROOTDIR_ANCHORS = {
+    "pyproject.toml": '[project]\nname = "outer"\nversion = "0.1"\n',
+    "setup.py": "from setuptools import setup\n\nsetup(name='outer')\n",
+    "pytest.ini": "[pytest]\n",
+    "tox.ini": "[pytest]\n",
+    "setup.cfg": "[tool:pytest]\n",
+}
+
+
+def _monorepo_subpackage(tmp_path: Path, anchor: str) -> Path:
+    """A project directory with a rootdir anchor one level ABOVE it -- the layout
+    that makes pytest report node IDs prefixed with the subdirectory name."""
+    (tmp_path / anchor).write_text(ROOTDIR_ANCHORS[anchor])
+    project = tmp_path / "sub"
+    project.mkdir()
+    (project / "test_x.py").write_text(
+        textwrap.dedent(
+            """
+            def test_a():
+                assert True
+
+            def test_b():
+                assert False
+            """
+        )
+    )
+    return project
+
+
+@pytest.mark.parametrize("anchor", sorted(ROOTDIR_ANCHORS))
+def test_collect_only_refuses_a_collection_whose_ids_are_not_addressable_from_cwd(
+    tmp_path: Path, anchor: str
+):
+    """THE regression test for the worst defect this feature could have shipped.
+
+    With a rootdir anchor in a parent directory, `session.items` reports
+    `sub/test_x.py::test_a` while the worker's cwd is `sub/`. Handing that back to
+    pytest as a target finds nothing. The probe must therefore report the whole
+    collection untrustworthy, so the caller runs the suite sequentially -- which,
+    naming no targets, is unaffected by any of this and runs everything correctly.
+
+    Parametrized over every anchor file that was verified to pull rootdir above cwd,
+    because the trigger is the LAYOUT, not any one packaging tool.
+    """
+    project = _monorepo_subpackage(tmp_path, anchor)
+
+    collected = _collect(project)
+
+    assert collected["error"] is not None, (
+        f"with a {anchor} above the project directory, node IDs are rootdir-relative and unusable as "
+        f"targets -- the probe must say so rather than hand them over: {collected}"
+    )
+    assert collected["collected_test_ids"] == []
+
+    # And the sequential fallback -- what the caller does with that error -- really
+    # is unaffected: it names no targets, so rootdir never enters into it.
+    executed = _run_worker(project, {"cmd": "run_tests", "test_ids": None}, timeout=60)
+    assert len(executed["results"]) == 2, (
+        f"the sequential fallback must still run the whole suite in this layout: {executed}"
+    )
+    assert executed["missing_test_ids"] == []
+
+
+def test_the_unfixed_dispatch_really_would_have_confirmed_every_test_deleted(tmp_path: Path):
+    """Pins the CONSEQUENCE that makes the check above load-bearing rather than
+    merely tidy, so nobody later relaxes it as over-cautious.
+
+    This dispatches the rootdir-relative IDs directly, exactly as a pooled fallback
+    would have. The worker does not crash and does not report an error: it reports
+    every test in the project as confirmed missing, with no results. That response
+    is a PRUNE instruction -- the daemon deletes those tests from the graph and
+    advances the file-hash baseline -- and it looks like a clean run.
+    """
+    project = _monorepo_subpackage(tmp_path, "pyproject.toml")
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": ["sub/test_x.py::test_a", "sub/test_x.py::test_b"]},
+        timeout=60,
+    )
+
+    assert response["results"] == []
+    assert response["error"] is None
+    assert sorted(response["missing_test_ids"]) == [
+        "sub/test_x.py::test_a",
+        "sub/test_x.py::test_b",
+    ], (
+        "this is the silent catastrophe the probe's addressability check exists to prevent: an "
+        f"errorless response that declares the entire suite deleted: {response}"
+    )
+
+
+def test_collect_only_still_trusts_an_ordinary_project_whose_rootdir_is_its_own_directory(
+    tmp_path: Path,
+):
+    """The other half of the check: it must not fire on the ordinary layout.
+
+    A project with its OWN `pyproject.toml` has rootdir == cwd, IDs are
+    cwd-relative, and the probe must keep working -- otherwise the addressability
+    check would have quietly disabled pooled fallbacks everywhere.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "inner"\nversion = "0.1"\n')
+    (project / "test_x.py").write_text("def test_a():\n    assert True\n")
+
+    collected = _collect(project)
+
+    assert collected["error"] is None, collected
+    assert collected["collected_test_ids"] == ["test_x.py::test_a"]

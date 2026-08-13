@@ -1314,6 +1314,18 @@ mod tests {
     /// every test in the project (they all cover `shared.py`), which is exactly
     /// the shape a pool is meant to handle.
     fn write_wide_fixture_project(dir: &std::path::Path, files: usize, per_file: usize) {
+        write_wide_fixture_project_without_git(dir, files, per_file);
+        git_init_and_commit(dir);
+    }
+
+    /// The same fixture, but leaving the git repository to the caller -- for tests
+    /// that need the repo (and any packaging anchor) to live in a PARENT directory
+    /// rather than in the project directory itself.
+    fn write_wide_fixture_project_without_git(
+        dir: &std::path::Path,
+        files: usize,
+        per_file: usize,
+    ) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("shared.py"), "def step(n):\n    return n + 1\n").unwrap();
         for file in 0..files {
@@ -1332,7 +1344,6 @@ mod tests {
             }
             fs::write(dir.join(format!("test_mod{file}.py")), src).unwrap();
         }
-        git_init_and_commit(dir);
     }
 
     fn git_init_and_commit(dir: &std::path::Path) {
@@ -1853,6 +1864,233 @@ mod tests {
         );
     }
 
+    /// THE REGRESSION TEST for the worst defect this feature could have shipped.
+    ///
+    /// pytest node IDs are relative to ROOTDIR, and rootdir is found by walking the
+    /// working directory's ANCESTORS for an inifile anchor. Put a `pyproject.toml`
+    /// one level above the project -- an ordinary monorepo sub-package, and
+    /// `nitro run` uses `PathBuf::from(".")`, so this is wherever a user happens to
+    /// stand -- and the probe's IDs come back as `sub/test_mod0.py::test_m0_0`
+    /// while the worker's cwd is `sub/`.
+    ///
+    /// Dispatching those as targets found nothing, pytest exited 4, and the
+    /// stale-ID self-heal then confirmed every single test in the project GONE,
+    /// because `os.path.exists("sub/test_mod0.py")` is false from `sub/`. The
+    /// daemon obeyed: it pruned the entire graph, advanced the file-hash baseline
+    /// as though the edit had been tested, and returned a clean
+    /// `selected: 0, passed: 0, failed: 0` -- hiding all 18 real failures. With the
+    /// graph then empty, every later run fell back, probed, and did it again.
+    /// Permanently, silently, and looking healthy the whole time.
+    ///
+    /// The sequential fallback this feature replaces was IMMUNE to all of that,
+    /// because it names no IDs, so nothing can fail to resolve. That is what makes
+    /// this the one place the bug was intolerable rather than merely bad: the
+    /// fallback is the mechanism the system recovers THROUGH.
+    ///
+    /// The assertion is deliberately about RESULTS, not about which path was taken:
+    /// the pooled arm must report exactly what the sequential arm reports. Whether a
+    /// future fix achieves that by declining to partition or by making the IDs
+    /// addressable is not this test's business -- being complete is.
+    #[tokio::test]
+    async fn a_fallback_is_still_complete_when_pytests_rootdir_is_above_the_project_directory() {
+        let files = 6;
+        let per_file = 6;
+        let expected_total = files * per_file;
+
+        let root = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-rootdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let timeout = std::time::Duration::from_secs(120);
+        let mut summaries = Vec::new();
+        for (arm, config) in [
+            ("pooled", forced_pool_config()),
+            ("single", PoolConfig::single()),
+        ] {
+            // The monorepo shape: the packaging anchor and the git repo live at the
+            // top, the project nitro is pointed at is a sub-package below it.
+            let outer = root.join(arm);
+            let project = outer.join("sub");
+            fs::create_dir_all(&project).unwrap();
+            write_wide_fixture_project_without_git(&project, files, per_file);
+            fs::write(
+                outer.join("pyproject.toml"),
+                "[project]\nname = \"outer\"\nversion = \"0.1\"\n",
+            )
+            .unwrap();
+            git_init_and_commit(&outer);
+
+            let project_path = project.to_string_lossy().to_string();
+            let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+            match handle_run_with_config(&project_path, None, state.clone(), timeout, config).await
+            {
+                ClientResponse::RunResult(r) => {
+                    assert!(
+                        r.fallback_reason.is_some(),
+                        "{arm}: the first run must fall back: {r:?}"
+                    );
+                    assert_eq!(
+                        r.selected, expected_total,
+                        "{arm}: a fallback must run every test in the project. Zero here is the silent \
+                         catastrophe this test exists for: the whole suite reported deleted, the graph \
+                         pruned, the hash baseline advanced, and a clean result returned: {r:?}"
+                    );
+                    summaries.push(r);
+                }
+                ClientResponse::Error { message: e } => {
+                    panic!("{arm}: expected a RunResult, got error: {e}")
+                }
+            }
+        }
+
+        let pooled = &summaries[0];
+        let single = &summaries[1];
+        assert_eq!(
+            pooled.failed,
+            expected_total / 2,
+            "the pooled arm must surface all {} real failures, not hide them behind an empty run: {pooled:?}",
+            expected_total / 2
+        );
+        assert_eq!(
+            comparable(pooled),
+            comparable(single),
+            "in a rootdir-above-cwd project a pooled fallback must report exactly what the sequential \
+             fallback reports. pooled={pooled:?} single={single:?}"
+        );
+        assert_eq!(
+            persisted_coverage(&root.join("pooled").join("sub")).len(),
+            expected_total,
+            "and every test must still have coverage persisted -- an emptied graph is how this defect \
+             perpetuated itself across runs"
+        );
+    }
+
+    /// The other half of the rootdir fix: it must not fire on the ordinary layout.
+    ///
+    /// A project with its OWN `pyproject.toml` has rootdir == cwd and perfectly
+    /// addressable IDs. If the addressability check were too blunt it would route
+    /// every such project to the sequential path, silently disabling this whole
+    /// feature everywhere while every other test still passed. `pool.size() > 1` is
+    /// what pins that it did not.
+    #[tokio::test]
+    async fn a_project_holding_its_own_pyproject_toml_still_pools_its_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-own-rootdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_wide_fixture_project_without_git(&dir, 6, 6);
+        fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"inner\"\nversion = \"0.1\"\n",
+        )
+        .unwrap();
+        git_init_and_commit(&dir);
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        match handle_run_with_config(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(120),
+            forced_pool_config(),
+        )
+        .await
+        {
+            ClientResponse::RunResult(r) => assert_eq!(r.selected, 36, "{r:?}"),
+            ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
+        }
+
+        let locked = state.lock().await;
+        let (pool, _) = locked.get(&PathBuf::from(&project_path)).unwrap();
+        assert!(
+            pool.size() > 1,
+            "a project whose rootdir IS its own directory must still get a pooled fallback -- an \
+             addressability check that rejects this would disable the feature everywhere while looking \
+             fine; got {} worker(s)",
+            pool.size()
+        );
+    }
+
+    /// The second, independent layer, exercised end to end rather than only as a
+    /// pure function: when a partitioned fallback comes back CONTRADICTING the
+    /// collection that planned it, the pool must throw that answer away and run the
+    /// suite sequentially instead of letting it prune the graph.
+    ///
+    /// Provoked with a `conftest.py` that rewrites every collected item's node ID to
+    /// a name that does not exist, while leaving the FILE part real. That slips past
+    /// the addressability check on purpose -- the file resolves fine -- so what is
+    /// being tested here is genuinely the second layer and not the first. The probe
+    /// then reports IDs that pytest cannot resolve when they come back as targets,
+    /// which is exactly the signature of the rootdir defect: exit 4, every ID
+    /// "confirmed stale", zero results, no error.
+    ///
+    /// Without the cross-check this run reports `selected: 0` and empties the graph.
+    /// With it, the contradiction is refused and the sequential fallback produces
+    /// the real answer.
+    #[tokio::test]
+    async fn a_fallback_whose_run_contradicts_its_own_probe_is_discarded_and_re_run_sequentially() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-server-fallback-contradiction-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_wide_fixture_project_without_git(&dir, 6, 6);
+        // Real file part, unresolvable name part, and still one distinct ID per test
+        // (a suffix, not a replacement -- collapsing them onto one name per file
+        // would make the coverage assertion below measure the fixture rather than
+        // the fix). `_nodeid` is what `item.nodeid` reads, so the probe reports
+        // these and the dispatch cannot match any of them.
+        fs::write(
+            dir.join("conftest.py"),
+            "def pytest_collection_modifyitems(items):\n\
+             \x20   for item in items:\n\
+             \x20       item._nodeid = item.nodeid + '_does_not_exist'\n",
+        )
+        .unwrap();
+        git_init_and_commit(&dir);
+
+        let project_path = dir.to_string_lossy().to_string();
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        let summary = match handle_run_with_config(
+            &project_path,
+            None,
+            state.clone(),
+            std::time::Duration::from_secs(180),
+            forced_pool_config(),
+        )
+        .await
+        {
+            ClientResponse::RunResult(r) => r,
+            ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
+        };
+
+        assert_eq!(
+            summary.selected, 36,
+            "the contradictory partitioned result must be discarded and the suite re-run sequentially, \
+             which runs everything: {summary:?}"
+        );
+        assert_eq!(
+            summary.failed, 18,
+            "and the real failures must surface rather than being erased with the discarded result: \
+             {summary:?}"
+        );
+        assert_eq!(
+            persisted_coverage(&dir).len(),
+            36,
+            "the graph must be intact -- believing the contradiction would have pruned every test out \
+             of it"
+        );
+    }
+
     /// The explicit fallback proof required alongside the equivalence test: a
     /// selection too small to be worth splitting must not spawn a pool at all,
     /// even under the production config on a many-core machine. Asserted on the
@@ -2319,6 +2557,11 @@ mod tests {
     /// Widths above the machine's core count are included deliberately: the answer
     /// that matters is whether the curve keeps improving or flattens, and it can
     /// only flatten against something.
+    ///
+    /// Note this builds `PoolConfig` literals, so widths above `MAX_POOL_WORKERS`
+    /// are reachable HERE and nowhere else -- production goes through
+    /// `PoolConfig::from_env`, which clamps. That is what makes measuring past the
+    /// cap possible; it is not a way around it.
     #[tokio::test]
     #[ignore = "timing benchmark: burns real CPU, run explicitly with --ignored --nocapture"]
     async fn fallback_wall_clock_against_pool_width() {
