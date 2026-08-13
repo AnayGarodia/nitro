@@ -832,3 +832,30 @@ fn a_file_measured_with_nothing_import_executed_is_distinct_from_a_file_never_me
          toward running its tests, not toward assuming it is import-clean"
     );
 }
+
+/// The F2 fix makes `Some(vec![])` ("measured, nothing import-executed") and
+/// absence ("never measured") resolve to opposite outcomes. That distinction
+/// is only real if it survives a daemon restart: `graph.json` round-trips the
+/// whole struct through `to_json`/`from_json` with no special-casing for an
+/// empty-but-present map entry, but serde's default `HashMap` serialization
+/// has no reason to drop one either -- pin it directly rather than trust that.
+#[test]
+fn a_measured_empty_import_region_record_survives_a_json_round_trip() {
+    let source = "def read():\n    return 1\n";
+    let blocks = pyblocks::analyze(source.as_bytes()).unwrap();
+
+    let mut graph = DependencyGraph::new();
+    graph.record_coverage(TEST, &[FILE.to_string()]);
+    graph.record_covered_regions(TEST, FILE, blocks.dependency_for(&[2]));
+    graph.record_import_regions(FILE, blocks.import_regions(&[]));
+
+    let reloaded = DependencyGraph::from_json(&graph.to_json())
+        .expect("a graph with a measured-empty import-region entry must still deserialize");
+
+    assert!(
+        selected_after(&reloaded, source).is_empty(),
+        "a measured-empty import-region record must still read as import-intact \
+         after a save/load round trip, not silently degrade to \"never measured\" \
+         and force every test back to selection on every restart"
+    );
+}

@@ -148,14 +148,17 @@ pub struct DependencyGraph {
     /// never account for it, and without this a change to such a function selected
     /// nothing at all.
     ///
-    /// Absent or empty means "this file has no import-executed definitions", which
-    /// is the ordinary case and is vacuously satisfied. That is safe only because
-    /// the per-test map is the gate that requires positive evidence: a test is
-    /// skipped only when its OWN recorded regions are present and non-empty, and
-    /// this map can only ever add more reasons to run it. The field rename above
-    /// (from `file_test_blocks`) is what stops a `graph.json` written before this
-    /// existed from pairing stale per-test regions with a missing import map --
-    /// such a graph now loads with no region data at all and over-selects once.
+    /// EMPTY (but present) means "this file was measured and has no
+    /// import-executed definitions" -- the ordinary case, and vacuously
+    /// satisfied. ABSENT means "this file has never been measured at all",
+    /// which is NOT the same claim and is NOT satisfied: it resolves toward
+    /// running every test that covers the file, same as any other unmeasured
+    /// dependency (see `record_import_regions`'s doc for why `None` must
+    /// never overwrite a present entry with absence). The field rename above
+    /// (from `file_test_blocks`) is what stops a `graph.json` written before
+    /// this existed from pairing stale per-test regions with a missing
+    /// import map -- such a graph now loads with no region data at all and
+    /// over-selects once.
     #[serde(default)]
     file_import_regions: HashMap<String, Vec<String>>,
 }
