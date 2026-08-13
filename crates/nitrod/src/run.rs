@@ -461,6 +461,25 @@ pub fn apply_run_result(
     // file outside the scanned tree, a non-Python or unparseable file, a line
     // number that lands outside every block.
     let block_layout = scan.map(|s| &s.blocks);
+
+    // Import-time regions first, and for every file the worker measured -- not just
+    // files some test covers. Recorded per FILE, because import-time code runs
+    // before any test's context is open and so belongs to every test covering that
+    // file equally.
+    //
+    // A file the worker reported nothing for gets its record erased rather than
+    // left alone, so a file that stops executing anything at import cannot keep a
+    // stale claim that it does.
+    if let Some(layout) = block_layout {
+        for file in layout.keys() {
+            let regions = worker_response
+                .import_coverage
+                .get(file)
+                .and_then(|lines| layout.get(file).and_then(|b| b.import_regions(lines)));
+            graph.record_import_regions(file, regions);
+        }
+    }
+
     for result in &worker_response.results {
         if let Some(covered) = worker_response.coverage.get(&result.id) {
             let files: Vec<String> = covered.keys().cloned().collect();

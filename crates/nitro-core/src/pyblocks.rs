@@ -156,6 +156,45 @@ impl FileBlocks {
         Some(deps)
     }
 
+    /// The regions of this file that ran at IMPORT time, given the lines coverage
+    /// recorded with no test context open. Every test covering the file depends on
+    /// these, exactly as it depends on the preamble.
+    ///
+    /// Module-level and class-level statements are already in the preamble, so what
+    /// this adds is DEFINITION blocks whose bodies ran during import -- a function
+    /// called by a module-level statement (`X = helper()`), by a class body
+    /// (`TIMEOUT = make_default()`), or by a decorator applied at import. Such a
+    /// function's body is import-time code that no test executes inside its own
+    /// context, so without this nothing depends on it at all.
+    ///
+    /// A block's own HEADER line is deliberately excluded from the signal. Every
+    /// `def` statement in a file executes at import -- that is what defines the
+    /// function -- so counting a header would mark every function in every file as
+    /// import-executed and collapse selection back to whole-file granularity. Only
+    /// a line strictly INSIDE the block means its body actually ran.
+    ///
+    /// The exception is a single-line definition (`def f(): return 1`), where the
+    /// header and the body are the same line and the two cases cannot be told
+    /// apart. Those resolve to "import-executed", which over-selects and is the
+    /// safe direction.
+    pub fn import_regions(&self, import_lines: &[u32]) -> Option<Vec<String>> {
+        let mut regions: HashSet<String> = HashSet::new();
+        for line in import_lines {
+            let block = self.block_containing(*line)?;
+            if !block.is_definition {
+                continue; // already carried by the preamble
+            }
+            let is_body_line = *line > block.start_line;
+            let is_one_liner = block.start_line == block.end_line;
+            if is_body_line || is_one_liner {
+                regions.insert(block.hash.clone());
+            }
+        }
+        let mut regions: Vec<String> = regions.into_iter().collect();
+        regions.sort();
+        Some(regions)
+    }
+
     /// Binary search, not a scan. A full run on a real repo resolves every covered
     /// line of every test -- hundreds of thousands of lookups against files with
     /// hundreds of blocks -- and a linear scan there is measurable.

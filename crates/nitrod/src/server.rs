@@ -2403,7 +2403,8 @@ mod tests {
                 "import json\nimport sys\n\nsys.stdin.readline()\n\
                  print(json.dumps({{\"results\": [{{\"id\": {test_id:?}, \"passed\": False, \
                  \"duration_ms\": 1, \"failure_detail\": \"boom\", \"executed\": True}}], \
-                 \"coverage\": {{}}, \"error\": \"pytest exited with 2\"}}))\nsys.stdout.flush()\n"
+                 \"coverage\": {{}}, \"import_coverage\": {{}}, \
+                 \"error\": \"pytest exited with 2\"}}))\nsys.stdout.flush()\n"
             ),
         );
 

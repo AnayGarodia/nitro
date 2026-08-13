@@ -137,7 +137,27 @@ pub struct DependencyGraph {
     /// existed still loads; it comes back empty, which is the pre-feature
     /// behavior, and refills as tests run.
     #[serde(default)]
-    file_test_blocks: HashMap<String, HashMap<String, Vec<String>>>,
+    file_test_regions: HashMap<String, HashMap<String, Vec<String>>>,
+    /// file path -> the regions of that file that ran at IMPORT time, as of the
+    /// last run that measured it. Every test covering the file depends on all of
+    /// them, so this is stored once per file rather than repeated per test.
+    ///
+    /// Import-time code -- a function called by a module-level assignment, by a
+    /// class body, or by a decorator -- belongs to no test by construction: it runs
+    /// before any test's coverage context is open. So per-test regions alone can
+    /// never account for it, and without this a change to such a function selected
+    /// nothing at all.
+    ///
+    /// Absent or empty means "this file has no import-executed definitions", which
+    /// is the ordinary case and is vacuously satisfied. That is safe only because
+    /// the per-test map is the gate that requires positive evidence: a test is
+    /// skipped only when its OWN recorded regions are present and non-empty, and
+    /// this map can only ever add more reasons to run it. The field rename above
+    /// (from `file_test_blocks`) is what stops a `graph.json` written before this
+    /// existed from pairing stale per-test regions with a missing import map --
+    /// such a graph now loads with no region data at all and over-selects once.
+    #[serde(default)]
+    file_import_regions: HashMap<String, Vec<String>>,
 }
 
 /// Fingerprint of a test's complete dependency set at a given moment: a BLAKE3
@@ -199,7 +219,7 @@ impl DependencyGraph {
     }
 
     /// Records which regions of `file` the test `test_id` depends on, replacing
-    /// whatever was recorded for that pair before (see the `file_test_blocks`
+    /// whatever was recorded for that pair before (see the `file_test_regions`
     /// field comment for why replacement, not accumulation).
     ///
     /// `None` -- the file has no usable block structure, or the test's line
@@ -218,18 +238,37 @@ impl DependencyGraph {
     ) {
         match regions {
             Some(regions) if !regions.is_empty() => {
-                self.file_test_blocks
+                self.file_test_regions
                     .entry(file.to_string())
                     .or_default()
                     .insert(test_id.to_string(), regions);
             }
             _ => {
-                if let Some(per_test) = self.file_test_blocks.get_mut(file) {
+                if let Some(per_test) = self.file_test_regions.get_mut(file) {
                     per_test.remove(test_id);
                     if per_test.is_empty() {
-                        self.file_test_blocks.remove(file);
+                        self.file_test_regions.remove(file);
                     }
                 }
+            }
+        }
+    }
+
+    /// Records which regions of `file` ran at import time, replacing whatever was
+    /// recorded for it before. Applies to every test covering the file.
+    ///
+    /// `None` -- the file has no usable block structure, or its import lines could
+    /// not be resolved against it -- ERASES any previous entry, for the same reason
+    /// `record_covered_regions` does: a stale record describing content nitro can no
+    /// longer verify is exactly what could declare a test unaffected by a change it
+    /// really does see.
+    pub fn record_import_regions(&mut self, file: &str, regions: Option<Vec<String>>) {
+        match regions {
+            Some(regions) if !regions.is_empty() => {
+                self.file_import_regions.insert(file.to_string(), regions);
+            }
+            _ => {
+                self.file_import_regions.remove(file);
             }
         }
     }
@@ -432,14 +471,24 @@ impl DependencyGraph {
                 continue;
             };
             let present = available.and_then(|a| a.get(file));
-            let recorded = self.file_test_blocks.get(file);
+            let recorded = self.file_test_regions.get(file);
+            // Import-time regions apply to EVERY test covering this file, so they
+            // are checked once here rather than per test. If any of them is gone,
+            // no test covering the file can be skipped: import-time code runs for
+            // all of them.
+            let import_intact = match (present, self.file_import_regions.get(file)) {
+                (Some(present), Some(regions)) => regions.iter().all(|r| present.contains(r)),
+                (_, None) => true, // nothing import-executed to worry about
+                (None, Some(_)) => false,
+            };
             for test in tests {
-                let unaffected = match (present, recorded.and_then(|r| r.get(test))) {
-                    (Some(present), Some(regions)) => {
-                        !regions.is_empty() && regions.iter().all(|r| present.contains(r))
-                    }
-                    _ => false,
-                };
+                let unaffected = import_intact
+                    && match (present, recorded.and_then(|r| r.get(test))) {
+                        (Some(present), Some(regions)) => {
+                            !regions.is_empty() && regions.iter().all(|r| present.contains(r))
+                        }
+                        _ => false,
+                    };
                 if !unaffected {
                     selected.insert(test.clone());
                 }
@@ -482,7 +531,7 @@ impl DependencyGraph {
         // regions would leave `graph.json` growing forever with entries for a
         // test the graph has otherwise forgotten, and would hand a resurrected ID
         // (same name, new body) a dependency record describing the OLD body.
-        self.file_test_blocks.retain(|_, per_test| {
+        self.file_test_regions.retain(|_, per_test| {
             per_test.remove(test_id);
             !per_test.is_empty()
         });

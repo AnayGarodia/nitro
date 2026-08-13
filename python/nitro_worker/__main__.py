@@ -81,6 +81,9 @@ class _CoverageCollectorPlugin:
     def __init__(self):
         self.results = []
         self.coverage_by_test = {}
+        # file -> lines executed with NO test context open, i.e. during collection
+        # and import. See `pytest_sessionstart` and `finalize`.
+        self.import_coverage = {}
         self._current_reports = []
         self._cov = None
         self._cov_running = False
@@ -89,6 +92,32 @@ class _CoverageCollectorPlugin:
         # precise error rather than as the generic "collection likely failed" text
         # that pytest's INTERNAL_ERROR exit code would otherwise map to.
         self.core_error = None
+
+    def pytest_sessionstart(self, session):
+        """Start tracing BEFORE collection, so import-time code is measured.
+
+        Collection is when pytest imports the test modules, which is when the
+        project's own modules are imported, which is when every module-level and
+        class-level statement runs -- including any function those statements
+        CALL. That code executes inside no test's coverage context, so if tracing
+        only started at `pytest_runtestloop` (where it used to) it was never
+        recorded at all, and nothing in the graph depended on it. Changing a
+        function called by a module-level assignment then selected no tests while
+        real pytest failed.
+
+        Starting here rather than in `__init__` keeps the nesting requirement in
+        `pytest_runtestloop`'s docstring intact. coverage.py keeps one global stack
+        of collectors and `stop()` asserts the instance being stopped is on top, so
+        nitro's has to be strictly inside any other. `pytest_sessionstart` runs
+        after every `pytest_configure`, which is where pytest-cov starts its own,
+        so nitro's still opens later and closes earlier. Verified against the real
+        pytest-cov coexistence test.
+
+        Not a hookwrapper and not `trylast`: this only needs to happen before
+        collection, and a plain hook that starts an idempotent, already-guarded
+        tracer has no ordering requirement of its own.
+        """
+        self._ensure_coverage_started()
 
     @pytest.hookimpl(hookwrapper=True, trylast=True)
     def pytest_runtestloop(self, session):
@@ -345,6 +374,18 @@ class _CoverageCollectorPlugin:
         # filtered by the query context (it lists every file present in the data),
         # so it returns the same set on every iteration.
         measured_files = data.measured_files()
+
+        # Lines executed with NO test context open. coverage.py records those under
+        # the empty context, which is what everything traced before the first
+        # `switch_context()` call lands in -- i.e. all of collection and import.
+        # Queried with the same exact-match `set_query_context` the per-test loop
+        # uses, so this is genuinely "no context" and not a catch-all.
+        data.set_query_context("")
+        for measured_file in measured_files:
+            lines = data.lines(measured_file)
+            if lines:
+                self.import_coverage[_relativize(measured_file)] = sorted(lines)
+
         for result in self.results:
             nodeid = result["id"]
             # Singular `set_query_context`, which matches a context name EXACTLY.
@@ -703,7 +744,7 @@ def _run_tests(test_ids):
     # tests, it will send exactly Some(vec![]) for that case, so this has to be
     # handled correctly, not just for None/non-empty.
     if test_ids is not None and len(test_ids) == 0:
-        return {"results": [], "coverage": {}, "error": None, "missing_test_ids": []}
+        return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": []}
 
     _purge_project_modules()
     # This worker is a long-lived subprocess that the daemon talks to over stdin/stdout,
@@ -722,7 +763,7 @@ def _run_tests(test_ids):
     # to re-collect every requested ID one at a time and then report a misleading
     # cause. The real reason is environmental and has nothing to do with the test IDs.
     if plugin.core_error is not None:
-        return {"results": [], "coverage": {}, "error": plugin.core_error, "missing_test_ids": []}
+        return {"results": [], "coverage": {}, "import_coverage": {}, "error": plugin.core_error, "missing_test_ids": []}
 
     # pytest.main()'s return value is an ExitCode/int the caller normally ignores --
     # but silently ignoring it here would be exactly the bug this exists to prevent.
@@ -791,7 +832,7 @@ def _run_tests(test_ids):
                 # every requested ID was stale -- nothing left to run, and
                 # that's not an error condition (mirrors the explicit
                 # `Some([])` "run nothing" case above).
-                return {"results": [], "coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
+                return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
 
             _purge_project_modules()
             retry_args = ["-p", "no:terminalreporter"] + valid_ids
@@ -815,6 +856,7 @@ def _run_tests(test_ids):
             return {
                 "results": retry_plugin.results,
                 "coverage": retry_plugin.coverage_by_test,
+                "import_coverage": retry_plugin.import_coverage,
                 "error": retry_error,
                 "missing_test_ids": sorted(stale_ids),
             }
@@ -830,6 +872,7 @@ def _run_tests(test_ids):
             return {
                 "results": plugin.results,
                 "coverage": plugin.coverage_by_test,
+                "import_coverage": plugin.import_coverage,
                 "error": (
                     f"pytest exited with code {int(exit_code)} without completing a normal "
                     "run -- collection likely failed (e.g. a SyntaxError in a file under "
@@ -849,7 +892,13 @@ def _run_tests(test_ids):
             "run -- collection likely failed (e.g. a SyntaxError in a file under "
             "test, or a requested test ID that no longer exists)"
         )
-    return {"results": plugin.results, "coverage": plugin.coverage_by_test, "error": error, "missing_test_ids": []}
+    return {
+        "results": plugin.results,
+        "coverage": plugin.coverage_by_test,
+        "import_coverage": plugin.import_coverage,
+        "error": error,
+        "missing_test_ids": [],
+    }
 
 
 def _clear_stale_bytecode_cache():

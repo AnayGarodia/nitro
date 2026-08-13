@@ -583,3 +583,161 @@ fn a_test_covering_one_method_is_not_selected_when_a_sibling_method_changes() {
         vec![TEST.to_string()]
     );
 }
+
+// --- import-time code that CALLS a function: the round-2 review finding (F1) ---
+//
+// The same root cause as the class-body bug, one level further out. The preamble
+// covers code that RUNS at import; it does not cover code that is CALLED from
+// there. A module-level `X = helper()`, a class-level `TIMEOUT = make_default()`,
+// and a decorator applied at import all execute a function's BODY during
+// collection -- before any test's coverage context is open -- so that body is
+// attributed to no test at all, and nothing in the graph depended on it.
+//
+// Reproduced by review against a real worker: changing `helper`'s `return 3` to
+// `return 4` gave "0 selected, 0 passed, 0 failed" while real pytest gave
+// `FAILED test_lib.py::test_read - assert 4 == 3`. The pre-region commit
+// (`b268d81`) caught it, so it was a regression, not a pre-existing gap.
+//
+// The fix records the lines coverage saw with NO test context open, and folds the
+// DEFINITION blocks whose bodies ran there into every covering test's dependency
+// set. A block's own header line is excluded from that signal on purpose: every
+// `def` statement executes at import, so counting headers would mark every
+// function in every file as import-executed and collapse selection back to
+// whole-file granularity.
+
+/// Builds a graph the way a real run does, including the per-file import-time
+/// regions. `import_lines` is what coverage reports under the empty context.
+fn graph_with_import(source: &str, covered_lines: &[u32], import_lines: &[u32]) -> DependencyGraph {
+    let blocks = pyblocks::analyze(source.as_bytes()).expect("fixture must be scannable");
+    let mut graph = DependencyGraph::new();
+    graph.record_coverage(TEST, &[FILE.to_string()]);
+    graph.record_covered_regions(TEST, FILE, blocks.dependency_for(covered_lines));
+    graph.record_import_regions(FILE, blocks.import_regions(import_lines));
+    graph
+}
+
+/// 1  def helper():
+/// 2      return 3
+/// 3
+/// 4
+/// 5  X = helper()
+/// 6
+/// 7
+/// 8  def read():
+/// 9      return X
+const MODULE_LEVEL_CALL: &str =
+    "def helper():\n    return 3\n\n\nX = helper()\n\n\ndef read():\n    return X\n";
+
+/// F1 CASE 1 -- a module-level statement calls a function. Line numbers are the
+/// real ones: verified against a live worker, `lib.py` comes back with import
+/// lines [1, 2, 5, 8] and test lines [9].
+#[test]
+fn changing_a_function_called_at_module_level_selects_the_test() {
+    let graph = graph_with_import(MODULE_LEVEL_CALL, &[9], &[1, 2, 5, 8]);
+    assert!(
+        selected_after(&graph, MODULE_LEVEL_CALL).is_empty(),
+        "sanity: an unchanged file selects nothing"
+    );
+
+    let edited = MODULE_LEVEL_CALL.replace("    return 3", "    return 4");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "helper's body runs at import and feeds X, which the test reads -- it MUST run"
+    );
+}
+
+/// The precision guard for the same fixture: a function that merely EXISTS at
+/// import (its `def` line runs, its body does not) must not become a dependency of
+/// every test in the file. Without excluding header lines from the import signal,
+/// every function everywhere would be import-executed.
+#[test]
+fn a_function_never_called_at_import_does_not_become_everyones_dependency() {
+    let source = "def unused():\n    return 0\n\n\ndef read():\n    return 1\n";
+    // Both `def` lines run at import; neither body does.
+    let graph = graph_with_import(source, &[6], &[1, 5]);
+
+    let edited = source.replace("    return 0", "    return 99");
+    assert!(
+        selected_after(&graph, &edited).is_empty(),
+        "a function whose body never ran at import must not be depended on by tests \
+         that do not call it: {:?}",
+        selected_after(&graph, &edited)
+    );
+}
+
+/// 1  class Config:
+/// 2      TIMEOUT = make_default()
+/// ...
+/// F1 CASE 2 -- a CLASS-level statement calls a function. The class body runs at
+/// import just like module level, so the called function's body does too.
+#[test]
+fn changing_a_function_called_from_a_class_body_selects_the_test() {
+    let source = "def make_default():\n    return 30\n\n\nclass Config:\n    TIMEOUT = make_default()\n\n\ndef timeout():\n    return Config.TIMEOUT\n";
+    // import lines: both `def` headers, make_default's body, the class header,
+    // the class-level assignment, and the last `def` header.
+    let graph = graph_with_import(source, &[10], &[1, 2, 5, 6, 9]);
+    assert!(selected_after(&graph, source).is_empty(), "sanity");
+
+    let edited = source.replace("    return 30", "    return 90");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a function called by a class body is import-time code"
+    );
+}
+
+/// F1 CASE 3 -- a decorator defined and applied in the same file. The decorator
+/// function's body runs at import, when the decoration is applied.
+#[test]
+fn changing_a_decorator_applied_at_import_selects_the_test() {
+    let source = "REGISTRY = []\n\n\ndef register(fn):\n    REGISTRY.append(fn.__name__)\n    return fn\n\n\n@register\ndef handler():\n    return 1\n\n\ndef names():\n    return REGISTRY\n";
+    // `register`'s body (lines 5-6) runs when `@register` is applied at line 9.
+    let graph = graph_with_import(source, &[15], &[1, 4, 5, 6, 9, 10, 14]);
+    assert!(selected_after(&graph, source).is_empty(), "sanity");
+
+    let edited = source.replace(
+        "    REGISTRY.append(fn.__name__)",
+        "    REGISTRY.append(\"renamed\")",
+    );
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a decorator applied at import is import-time code"
+    );
+}
+
+/// A single-line definition cannot distinguish "its header ran" from "its body
+/// ran" -- they are the same line -- so it resolves to import-executed. Over-
+/// selection, the safe direction, asserted so the choice is deliberate.
+#[test]
+fn a_one_line_definition_conservatively_counts_as_import_executed() {
+    let source = "def helper(): return 3\n\n\ndef read():\n    return 1\n";
+    let graph = graph_with_import(source, &[5], &[1, 4]);
+
+    let edited = source.replace("def helper(): return 3", "def helper(): return 4");
+    assert_eq!(
+        selected_after(&graph, &edited),
+        vec![TEST.to_string()],
+        "a one-liner's header and body are indistinguishable, so it must over-select"
+    );
+}
+
+/// Import regions apply to EVERY test covering the file, not just the one that
+/// happened to be recorded alongside them -- import-time code runs once, for all
+/// of them.
+#[test]
+fn import_regions_apply_to_every_test_covering_the_file() {
+    let blocks = pyblocks::analyze(MODULE_LEVEL_CALL.as_bytes()).unwrap();
+    let mut graph = DependencyGraph::new();
+    for test in [TEST, OTHER_TEST] {
+        graph.record_coverage(test, &[FILE.to_string()]);
+        graph.record_covered_regions(test, FILE, blocks.dependency_for(&[9]));
+    }
+    graph.record_import_regions(FILE, blocks.import_regions(&[1, 2, 5, 8]));
+
+    let edited = MODULE_LEVEL_CALL.replace("    return 3", "    return 4");
+    let mut selected = selected_after(&graph, &edited);
+    selected.sort();
+    assert_eq!(selected, vec![TEST.to_string(), OTHER_TEST.to_string()]);
+}

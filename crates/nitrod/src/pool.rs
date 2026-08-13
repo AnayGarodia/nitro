@@ -238,16 +238,33 @@ pub fn partition_test_ids(test_ids: &[String], workers: usize) -> Vec<Vec<String
 pub fn merge_responses(responses: Vec<WorkerResponse>) -> WorkerResponse {
     let mut results = Vec::new();
     let mut coverage = HashMap::new();
+    let mut import_coverage: nitro_core::protocol::CoveredLines = HashMap::new();
     let mut missing: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     for response in responses {
         results.extend(response.results);
         coverage.extend(response.coverage);
+        // UNIONED per file, not `extend`ed. Every partition runs its own pytest
+        // process, so every partition performs its own collection and reports its
+        // own import-time lines for the same files. `extend` would keep whichever
+        // partition happened to be last and silently drop the rest, so a function
+        // imported through a path only one partition exercised would stop being
+        // depended on -- under-selection introduced by the merge rather than by the
+        // measurement. The per-test map above has no such problem: its keys are
+        // test IDs, and a test belongs to exactly one partition.
+        for (file, lines) in response.import_coverage {
+            import_coverage.entry(file).or_default().extend(lines);
+        }
         missing.extend(response.missing_test_ids);
         if let Some(error) = response.error {
             errors.push(error);
         }
+    }
+
+    for lines in import_coverage.values_mut() {
+        lines.sort_unstable();
+        lines.dedup();
     }
 
     missing.sort();
@@ -261,6 +278,7 @@ pub fn merge_responses(responses: Vec<WorkerResponse>) -> WorkerResponse {
     WorkerResponse {
         results,
         coverage,
+        import_coverage,
         error,
         missing_test_ids: missing,
     }
@@ -617,6 +635,7 @@ mod tests {
                     ]),
                 ),
             ]),
+            import_coverage: HashMap::new(),
             error: None,
             missing_test_ids: vec![],
         };
@@ -629,6 +648,7 @@ mod tests {
                     ("shared.py".to_string(), vec![7u32]),
                 ]),
             )]),
+            import_coverage: HashMap::new(),
             error: None,
             missing_test_ids: vec![],
         };
@@ -663,12 +683,14 @@ mod tests {
                 "a.py::test_0".to_string(),
                 HashMap::from([("a.py".to_string(), vec![1u32])]),
             )]),
+            import_coverage: HashMap::new(),
             error: None,
             missing_test_ids: vec![],
         };
         let broken = WorkerResponse {
             results: vec![],
             coverage: HashMap::new(),
+            import_coverage: HashMap::new(),
             error: Some("pytest exited with code 4".to_string()),
             missing_test_ids: vec![],
         };
@@ -686,12 +708,14 @@ mod tests {
         let a = WorkerResponse {
             results: vec![],
             coverage: HashMap::new(),
+            import_coverage: HashMap::new(),
             error: None,
             missing_test_ids: vec!["b.py::gone".to_string(), "a.py::gone".to_string()],
         };
         let b = WorkerResponse {
             results: vec![],
             coverage: HashMap::new(),
+            import_coverage: HashMap::new(),
             error: Some("something else broke".to_string()),
             missing_test_ids: vec!["a.py::gone".to_string(), "c.py::gone".to_string()],
         };
