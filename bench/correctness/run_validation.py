@@ -218,6 +218,13 @@ def setup_venv(repo_dir: Path, venv_dir: Path, nitro_python_dir: Path, nitro_rel
     run([str(bin_dir / "pip"), "install", "-q", "-e", str(nitro_python_dir)])
 
     env = os.environ.copy()
+    # pytest-testmon (the comparison arm) crashes with INTERNALERROR on
+    # CPython 3.14 under coverage.py's default sysmon core ("Dynamic contexts
+    # aren't supported with core=sysmon") -- and a crashed testmon reads as
+    # "0 failed", silently poisoning every comparison. Pin it to the ctrace
+    # core for every subprocess this harness spawns; nitro's own worker never
+    # reads this (it pins its own cores explicitly).
+    env.setdefault("COVERAGE_CORE", "ctrace")
     path_parts = [str(bin_dir)]
     if nitro_release_dir.exists():
         path_parts.append(str(nitro_release_dir))

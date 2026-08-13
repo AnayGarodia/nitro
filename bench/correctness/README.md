@@ -142,3 +142,14 @@ real, actively-changing recent commit history well suited to exercising
 selective re-runs. `pytest-dev/pluggy` was tried first for the same reasons
 and is an equally good candidate in general; it happened to be the repo that
 surfaced finding #1 above.
+
+## Timing numbers from this harness are CI-mode numbers
+
+`nitro run --base-ref` is the coarse, file-level CI path: no warm daemon
+persistence between commits the way a live agent session has, no speculative
+pre-running, and selection without the daemon's accumulated region records.
+The wall-clock totals this script prints are diagnostic only -- comparable
+across runs of this harness, NOT comparable to (and consistently slower
+than) the live `nitro run` numbers in bench/speed or a real agent session.
+Correctness is what this harness gates; speed claims come from the live
+path.
