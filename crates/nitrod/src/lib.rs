@@ -18,4 +18,5 @@ pub mod persist;
 pub mod pool;
 pub mod run;
 pub mod server;
+pub mod watch;
 pub mod worker;

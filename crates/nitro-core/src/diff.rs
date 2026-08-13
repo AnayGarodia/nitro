@@ -428,6 +428,24 @@ pub fn scan_working_tree(repo_path: &Path) -> anyhow::Result<WorkingTreeScan> {
     Ok(scan)
 }
 
+/// One comparable token for a whole scanned tree: BLAKE3 over every
+/// (path, content hash) pair in sorted order, NUL-separated so no two
+/// distinct pair lists can concatenate to the same byte stream. Used by the
+/// daemon's speculative pre-running to decide whether a stored result was
+/// computed against exactly the tree a request is looking at.
+pub fn tree_fingerprint(hashes: &HashMap<String, String>) -> String {
+    let mut pairs: Vec<(&String, &String)> = hashes.iter().collect();
+    pairs.sort();
+    let mut hasher = blake3::Hasher::new();
+    for (path, hash) in pairs {
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(hash.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// BLAKE3. The property that matters is that two different file contents must
 /// never hash equal, because a collision here reads as "unchanged" and silently
 /// drops a file from selection -- the exact class of under-selection this crate

@@ -1,0 +1,298 @@
+//! Speculative pre-running: the daemon watches the project tree and runs the
+//! impacted selection the moment a file is saved, so by the time the agent
+//! invokes `nitro run` the answer usually already exists.
+//!
+//! Why this is safe to serve: a speculative result is stored with a
+//! FINGERPRINT of the exact tree it ran against (BLAKE3 over every scanned
+//! file's path and content hash, sorted). A request claims it only when the
+//! tree it scanned fingerprints identically -- the same standard of evidence
+//! the graph itself uses for change detection, so a claimed result is
+//! byte-for-byte the run the request would have produced. Any mismatch (an
+//! edit after the speculation started, an artifact the run itself wrote) is a
+//! cache miss and the request runs normally, which is exactly today's
+//! behavior. A wrong SERVE is structurally impossible; the failure mode of
+//! this whole feature is only ever wasted background work.
+//!
+//! Claiming is single-shot. Today, a second `nitro run` with no edit in
+//! between reports "0 selected" (the diff was consumed by the first run);
+//! a speculative result claimed twice would instead replay the first answer
+//! forever. Removing it on claim keeps the second request's behavior
+//! identical to a world without speculation.
+//!
+//! The in-flight marker closes the racy window: a request that arrives while
+//! the speculative run is still executing must not fall through and run
+//! normally, because the speculative run will consume the very diff the
+//! request came to test -- the request would then see "no changes" and report
+//! 0 selected, silently hiding failures the speculation just found. Instead
+//! the request awaits the in-flight run's completion and claims its result.
+//!
+//! `NITRO_WATCH=off` disables the watcher entirely.
+
+use notify::{RecursiveMode, Watcher};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{watch as tokio_watch, Mutex};
+
+use nitro_core::protocol::ClientResponse;
+
+/// One project's speculative slot.
+pub enum Slot {
+    /// A speculative run is executing; subscribe to be woken when it stores.
+    InFlight(tokio_watch::Receiver<bool>),
+    /// An unclaimed result and the fingerprint of the tree it ran against.
+    Done {
+        fingerprint: String,
+        response: ClientResponse,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct Speculation {
+    slots: Arc<Mutex<HashMap<PathBuf, Slot>>>,
+    watchers: Arc<Mutex<HashMap<PathBuf, notify::RecommendedWatcher>>>,
+}
+
+/// One comparable token for a whole scanned tree -- see
+/// `nitro_core::diff::tree_fingerprint`.
+pub fn fingerprint(hashes: &HashMap<String, String>) -> String {
+    nitro_core::diff::tree_fingerprint(hashes)
+}
+
+/// Paths whose churn is nitro's own doing (or scratch no scan reads): events
+/// under these never start a speculation, or the daemon would chase its own
+/// tail -- graph.json is rewritten by the very run an event triggers.
+fn is_ignored_event_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".nitro") | Some(".git") | Some("__pycache__") | Some(".pytest_cache")
+        )
+    })
+}
+
+impl Speculation {
+    /// Try to serve `current_fingerprint` from the store. Awaits an in-flight
+    /// speculation first (bounded by `timeout`) rather than racing it -- see
+    /// the module doc for why falling through mid-flight would hide failures.
+    pub async fn claim(
+        &self,
+        project: &Path,
+        current_fingerprint: &str,
+        timeout: Duration,
+    ) -> Option<ClientResponse> {
+        let waiter = {
+            let slots = self.slots.lock().await;
+            match slots.get(project) {
+                Some(Slot::InFlight(rx)) => Some(rx.clone()),
+                _ => None,
+            }
+        };
+        if let Some(mut rx) = waiter {
+            // Value flips to true when the speculative run stores its result
+            // (or gives up). A timeout here degrades to the normal path.
+            let _ = tokio::time::timeout(timeout, rx.wait_for(|done| *done)).await;
+        }
+        let mut slots = self.slots.lock().await;
+        match slots.get(project) {
+            Some(Slot::Done { fingerprint, .. }) if fingerprint == current_fingerprint => {
+                match slots.remove(project) {
+                    Some(Slot::Done { response, .. }) => Some(response),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Start watching `project` if it isn't watched yet. Called from the
+    /// request path, so the first `nitro run` against a project arms
+    /// speculation for every later edit.
+    pub async fn ensure_watching(&self, project: &Path, state: crate::server::SharedProjectState) {
+        if matches!(
+            std::env::var("NITRO_WATCH").as_deref().map(str::trim),
+            Ok("off")
+        ) {
+            return;
+        }
+        let mut watchers = self.watchers.lock().await;
+        if watchers.contains_key(project) {
+            return;
+        }
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let project_for_filter = project.to_path_buf();
+        let mut watcher = match notify::recommended_watcher(
+            move |result: Result<notify::Event, notify::Error>| {
+                if let Ok(event) = result {
+                    if event
+                        .paths
+                        .iter()
+                        .any(|p| !is_ignored_event_path(p.strip_prefix(&project_for_filter).unwrap_or(p)))
+                    {
+                        let _ = event_tx.send(());
+                    }
+                }
+            },
+        ) {
+            Ok(w) => w,
+            Err(_) => return, // no watcher backend: feature silently off
+        };
+        if watcher.watch(project, RecursiveMode::Recursive).is_err() {
+            return;
+        }
+        watchers.insert(project.to_path_buf(), watcher);
+
+        let speculation = self.clone();
+        let project = project.to_path_buf();
+        tokio::spawn(async move {
+            loop {
+                if event_rx.recv().await.is_none() {
+                    return; // watcher dropped (daemon shutdown)
+                }
+                // Debounce: an editor save or agent write is a burst of
+                // events; let it settle so one speculation covers it.
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await {
+                        Ok(Some(())) => continue,
+                        Ok(None) => return,
+                        Err(_) => break,
+                    }
+                }
+                speculation.run_speculative(&project, state.clone()).await;
+            }
+        });
+    }
+
+    async fn run_speculative(&self, project: &Path, state: crate::server::SharedProjectState) {
+        // Scan first: if the tree fingerprints identically to an existing
+        // unclaimed result, there is nothing new to speculate about (this is
+        // also what stops artifact-write feedback loops after one settle).
+        let scan = match crate::run::scan_changes(project, None) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let Some(hashes) = scan.scanned_hashes() else {
+            return;
+        };
+        let fp = fingerprint(hashes);
+        let (done_tx, done_rx) = tokio_watch::channel(false);
+        {
+            let mut slots = self.slots.lock().await;
+            if let Some(Slot::Done { fingerprint, .. }) = slots.get(project) {
+                if *fingerprint == fp {
+                    return;
+                }
+            }
+            if matches!(slots.get(project), Some(Slot::InFlight(_))) {
+                // A speculation is already running; the debounced event that
+                // got us here will be covered by the next edit's events.
+                return;
+            }
+            slots.insert(project.to_path_buf(), Slot::InFlight(done_rx));
+        }
+
+        let response = crate::server::handle_run_for_speculation(
+            &project.to_string_lossy(),
+            state,
+        )
+        .await;
+
+        let mut slots = self.slots.lock().await;
+        // Store errors too: serving the identical error the request would have
+        // produced is still faithful. The fingerprint recorded is the PRE-run
+        // tree; a run that wrote scan-visible artifacts changes the tree and
+        // the claim simply misses.
+        slots.insert(
+            project.to_path_buf(),
+            Slot::Done {
+                fingerprint: fp,
+                response,
+            },
+        );
+        let _ = done_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex as TokioMutex;
+
+    fn fixture(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("foo.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("test_foo.py"),
+            "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+        }
+    }
+
+    /// The core speculation contract, with the real run path and a real
+    /// project but no filesystem watcher (whose timing the OS owns): a
+    /// speculative run stores a result claimable EXACTLY ONCE against the
+    /// fingerprint of the tree it ran on; a different tree cannot claim it;
+    /// and a second claim gets nothing, so a no-edit re-request behaves
+    /// byte-identically to a world without speculation.
+    #[tokio::test]
+    async fn a_speculative_result_is_claimed_once_and_only_by_the_exact_tree_it_ran_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-watch-claim-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fixture(&dir);
+
+        let state: crate::server::SharedProjectState =
+            Arc::new(TokioMutex::new(std::collections::HashMap::new()));
+        let speculation = Speculation::default();
+
+        speculation.run_speculative(&dir, state.clone()).await;
+
+        let scan = crate::run::scan_changes(&dir, None).unwrap();
+        let fp = fingerprint(scan.scanned_hashes().unwrap());
+
+        assert!(
+            speculation
+                .claim(&dir, "some-other-tree", Duration::from_secs(5))
+                .await
+                .is_none(),
+            "a fingerprint for a different tree must never claim the result"
+        );
+        let served = speculation.claim(&dir, &fp, Duration::from_secs(5)).await;
+        match served {
+            Some(ClientResponse::RunResult(summary)) => {
+                assert_eq!(summary.passed, 1, "{summary:?}");
+            }
+            other => panic!("expected the speculative RunResult, got {other:?}"),
+        }
+        assert!(
+            speculation
+                .claim(&dir, &fp, Duration::from_secs(5))
+                .await
+                .is_none(),
+            "claiming is single-shot -- a second identical request must fall through \
+             to the normal path exactly as it would without speculation"
+        );
+    }
+}

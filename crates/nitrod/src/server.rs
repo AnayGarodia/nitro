@@ -21,6 +21,9 @@ use tokio::sync::Mutex;
 /// "run everything" run gets a list of IDs to spread over them without giving up
 /// the completeness of letting pytest discover the suite itself.
 type ProjectState = Arc<Mutex<HashMap<PathBuf, (WorkerPool, DependencyGraph)>>>;
+/// The same shared state, visible to `crate::watch`'s speculative runs so a
+/// pre-run executes against exactly the pool and graph a real request would.
+pub type SharedProjectState = ProjectState;
 
 /// Ceiling on a single worker round trip. The worker's own `read_line` has no
 /// timeout of its own (see Task 6), so a wedged Python subprocess would
@@ -38,19 +41,25 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     }
     let listener = UnixListener::bind(socket_path)?;
     let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+    let speculation = crate::watch::Speculation::default();
 
     loop {
         let (stream, _) = listener.accept().await?;
         let state = state.clone();
+        let speculation = speculation.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, state).await {
+            if let Err(e) = handle_client(stream, state, speculation).await {
                 eprintln!("nitrod: client handler error: {e}");
             }
         });
     }
 }
 
-async fn handle_client(stream: UnixStream, state: ProjectState) -> Result<()> {
+async fn handle_client(
+    stream: UnixStream,
+    state: ProjectState,
+    speculation: crate::watch::Speculation,
+) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -62,7 +71,7 @@ async fn handle_client(stream: UnixStream, state: ProjectState) -> Result<()> {
             project_path,
             base_ref,
             ..
-        } => handle_run(&project_path, base_ref.as_deref(), state).await,
+        } => handle_run(&project_path, base_ref.as_deref(), state, speculation).await,
     };
 
     let mut out = serde_json::to_string(&response)?;
@@ -79,8 +88,40 @@ async fn handle_run(
     project_path: &str,
     base_ref: Option<&str>,
     state: ProjectState,
+    speculation: crate::watch::Speculation,
 ) -> ClientResponse {
+    let project = PathBuf::from(project_path);
+    // Arm the watcher on first contact, so every LATER edit gets a
+    // speculative pre-run. This request itself may already be servable from
+    // one: claim on an exact whole-tree fingerprint match (see crate::watch's
+    // module doc -- a wrong serve is structurally impossible, a miss is just
+    // today's behavior). base_ref requests ask a different question (diff
+    // against a ref, not against nitro's own last run) and never claim.
+    speculation.ensure_watching(&project, state.clone()).await;
+    if base_ref.is_none() {
+        if let Ok(scan) = run::scan_changes(&project, None) {
+            if let Some(hashes) = scan.scanned_hashes() {
+                let fp = crate::watch::fingerprint(hashes);
+                if let Some(response) =
+                    speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await
+                {
+                    return response;
+                }
+            }
+        }
+    }
     handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
+}
+
+/// Entry point for `crate::watch`'s speculative pre-runs: the full production
+/// path, minus the claim/arm logic above (a speculation must never claim
+/// itself) and minus base_ref (speculation always asks the incremental
+/// question, because that is the question the next `nitro run` will ask).
+pub(crate) async fn handle_run_for_speculation(
+    project_path: &str,
+    state: SharedProjectState,
+) -> ClientResponse {
+    handle_run_with_timeout(project_path, None, state, WORKER_RUN_TIMEOUT).await
 }
 
 /// Runs one request through the real daemon-path logic
