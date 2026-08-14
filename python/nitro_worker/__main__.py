@@ -1760,9 +1760,17 @@ def _fork_isolation_enabled():
     and NO project code: perfect isolation, no leak possible, while still
     skipping interpreter startup and the pytest import bill that a cold spawn
     pays. Project imports and collection are re-paid every run -- that is the
-    price of the isolation, measured rather than hidden (see the benchmark
-    notes). POSIX only, and the parent must stay single-threaded (it is: one
-    stdin loop), which is what makes the fork safe.
+    price of the isolation, measured rather than hidden. POSIX only, and the
+    parent must stay single-threaded (it is: one stdin loop), which is what
+    makes the fork safe.
+
+    Why this is NOT the default (measured 2026-08-14, idle machine, 10
+    seeded-edit agent-loop cycles per arm): on boltons (sub-second warm
+    runs, the modal agent experience) fork added +45% mean per invocation
+    (0.224s -> 0.325s); on click (~1.7s runs) +0.4%. The pre-registered
+    rule was flip-if-under-15%, and the case that dominates agent sessions
+    failed it by 3x. Isolation stays one env var away for suites that
+    leak.
     """
     return os.environ.get("NITRO_ISOLATE", "").strip() == "fork" and hasattr(os, "fork")
 
