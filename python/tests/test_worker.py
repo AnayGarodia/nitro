@@ -2066,6 +2066,67 @@ def test_worker_precompile_helper_never_trusts_a_same_second_mtime_collision(tmp
     assert result.returncode == 0 and "OK" in result.stdout, (
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+def test_worker_prunes_orphaned_pycs_but_keeps_live_ones_on_startup(tmp_path: Path):
+    """The cache must track the set of LIVE source paths: a pyc whose source file no
+    longer exists gets swept on the next worker spawn, while a pyc for a source that
+    still exists -- and anything the sweep cannot positively map back to a source
+    path -- survives untouched. The orphan here is planted by hand (a copy of a real
+    pyc under a name whose mirrored source never existed) rather than by deleting a
+    module the test suite imports, so run 2 exercises the sweep and a passing test
+    run in the same spawn.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "foo.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "test_foo.py").write_text(
+        textwrap.dedent(
+            """
+            from foo import add
+
+            def test_add():
+                assert add(1, 2) == 3
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    assert response["results"][0]["passed"] is True
+
+    pycache_dir = project / ".nitro" / "pycache"
+    foo_pyc = next(p for p in _find_pyc_files(pycache_dir) if p.name.startswith("foo."))
+
+    # An orphan in foo's own directory: same conforming name shape, but the
+    # mirrored source ("ghost.py" next to foo.py) never existed.
+    ghost_pyc = foo_pyc.with_name(foo_pyc.name.replace("foo.", "ghost.", 1))
+    ghost_pyc.write_bytes(foo_pyc.read_bytes())
+    # An orphan in a directory the sweep will empty out entirely: both the pyc
+    # and its now-useless directory chain must be gone afterwards.
+    nested_dir = pycache_dir / "no" / "such" / "tree"
+    nested_dir.mkdir(parents=True)
+    nested_orphan = nested_dir / foo_pyc.name
+    nested_orphan.write_bytes(foo_pyc.read_bytes())
+    # A file the sweep cannot map back to a source path: not ours to judge, stays.
+    unmapped = foo_pyc.parent / "not-a-cache-name.pyc"
+    unmapped.write_bytes(b"junk")
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+    assert response["results"][0]["passed"] is True
+
+    assert not ghost_pyc.exists(), "orphaned pyc (source never existed) must be swept"
+    assert not nested_dir.exists(), (
+        "a directory emptied by the sweep must be removed, not left as litter"
+    )
+    assert foo_pyc.exists(), "pyc whose source still exists must survive the sweep"
+    assert unmapped.exists(), (
+        "a file source_from_cache cannot map back must be left alone"
+    )
+    assert (pycache_dir / ".gitignore").exists(), (
+        "the sweep must never eat the cache's own .gitignore"
+    )
+
+
 # ---------------------------------------------------------------------------
 # The `collect_only` probe: what a "run everything" fallback would execute.
 #

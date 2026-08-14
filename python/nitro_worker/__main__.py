@@ -1636,8 +1636,64 @@ def _ensure_pycache_dir():
         pass
 
 
+def _prune_orphaned_pycs():
+    """Delete cached pycs whose source file no longer exists, so the cache tracks
+    the set of live source paths instead of growing monotonically forever.
+
+    The realistic growth vector is agent churn: an agent that scaffolds and deletes
+    scratch modules and test files daily leaves one orphaned pyc per deleted file,
+    and nothing else ever reclaims them (`cache_from_source` is deterministic per
+    source path, so EDITS overwrite in place -- only deletions leak). Measured on a
+    heavily-exercised real corpus checkout the whole cache was 128 files / 3.2MB
+    with 2 orphans, so this is a slow leak, not an emergency -- which is why one
+    best-effort sweep per worker spawn (not per run) is the right cadence.
+
+    `source_from_cache` (which honors `sys.pycache_prefix`, set above) is the only
+    orphan test used. Deliberately NOT pruned:
+
+    - pycs whose cache tag differs from this interpreter's: pytest's
+      assertion-rewrite cache writes into this same tree under its OWN tag
+      (`cpython-XXX-pytest-N.N.N` -- see `_pytest.assertion.rewrite`), so a
+      tag-mismatch rule would delete every rewritten test pyc on every spawn and
+      silently re-pay assertion rewriting for the whole suite each time. Stale
+      tags from interpreter upgrades therefore linger; their sources still exist,
+      they are just never read again. Accepted: an upgrade is rare and bounded
+      (one extra mirror), agent churn is daily and unbounded.
+    - anything `source_from_cache` cannot map back (foreign layout, the
+      `.gitignore` this worker writes at the cache root): not ours to judge.
+
+    Bottom-up `rmdir` clears directories the pruning emptied; a non-empty
+    directory makes `rmdir` fail, which is the correct filter and why the errors
+    are swallowed. Runs synchronously in `main` before any command is handled --
+    a background thread here could emit line events into `sys.monitoring` while a
+    test is executing and pollute that test's coverage attribution.
+    """
+    try:
+        for dirpath, _dirnames, filenames in os.walk(_PYCACHE_DIR, topdown=False):
+            for name in filenames:
+                if not name.endswith(".pyc"):
+                    continue
+                cache_path = os.path.join(dirpath, name)
+                try:
+                    source_path = importlib.util.source_from_cache(cache_path)
+                except ValueError:
+                    continue
+                if not os.path.exists(source_path):
+                    try:
+                        os.unlink(cache_path)
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def main():
     _ensure_pycache_dir()
+    _prune_orphaned_pycs()
     # Keep any OTHER coverage.py instance in this process -- a target repo's
     # own pytest-cov, most commonly -- off the sys.monitoring backend. On
     # CPython 3.14+ coverage.py defaults to core=sysmon, and sys.monitoring
