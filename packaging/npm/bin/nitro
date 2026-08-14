@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// Shim: npm wires bin links at install time, before postinstall has
+// downloaded anything -- so the linked file must exist in the package. It
+// execs the real binary postinstall placed next door.
+require("../shim.js")("nitro");

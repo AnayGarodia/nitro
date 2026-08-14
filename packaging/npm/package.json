@@ -1,0 +1,39 @@
+{
+  "name": "nitro-test-runner",
+  "version": "0.0.0-set-by-publish",
+  "description": "Beastly fast tests for AI coding agents: warm test workers, change-impact selection, speculation. Downloads the platform binary on install.",
+  "license": "MIT",
+  "repository": "github:AnayGarodia/nitro",
+  "bin": {
+    "nitro": "bin/nitro",
+    "nitrod": "bin/nitrod"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "install.js",
+    "shim.js",
+    "bin/"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "testing",
+    "pytest",
+    "vitest",
+    "ai-agents",
+    "claude-code",
+    "test-impact-analysis",
+    "mcp"
+  ]
+}

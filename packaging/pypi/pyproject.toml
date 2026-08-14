@@ -1,0 +1,27 @@
+# pip/uvx wrapper: `uvx nitro-test-runner init` or `pip install nitro-test-runner`.
+# The wheel carries no binaries -- console-script shims download the release
+# tarball matching this package's version on first use and exec it thereafter.
+# Version IS the release tag (minus the leading v), pinned at publish time,
+# same contract as the npm wrapper.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nitro-test-runner"
+version = "0.0.0"
+description = "Beastly fast tests for AI coding agents: warm test workers, change-impact selection, speculation."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["testing", "pytest", "vitest", "ai-agents", "claude-code", "test-impact-analysis", "mcp"]
+
+[project.urls]
+Homepage = "https://github.com/AnayGarodia/nitro"
+
+[project.scripts]
+nitro = "nitro_test_runner:run_nitro"
+nitrod = "nitro_test_runner:run_nitrod"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nitro_test_runner"]

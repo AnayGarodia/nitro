@@ -1,0 +1,152 @@
+# nitro-impact: PR blast-radius comment + duration-balanced shard matrix.
+#
+# What a PR reviewer sees: "this PR impacts 34 of 1,900 known tests" with the
+# per-file selection reasons -- and what the workflow gets: a ready-made shard
+# matrix (`shards` output) whose entries are `nitro run <ids>` argument sets,
+# balanced by recorded per-test durations (LPT; see docs/ci/README.md for the
+# audited-selective pattern this composes with).
+#
+# Usage:
+#   - uses: actions/cache@v4          # the graph is what makes selection work
+#     with:
+#       path: .nitro/graph.json
+#       key: nitro-graph-${{ github.ref }}
+#       restore-keys: nitro-graph-
+#   - uses: <owner>/nitro@v1          # this action
+#     id: impact
+#     with:
+#       shards: 4                      # optional
+#   - run: echo "${{ steps.impact.outputs.impacted }} impacted"
+#
+# The comment needs `pull-requests: write` permission; everything else works
+# without it (set comment: false to skip). No graph yet (first run on a fresh
+# cache) degrades honestly: the impact answer is "would run everything", the
+# comment says so, and the matrix is a single full shard.
+
+name: "nitro impact"
+description: "Comment a PR with its test blast radius (N of M tests impacted) and emit a duration-balanced shard matrix"
+branding:
+  icon: "zap"
+  color: "orange"
+
+inputs:
+  version:
+    description: "nitro release tag to install (e.g. v0.1.0), or 'latest'"
+    default: "latest"
+  repo:
+    description: "GitHub repo to download nitro releases from"
+    default: "AnayGarodia/nitro"
+  base-ref:
+    description: "Git ref to diff against; defaults to the PR base branch"
+    default: ""
+  shards:
+    description: "Pack the impacted tests into N duration-balanced shards (omit for none)"
+    default: ""
+  comment:
+    description: "Post/update the PR comment (needs pull-requests: write)"
+    default: "true"
+
+outputs:
+  impacted:
+    description: "How many tests the change impacts"
+    value: ${{ steps.impact.outputs.impacted }}
+  total:
+    description: "How many tests the graph knows in total"
+    value: ${{ steps.impact.outputs.total }}
+  fallback:
+    description: "The fallback reason when the run would execute everything, empty otherwise"
+    value: ${{ steps.impact.outputs.fallback }}
+  shards:
+    description: "JSON array of shard objects ({estimated_ms, tests}) for a matrix strategy; empty unless `shards` was set"
+    value: ${{ steps.impact.outputs.shards }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install nitro
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        REPO: ${{ inputs.repo }}
+      run: |
+        set -euo pipefail
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)  TARGET=x86_64-unknown-linux-gnu ;;
+          Darwin-arm64)  TARGET=aarch64-apple-darwin ;;
+          Darwin-x86_64) TARGET=x86_64-apple-darwin ;;
+          *) echo "unsupported runner: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+        esac
+        if [ "$VERSION" = "latest" ]; then
+          VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+            | grep -m1 '"tag_name"' | cut -d '"' -f 4)
+        fi
+        curl -fsSL -o /tmp/nitro.tar.gz \
+          "https://github.com/$REPO/releases/download/$VERSION/nitro-$VERSION-$TARGET.tar.gz"
+        mkdir -p "$RUNNER_TEMP/nitro-bin"
+        tar -C "$RUNNER_TEMP/nitro-bin" -xzf /tmp/nitro.tar.gz
+        echo "$RUNNER_TEMP/nitro-bin" >> "$GITHUB_PATH"
+
+    - name: Compute impact
+      id: impact
+      shell: bash
+      env:
+        BASE_REF_INPUT: ${{ inputs.base-ref }}
+        PR_BASE: ${{ github.base_ref }}
+        SHARDS: ${{ inputs.shards }}
+      run: |
+        set -euo pipefail
+        BASE_REF="${BASE_REF_INPUT:-origin/$PR_BASE}"
+        # The PR checkout is shallow by default; the base must exist locally
+        # for the diff. Fetch is idempotent and cheap on a warm runner.
+        git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF#origin/}:refs/remotes/origin/${BASE_REF#origin/}" || true
+        ARGS=(--json --base-ref "$BASE_REF")
+        if [ -n "$SHARDS" ]; then ARGS+=(--shards "$SHARDS"); fi
+        nitro impact "${ARGS[@]}" > /tmp/impact.json
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json
+        report = json.load(open("/tmp/impact.json"))["impact"]
+        print(f"impacted={report['selected']}")
+        print(f"total={report['total_known_tests']}")
+        print(f"fallback={report.get('fallback_reason') or ''}")
+        shards = json.dumps(report.get("shards") or [])
+        print(f"shards={shards}")
+        PY
+
+    - name: Comment on the PR
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY' > /tmp/comment.md
+        import json
+        report = json.load(open("/tmp/impact.json"))["impact"]
+        print("<!-- nitro-impact -->")
+        print(f"### nitro impact: {report['selected']} of {report['total_known_tests']} known tests")
+        if report.get("fallback_reason"):
+            print(f"\nThis change would run **everything**: {report['fallback_reason']}")
+        elif report["selected"] == 0:
+            print("\nNo known test executes any changed line -- nothing would run.")
+        else:
+            shown = report["would_run"][:25]
+            print("\n<details><summary>impacted tests</summary>\n")
+            for tid in shown:
+                print(f"- `{tid}`")
+            more = report["selected"] - len(shown) - len(report.get("cached", []))
+            if more > 0:
+                print(f"- ... and {more} more")
+            print("\n</details>")
+        for f in report.get("changed_files_without_coverage", []):
+            print(f"\n> **No test covers `{f}`** -- this change is invisible to the suite.")
+        PY
+        # Update the existing nitro comment instead of stacking a new one per
+        # push -- the marker comment above is the idempotency key.
+        EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+          --jq '.[] | select(.body | startswith("<!-- nitro-impact -->")) | .id' | head -1)
+        if [ -n "$EXISTING" ]; then
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/$EXISTING" -F body=@/tmp/comment.md > /dev/null
+        else
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -F body=@/tmp/comment.md > /dev/null
+        fi
