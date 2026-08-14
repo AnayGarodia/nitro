@@ -1,0 +1,18 @@
+{"repo": "jinja", "cycle": 1, "kind": "edit", "nitro": 0.24, "nitro_rc": 0, "nitro_selected": 3, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.488, "pytest_rc": 0, "testmon": 1.579, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 2, "kind": "edit", "nitro": 1.18, "nitro_rc": 0, "nitro_selected": 819, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.606, "pytest_rc": 0, "testmon": 1.44, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 3, "kind": "edit", "nitro": 0.276, "nitro_rc": 0, "nitro_selected": 2, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.624, "pytest_rc": 0, "testmon": 1.778, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 4, "kind": "no-op", "nitro": 0.068, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.545, "pytest_rc": 0, "testmon": 1.515, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 5, "kind": "edit", "nitro": 0.394, "nitro_rc": 0, "nitro_selected": 38, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.768, "pytest_rc": 0, "testmon": 1.648, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 6, "kind": "edit", "nitro": 1.023, "nitro_rc": 0, "nitro_selected": 43, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.514, "pytest_rc": 0, "testmon": 1.604, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 7, "kind": "edit", "nitro": 0.688, "nitro_rc": 0, "nitro_selected": 73, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.517, "pytest_rc": 0, "testmon": 1.623, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 8, "kind": "no-op", "nitro": 0.065, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.58, "pytest_rc": 0, "testmon": 1.615, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 9, "kind": "revert", "nitro": 0.083, "nitro_rc": 0, "nitro_selected": 825, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.529, "pytest_rc": 0, "testmon": 1.474, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 10, "kind": "edit", "nitro": 0.921, "nitro_rc": 0, "nitro_selected": 819, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.53, "pytest_rc": 0, "testmon": 1.644, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 11, "kind": "edit", "nitro": 0.675, "nitro_rc": 0, "nitro_selected": 4, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.966, "pytest_rc": 0, "testmon": 1.765, "testmon_rc": 3}
+{"repo": "jinja", "cycle": 12, "kind": "no-op", "nitro": 0.065, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 1.632, "pytest_rc": 0, "testmon": 1.497, "testmon_rc": 3}
+{"repo": "jinja", "cycle": "spec-1", "kind": "edit+3s", "nitro-spec": 0.043}
+{"repo": "jinja", "cycle": "spec-2", "kind": "edit+3s", "nitro-spec": 0.365}
+{"repo": "jinja", "cycle": "spec-3", "kind": "edit+3s", "nitro-spec": 0.487}
+{"repo": "jinja", "cycle": "spec-4", "kind": "edit+3s", "nitro-spec": 0.044}
+{"repo": "jinja", "cycle": "spec-5", "kind": "edit+3s", "nitro-spec": 0.048}
+{"repo": "jinja", "cycle": "spec-6", "kind": "edit+3s", "nitro-spec": 0.054}

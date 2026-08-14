@@ -1,0 +1,10 @@
+{"repo": "ky", "cycle": 1, "kind": "edit", "nitro": 0.258, "vitest": 0.798, "changed": 0.814}
+{"repo": "ky", "cycle": 2, "kind": "edit", "nitro": 0.297, "vitest": 0.828, "changed": 0.89}
+{"repo": "ky", "cycle": 3, "kind": "edit", "nitro": 0.282, "vitest": 0.853, "changed": 0.816}
+{"repo": "ky", "cycle": 4, "kind": "no-op", "nitro": 0.062, "vitest": 0.784, "changed": 0.834}
+{"repo": "ky", "cycle": 5, "kind": "edit", "nitro": 0.274, "vitest": 0.818, "changed": 0.935}
+{"repo": "ky", "cycle": 6, "kind": "edit", "nitro": 0.262, "vitest": 0.8, "changed": 0.831}
+{"repo": "ky", "cycle": 7, "kind": "edit", "nitro": 0.267, "vitest": 0.79, "changed": 0.838}
+{"repo": "ky", "cycle": 8, "kind": "no-op", "nitro": 0.057, "vitest": 0.81, "changed": 0.82}
+{"repo": "ky", "cycle": 9, "kind": "edit", "nitro": 0.248, "vitest": 0.803, "changed": 0.849}
+{"repo": "ky", "cycle": 10, "kind": "edit", "nitro": 0.256, "vitest": 0.798, "changed": 0.84}

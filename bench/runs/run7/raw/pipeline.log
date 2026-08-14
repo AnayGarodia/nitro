@@ -1,0 +1,12 @@
+=== pipeline start Thu Aug 13 20:37:07 PDT 2026 binary=e1bc5bb4de4a ===
+=== stage 1: python fleet ===
+fleet exit=0 Thu Aug 13 21:06:02 PDT 2026
+=== stage 2: agent loops ===
+loop boltons exit=0
+loop click exit=0
+loop jinja exit=0
+=== stage 3: typescript bench + agent loop ===
+tsbench exit=0
+ts agentloop es-toolkit exit=0
+ts agentloop ky exit=1
+=== PIPELINE COMPLETE Thu Aug 13 21:15:55 PDT 2026 ===

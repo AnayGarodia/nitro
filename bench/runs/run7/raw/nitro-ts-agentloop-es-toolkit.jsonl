@@ -1,0 +1,10 @@
+{"repo": "es-toolkit", "cycle": 1, "kind": "edit", "nitro": 0.297, "vitest": 0.745, "changed": 0.714}
+{"repo": "es-toolkit", "cycle": 2, "kind": "edit", "nitro": 0.28, "vitest": 0.717, "changed": 0.711}
+{"repo": "es-toolkit", "cycle": 3, "kind": "edit", "nitro": 0.281, "vitest": 0.816, "changed": 0.717}
+{"repo": "es-toolkit", "cycle": 4, "kind": "no-op", "nitro": 0.279, "vitest": 0.724, "changed": 0.704}
+{"repo": "es-toolkit", "cycle": 5, "kind": "edit", "nitro": 0.3, "vitest": 0.707, "changed": 0.711}
+{"repo": "es-toolkit", "cycle": 6, "kind": "edit", "nitro": 0.278, "vitest": 0.719, "changed": 0.709}
+{"repo": "es-toolkit", "cycle": 7, "kind": "edit", "nitro": 0.283, "vitest": 0.701, "changed": 0.73}
+{"repo": "es-toolkit", "cycle": 8, "kind": "no-op", "nitro": 0.32, "vitest": 0.75, "changed": 0.722}
+{"repo": "es-toolkit", "cycle": 9, "kind": "edit", "nitro": 0.288, "vitest": 0.702, "changed": 0.71}
+{"repo": "es-toolkit", "cycle": 10, "kind": "edit", "nitro": 0.278, "vitest": 0.719, "changed": 0.695}

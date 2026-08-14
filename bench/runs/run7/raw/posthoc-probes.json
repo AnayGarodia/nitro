@@ -1,0 +1,66 @@
+{
+ "click": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "jinja": {
+  "pytest": 0,
+  "testmon": 3
+ },
+ "itsdangerous": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "markupsafe": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "flask": {
+  "pytest": 1,
+  "testmon": 1
+ },
+ "blinker": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "iniconfig": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "pluggy": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "pytest-mock": {
+  "pytest": 1,
+  "testmon": 1
+ },
+ "apipkg": {
+  "pytest": 1,
+  "testmon": 3
+ },
+ "orjson": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "jmespath.py": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "gspread": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "tenacity": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "boltons": {
+  "pytest": 0,
+  "testmon": 0
+ },
+ "toolz": {
+  "pytest": 0,
+  "testmon": 0
+ }
+}

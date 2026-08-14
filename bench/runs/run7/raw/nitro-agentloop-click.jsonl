@@ -1,0 +1,18 @@
+{"repo": "click", "cycle": 1, "kind": "edit", "nitro": 0.394, "nitro_rc": 0, "nitro_selected": 2, "nitro_failed": 0, "nitro_fallback": false, "pytest": 4.444, "pytest_rc": 0, "testmon": 10.095, "testmon_rc": 0}
+{"repo": "click", "cycle": 2, "kind": "edit", "nitro": 0.54, "nitro_rc": 0, "nitro_selected": 3, "nitro_failed": 0, "nitro_fallback": false, "pytest": 4.342, "pytest_rc": 0, "testmon": 8.679, "testmon_rc": 0}
+{"repo": "click", "cycle": 3, "kind": "edit", "nitro": 0.798, "nitro_rc": 0, "nitro_selected": 4, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.746, "pytest_rc": 0, "testmon": 8.374, "testmon_rc": 0}
+{"repo": "click", "cycle": 4, "kind": "no-op", "nitro": 0.083, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.591, "pytest_rc": 0, "testmon": 8.597, "testmon_rc": 0}
+{"repo": "click", "cycle": 5, "kind": "edit", "nitro": 0.088, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.686, "pytest_rc": 0, "testmon": 8.54, "testmon_rc": 0}
+{"repo": "click", "cycle": 6, "kind": "edit", "nitro": 2.234, "nitro_rc": 0, "nitro_selected": 1176, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.658, "pytest_rc": 0, "testmon": 9.094, "testmon_rc": 0}
+{"repo": "click", "cycle": 7, "kind": "edit", "nitro": 1.57, "nitro_rc": 0, "nitro_selected": 1161, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.741, "pytest_rc": 0, "testmon": 8.696, "testmon_rc": 0}
+{"repo": "click", "cycle": 8, "kind": "no-op", "nitro": 0.078, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.725, "pytest_rc": 0, "testmon": 8.646, "testmon_rc": 0}
+{"repo": "click", "cycle": 9, "kind": "revert", "nitro": 0.257, "nitro_rc": 0, "nitro_selected": 1202, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.926, "pytest_rc": 0, "testmon": 9.104, "testmon_rc": 0}
+{"repo": "click", "cycle": 10, "kind": "edit", "nitro": 0.463, "nitro_rc": 0, "nitro_selected": 2, "nitro_failed": 0, "nitro_fallback": false, "pytest": 4.034, "pytest_rc": 0, "testmon": 8.79, "testmon_rc": 0}
+{"repo": "click", "cycle": 11, "kind": "edit", "nitro": 0.108, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.787, "pytest_rc": 0, "testmon": 8.568, "testmon_rc": 0}
+{"repo": "click", "cycle": 12, "kind": "no-op", "nitro": 0.085, "nitro_rc": 0, "nitro_selected": 0, "nitro_failed": 0, "nitro_fallback": false, "pytest": 3.911, "pytest_rc": 0, "testmon": 8.782, "testmon_rc": 0}
+{"repo": "click", "cycle": "spec-1", "kind": "edit+3s", "nitro-spec": 0.462}
+{"repo": "click", "cycle": "spec-2", "kind": "edit+3s", "nitro-spec": 0.576}
+{"repo": "click", "cycle": "spec-3", "kind": "edit+3s", "nitro-spec": 0.433}
+{"repo": "click", "cycle": "spec-4", "kind": "edit+3s", "nitro-spec": 2.141}
+{"repo": "click", "cycle": "spec-5", "kind": "edit+3s", "nitro-spec": 1.647}
+{"repo": "click", "cycle": "spec-6", "kind": "edit+3s", "nitro-spec": 0.048}

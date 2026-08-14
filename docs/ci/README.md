@@ -22,7 +22,7 @@ it gives you and why it is defensible:
 
 ## What this is worth
 
-Per-commit fleet measurements (see ../benchmarks.md once run 7 lands) show
+Per-commit fleet measurements (see ../benchmarks.md) show
 real-commit selective runs typically executing a small fraction of the
 suite, with the fallback bounding the worst case at exactly what CI costs
 today. The win scales with suite size: a 3-second suite gains nothing worth
