@@ -1,0 +1,10 @@
+{"repo": "chi", "cycle": 1, "kind": "edit", "go_edited": "chi.go", "go": 27.637, "go_rc": 0, "nitro_edited": "chi.go", "nitro": 28.03, "nitro_rc": 0}
+{"repo": "chi", "cycle": 2, "kind": "edit", "nitro_edited": "context.go", "nitro": 1.192, "nitro_rc": 0, "go_edited": "context.go", "go": 0.659, "go_rc": 0}
+{"repo": "chi", "cycle": 3, "kind": "edit", "go_edited": "middleware/basic_auth.go", "go": 27.079, "go_rc": 0, "nitro_edited": "middleware/basic_auth.go", "nitro": 27.456, "nitro_rc": 0}
+{"repo": "chi", "cycle": 4, "kind": "no-op", "nitro": 0.055, "nitro_rc": 0, "go": 0.873, "go_rc": 0}
+{"repo": "chi", "cycle": 5, "kind": "edit", "go_edited": "middleware/client_ip.go", "go": 0.592, "go_rc": 0, "nitro_edited": "middleware/client_ip.go", "nitro": 0.723, "nitro_rc": 0}
+{"repo": "chi", "cycle": 6, "kind": "edit", "nitro_edited": "middleware/compress.go", "nitro": 0.726, "nitro_rc": 0, "go_edited": "middleware/compress.go", "go": 0.572, "go_rc": 0}
+{"repo": "chi", "cycle": 7, "kind": "edit", "go_edited": "middleware/content_charset.go", "go": 27.159, "go_rc": 0, "nitro_edited": "middleware/content_charset.go", "nitro": 27.707, "nitro_rc": 0}
+{"repo": "chi", "cycle": 8, "kind": "no-op", "nitro": 0.073, "nitro_rc": 0, "go": 0.815, "go_rc": 0}
+{"repo": "chi", "cycle": 9, "kind": "edit", "go_edited": "middleware/content_type.go", "go": 27.216, "go_rc": 0, "nitro_edited": "middleware/content_type.go", "nitro": 27.779, "nitro_rc": 0}
+{"repo": "chi", "cycle": 10, "kind": "edit", "nitro_edited": "middleware/get_head.go", "nitro": 27.695, "nitro_rc": 0, "go_edited": "middleware/get_head.go", "go": 27.075, "go_rc": 0}

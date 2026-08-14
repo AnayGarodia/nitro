@@ -270,3 +270,88 @@ direction, but those repos are effectively unsupported until diagnosed
 (tracked as task #199). Of the walk losses above, only python-colorlog is
 in this set; apipkg/schedule/inflect had zero mismatches and lose purely on
 sub-5s fixed costs.
+
+## RUN 10: jest, tsc, and Go (completed 2026-08-14)
+
+The three previously-unmeasured surfaces, measured on real repos. Binary:
+main at 6f5fa75 (includes the pnpm-workspace fix this run itself surfaced),
+idle machine, one run per repo. Raw rows: bench/runs/run10-*.jsonl. Edit
+loop per repo: 10 cycles (8 real source edits + 2 no-ops), every arm timed
+on the same tree; verdict (exit code) recorded per arm per cycle.
+
+### jest (luxon, ms, swr -- verified to actually run jest at HEAD)
+
+Seconds per invocation, edit cycles (no-ops in parens):
+
+| repo | nitro | `npx jest` | `npx jest -o` |
+|---|---|---|---|
+| ms | **0.26** (0.05) | 1.28 (1.11) | 1.15 (1.14) |
+| swr | **1.21** (0.38) | 8.40 (8.37) | 8.33 (8.30) |
+| luxon | 2.73 (1.10) | 2.52 (2.03) | 0.75 (0.73) |
+
+- ms and swr: **4.9x and 6.9x** vs cold jest; `jest -o` (jest's own
+  impact mode) gave almost no speedup on either, so nitro beats it by the
+  same margins. Zero verdict mismatches.
+- luxon is the honest loss, and an instructive one: luxon's suite is RED at
+  HEAD (a pre-existing failure both jest and nitro report on every cycle,
+  rc=1 = rc=1, 10/10 agreement). nitro re-runs known-failing tests every
+  invocation by design, which keeps it near full-suite time on a red suite.
+  `jest -o` looked 3.6x faster than nitro here -- and returned **rc=0 on a
+  failing suite** on all 10 cycles, because the failing test was unrelated
+  to the edit. An agent using `jest -o` on luxon ships on green that isn't.
+  The 2.73 mean also carries one 8.8s outlier cycle (median ~1.9s).
+- Compatibility floor found: the worker drives jest programmatically via
+  `@jest/core`, which requires jest >= 24. dayjs pins jest 22 (2018) and is
+  not supportable; the worker reports the missing module rather than
+  guessing.
+
+### tsc: `nitro check` on TS repos (zod, zustand, ky)
+
+nitro's tsc arm IS `tsc --noEmit --incremental` with the build info under
+.nitro/ -- so the honest comparison is against plain cold `tsc --noEmit`
+and against a hand-primed `--incremental` run. Seconds per invocation,
+edit cycles (no-ops in parens):
+
+| repo | nitro check | tsc cold | tsc --incremental |
+|---|---|---|---|
+| zod | **3.30** (1.48) | 7.47 (7.44) | 3.37 (1.47) |
+| zustand | 1.56 (0.72) | 1.55 (1.55) | 1.55 (0.72) |
+| ky | 0.81 (0.53) | 0.78 (0.77) | 0.82 (0.52) |
+
+- Read the columns honestly: nitro check == hand-run `tsc --incremental`
+  (same mechanism, zero added overhead), **2.3x cold tsc on a big check
+  (zod), parity on small ones** where process startup dominates. The value
+  is that agents get the incremental path with zero setup, not a new speed
+  technique.
+- Caveat measured separately: an edit to a module everything imports (zod's
+  core/util.ts) invalidates the whole graph and costs the same as cold
+  (~8s). Incremental pays off on leaf/mid edits, which is what the cycle
+  mix above contains.
+- A true warm checker (tsserver/`tsc --watch` resident in the daemon, no
+  re-parse per invocation) is the real lever and is not built.
+
+### Go (chi, gin -- multi-package modules)
+
+`go test ./...` already content-caches per package, so the baseline arm
+runs with a warm cache (no `go clean -testcache` anywhere -- that would
+manufacture a win real users don't see). Cache fairness inside the loop:
+each arm gets its OWN fresh edit before it is timed, so neither arm serves
+the other's cached result. Seconds per invocation:
+
+| repo | nitro edit | `go test ./...` edit | nitro no-op | go no-op |
+|---|---|---|---|---|
+| chi | 17.66 | 17.25 | **0.06** | 0.84 |
+| gin | 2.52 | 2.34 | **0.06** | 1.50 |
+
+- **On real edits, parity minus ~2-8%**: Go's native cache already does
+  selection, and the changed package's own test time dominates both arms
+  (chi's middleware suite is sleep-heavy; both arms pay it). nitro's Go
+  runtime does not make edits faster, and this table says so.
+- **On no-ops, 14-25x**: `go test ./...` still walks and verifies every
+  package (0.8-1.5s); nitro's fingerprint answers in 60ms. Agents re-run
+  tests without changes constantly, so this is a real share of a session.
+- Zero verdict mismatches on either repo. First chi run also caught a
+  harness bug worth recording: files under `_examples/` are invisible to
+  `./...` (go skips underscore dirs), so edits there measure nothing --
+  run10-go-loops.jsonl's chi rows are that broken run, the chi-fixed file
+  is the corrected one.

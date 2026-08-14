@@ -41,6 +41,21 @@ report, named, with causes.
 `vitest run --changed`, and 0.27-0.29s per invocation in the edit loop
 (vitest: 0.73-0.85s).
 
+**jest**: measured on repos that really run jest (ms, swr, luxon).
+**4.9x and 6.9x** cold `npx jest` on ms and swr in the edit loop, where
+jest's own `-o` impact mode gave almost no speedup. The honest loss and the
+reason it happens: luxon's suite is red at HEAD and nitro re-runs known
+failures every invocation, so it stays near full-suite time -- while
+`jest -o` ran 3.6x faster there by returning exit 0 on a failing suite.
+Requires jest >= 24 (`@jest/core`).
+
+**Go**: measured on chi and gin -- honest parity. `go test ./...` already
+content-caches per package, so on real edits nitro is within a few percent
+of it (the changed package's own test time dominates both). On no-op
+re-runs nitro answers in 60ms where `go test ./...` takes 0.8-1.5s
+(14-25x). The win here is agent-shaped output and package-level impact
+preview, not raw edit-loop speed.
+
 ## Why not just pytest-testmon
 
 Testmon does test-impact analysis well. What it doesn't address is the
@@ -79,6 +94,13 @@ where plain incremental mypy takes 1.5s after the same edit. Only checkers
 the project has configured itself ever run, and when dmypy cannot honor a
 project's mypy config it falls back to plain mypy and says so -- nitro never
 silently changes which errors your own tooling would report.
+
+On TypeScript projects `nitro check` runs the repo's own tsc with a managed
+incremental build-info file: measured **2.3x** cold `tsc --noEmit` on a
+large check (zod, 3.3s vs 7.5s) and parity on small ones -- identical to a
+hand-primed `tsc --incremental`, with zero setup. A resident tsserver-style
+warm checker (no re-parse per invocation) is the known next lever and is
+not built yet.
 
 ## Install
 
@@ -129,14 +151,16 @@ ledger. See `docs/ci/README.md` for why that pattern is defensible.
 Python/pytest is the mature path: method-level selection, per-test tracing,
 result caching, speculation, `-k`/`-x` passthrough.
 
-JS/TS via vitest is newer but fully measured (see above): same daemon, same
-protocol, same agent surface, with test-file-level selection driven by
-vitest's own module graph. jest is supported the same way (selection driven
-by jest's own resolver -- the machinery behind `--findRelatedTests` -- and
-verified against a warm-worker edit/revert probe), but has no published
-benchmark numbers yet. Runtime detection: Python markers win, then vitest
-config/dependency, then a jest config or package.json mention; `NITRO_LANG`
-overrides for mixed repos.
+JS/TS via vitest and jest is fully measured (see above): same daemon, same
+protocol, same agent surface, with test-file-level selection driven by each
+runner's own module graph (jest's is the machinery behind
+`--findRelatedTests`; requires jest >= 24). Go is measured too: package-level
+selection via the module's own dependency graph, honest parity with
+`go test ./...` on edits, big wins on no-ops. Monorepos: `nitro run` at a
+uv/pnpm/npm workspace root fans out per package and reruns dependents of a
+changed package. Runtime detection: Python markers win, then go.mod, then
+vitest config/dependency, then a jest config or package.json mention;
+`NITRO_LANG` overrides for mixed repos.
 
 Slow suites work: the per-run timeout defaults to 15 minutes and
 `NITRO_TIMEOUT` overrides it. Virtualenv discovery: `NITRO_PYTHON`, then

@@ -1,0 +1,20 @@
+{"repo": "chi", "cycle": 1, "kind": "edit", "go_edited": "_examples/custom-method/main.go", "go": 0.253, "go_rc": 0, "nitro_edited": "_examples/custom-method/main.go", "nitro": 0.447, "nitro_rc": 0}
+{"repo": "chi", "cycle": 2, "kind": "edit", "nitro_edited": "_examples/fileserver/main.go", "nitro": 0.445, "nitro_rc": 0, "go_edited": "_examples/fileserver/main.go", "go": 0.184, "go_rc": 0}
+{"repo": "chi", "cycle": 3, "kind": "edit", "go_edited": "_examples/graceful/main.go", "go": 0.168, "go_rc": 0, "nitro_edited": "_examples/graceful/main.go", "nitro": 0.439, "nitro_rc": 0}
+{"repo": "chi", "cycle": 4, "kind": "no-op", "nitro": 0.059, "nitro_rc": 0, "go": 0.18, "go_rc": 0}
+{"repo": "chi", "cycle": 5, "kind": "edit", "go_edited": "_examples/limits/main.go", "go": 0.169, "go_rc": 0, "nitro_edited": "_examples/limits/main.go", "nitro": 0.426, "nitro_rc": 0}
+{"repo": "chi", "cycle": 6, "kind": "edit", "nitro_edited": "_examples/logging/main.go", "nitro": 0.43, "nitro_rc": 0, "go_edited": "_examples/logging/main.go", "go": 0.179, "go_rc": 0}
+{"repo": "chi", "cycle": 7, "kind": "edit", "go_edited": "_examples/pathvalue/main.go", "go": 0.175, "go_rc": 0, "nitro_edited": "_examples/pathvalue/main.go", "nitro": 0.424, "nitro_rc": 0}
+{"repo": "chi", "cycle": 8, "kind": "no-op", "nitro": 0.053, "nitro_rc": 0, "go": 0.179, "go_rc": 0}
+{"repo": "chi", "cycle": 9, "kind": "edit", "go_edited": "_examples/router-walk/main.go", "go": 0.179, "go_rc": 0, "nitro_edited": "_examples/router-walk/main.go", "nitro": 0.433, "nitro_rc": 0}
+{"repo": "chi", "cycle": 10, "kind": "edit", "nitro_edited": "_examples/todos-resource/main.go", "nitro": 0.429, "nitro_rc": 0, "go_edited": "_examples/todos-resource/main.go", "go": 0.172, "go_rc": 0}
+{"repo": "gin", "cycle": 1, "kind": "edit", "go_edited": "binding/binding.go", "go": 2.396, "go_rc": 0, "nitro_edited": "binding/binding.go", "nitro": 2.638, "nitro_rc": 0}
+{"repo": "gin", "cycle": 2, "kind": "edit", "nitro_edited": "binding/binding_nomsgpack.go", "nitro": 1.812, "nitro_rc": 0, "go_edited": "binding/binding_nomsgpack.go", "go": 1.486, "go_rc": 0}
+{"repo": "gin", "cycle": 3, "kind": "edit", "go_edited": "binding/bson.go", "go": 2.392, "go_rc": 0, "nitro_edited": "binding/bson.go", "nitro": 2.827, "nitro_rc": 0}
+{"repo": "gin", "cycle": 4, "kind": "no-op", "nitro": 0.061, "nitro_rc": 0, "go": 1.485, "go_rc": 0}
+{"repo": "gin", "cycle": 5, "kind": "edit", "go_edited": "binding/form.go", "go": 2.808, "go_rc": 0, "nitro_edited": "binding/form.go", "nitro": 2.817, "nitro_rc": 0}
+{"repo": "gin", "cycle": 6, "kind": "edit", "nitro_edited": "binding/form_mapping.go", "nitro": 2.585, "nitro_rc": 0, "go_edited": "binding/form_mapping.go", "go": 2.623, "go_rc": 0}
+{"repo": "gin", "cycle": 7, "kind": "edit", "go_edited": "binding/header.go", "go": 2.361, "go_rc": 0, "nitro_edited": "binding/header.go", "nitro": 2.538, "nitro_rc": 0}
+{"repo": "gin", "cycle": 8, "kind": "no-op", "nitro": 0.06, "nitro_rc": 0, "go": 1.506, "go_rc": 0}
+{"repo": "gin", "cycle": 9, "kind": "edit", "go_edited": "binding/msgpack.go", "go": 2.352, "go_rc": 0, "nitro_edited": "binding/msgpack.go", "nitro": 2.506, "nitro_rc": 0}
+{"repo": "gin", "cycle": 10, "kind": "edit", "nitro_edited": "binding/multipart_form_mapping.go", "nitro": 2.471, "nitro_rc": 0, "go_edited": "binding/multipart_form_mapping.go", "go": 2.283, "go_rc": 0}
