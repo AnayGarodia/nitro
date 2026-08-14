@@ -62,6 +62,18 @@ pub fn run(project_path: &Path) -> Result<()> {
                 println!("note: node_modules is missing -- run your package manager's install before running tests");
             }
         }
+        nitrod::worker::WorkerKind::Go => {
+            println!("detected a Go module (go test, package-level selection)");
+            let go_present = std::process::Command::new("go")
+                .arg("version")
+                .current_dir(project_path)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !go_present {
+                println!("note: `go version` failed here -- the go toolchain must be on PATH before running tests");
+            }
+        }
     }
 
     for (relative, script) in [
@@ -119,6 +131,8 @@ const CLAUDE_MD_SUBSET_PYTHON: &str = "\
 ";
 const CLAUDE_MD_SUBSET_VITEST: &str =
     "- `nitro run <test files>` -- exactly your chosen files, warm\n";
+const CLAUDE_MD_SUBSET_GO: &str =
+    "- `nitro run <package dirs>` -- exactly your chosen packages, warm\n";
 const CLAUDE_MD_COMMON_TAIL: &str = "\
 - `nitro verify` -- THE post-edit call: impacted tests + configured checkers concurrently, one verdict
 - `nitro run --all` -- full-suite confirmation run (feeds the trust ledger)
@@ -144,6 +158,7 @@ fn ensure_claude_md(project_path: &Path, kind: nitrod::worker::WorkerKind) -> Re
         nitrod::worker::WorkerKind::Vitest | nitrod::worker::WorkerKind::Jest => {
             CLAUDE_MD_SUBSET_VITEST
         }
+        nitrod::worker::WorkerKind::Go => CLAUDE_MD_SUBSET_GO,
     };
     let mut content = existing;
     if !content.is_empty() && !content.ends_with("\n\n") {

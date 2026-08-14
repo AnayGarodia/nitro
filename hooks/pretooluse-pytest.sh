@@ -39,6 +39,16 @@ JSON
 JSON
     exit 0
   fi
+
+  # go test, package-shaped. Flags nitro does not own pass through:
+  # -bench (benchmarks), -run (name filtering), -race/-count/-v (execution
+  # semantics the caller chose deliberately).
+  if echo "$COMMAND" | grep -qE '(^|[; &])go test([ ]|$)' && ! echo "$COMMAND" | grep -qE 'go test[^;&]*(-bench|-run |-run=|-race|-count|-fuzz)'; then
+    cat <<'JSON'
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Use nitro instead of go test directly -- it selects only the packages impacted by your changes (via the dependency graph), which is much faster on a big module. Package targeting carries over: `go test ./internal/util` becomes `nitro run internal/util`. Plain `nitro run` selects impacted packages from your diff automatically (use `nitro impact` to preview), and `nitro run --all` does the full-module confirmation run."}}
+JSON
+    exit 0
+  fi
 fi
 
 # Not a test-runner command, or nitro isn't installed -- let it through unchanged.

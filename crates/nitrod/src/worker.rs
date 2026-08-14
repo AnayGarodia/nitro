@@ -53,6 +53,10 @@ const EMBEDDED_WORKER_FILES: &[(&str, &str)] = &[
         EMBEDDED_JEST_WORKER_PATH,
         include_str!("../../../js/nitro_worker_jest.mjs"),
     ),
+    (
+        EMBEDDED_GO_WORKER_PATH,
+        include_str!("../../../go/nitro_worker.go"),
+    ),
 ];
 
 /// The vitest counterpart of `EMBEDDED_WORKER_FILES`: one self-contained
@@ -63,6 +67,11 @@ const EMBEDDED_JS_WORKER_PATH: &str = "nitro_worker.mjs";
 /// The jest counterpart -- same protocol, same in-project materialization,
 /// jest resolved from the target's own node_modules via createRequire.
 const EMBEDDED_JEST_WORKER_PATH: &str = "nitro_worker_jest.mjs";
+/// The Go counterpart -- same protocol, executed with the TARGET project's
+/// own toolchain via `go run` (stdlib imports only, so it compiles as an
+/// ad-hoc package inside any module). Package-level test ids, `go list
+/// -deps` coverage.
+const EMBEDDED_GO_WORKER_PATH: &str = "nitro_worker_go.go";
 
 /// Which runtime runs this project's tests. Decided per spawn from on-disk
 /// markers -- no config file, consistent with the rest of nitro.
@@ -71,6 +80,7 @@ pub enum WorkerKind {
     Python,
     Vitest,
     Jest,
+    Go,
 }
 
 /// Python markers win outright: nitro's Python support is the mature path,
@@ -84,6 +94,7 @@ pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
     match std::env::var("NITRO_LANG").as_deref().map(str::trim) {
         Ok("js") => return detect_js_kind(project_path).unwrap_or(WorkerKind::Vitest),
         Ok("python") => return WorkerKind::Python,
+        Ok("go") => return WorkerKind::Go,
         _ => {}
     }
     let python_markers = [
@@ -96,6 +107,12 @@ pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
     ];
     if python_markers.iter().any(|m| project_path.join(m).exists()) {
         return WorkerKind::Python;
+    }
+    // go.mod beats the JS markers: a Go module with a package.json is a Go
+    // service with JS tooling far more often than the reverse, and
+    // NITRO_LANG=js covers the exception.
+    if project_path.join("go.mod").exists() {
+        return WorkerKind::Go;
     }
     detect_js_kind(project_path).unwrap_or(WorkerKind::Python)
 }
@@ -246,6 +263,17 @@ impl WarmWorker {
                 c.arg(root.join(worker_file));
                 c
             }
+            WorkerKind::Go => {
+                // The project's own toolchain runs the worker: `go run` of a
+                // stdlib-only file compiles it as an ad-hoc package inside
+                // any module, and Go's build cache makes the recompile a
+                // no-op after the first spawn.
+                let root = materialize_embedded_worker(project_path)
+                    .context("could not materialize the embedded Go worker under .nitro/")?;
+                let mut c = Command::new("go");
+                c.arg("run").arg(root.join(EMBEDDED_GO_WORKER_PATH));
+                c
+            }
         };
         command
             .current_dir(project_path)
@@ -313,6 +341,7 @@ impl WarmWorker {
             WorkerKind::Python => "failed to spawn nitro_worker (python3 not found on PATH?)",
             WorkerKind::Vitest => "failed to spawn the vitest worker (node not found on PATH?)",
             WorkerKind::Jest => "failed to spawn the jest worker (node not found on PATH?)",
+            WorkerKind::Go => "failed to spawn the go worker (go not found on PATH?)",
         })?;
 
         let stdin = child.stdin.take().context("worker stdin was not piped")?;
@@ -533,6 +562,20 @@ mod tests {
         // Python markers beat any JS marker.
         let dir = fresh();
         fs::write(dir.join("package.json"), r#"{"jest": {}}"#).unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
+
+        // go.mod alone is a Go module...
+        let dir = fresh();
+        fs::write(dir.join("go.mod"), "module example.com/x\n").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Go);
+
+        // ...and beats JS markers (a Go service with JS tooling), but loses
+        // to Python markers (the mature path keeps winning).
+        let dir = fresh();
+        fs::write(dir.join("go.mod"), "module example.com/x\n").unwrap();
+        fs::write(dir.join("package.json"), r#"{"jest": {}}"#).unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Go);
         fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
         assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
 
