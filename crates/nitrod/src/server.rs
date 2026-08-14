@@ -168,12 +168,14 @@ async fn handle_client(
             targets,
             extra_args,
             run_all,
+            exit_first,
             ..
         } => {
             let options = RunOptions {
                 targets,
                 extra_args,
                 run_all,
+                exit_first,
             };
             handle_run(
                 &project_path,
@@ -201,18 +203,23 @@ pub(crate) struct RunOptions {
     /// Paths / node IDs the agent named on the command line, run exactly as
     /// given (selection bypassed). Empty = no explicit targets.
     pub targets: Vec<String>,
-    /// Extra runner arguments (today: `-k EXPR`), appended to the invocation.
+    /// Extra runner arguments (today: `-k EXPR` and `-x`), appended to the invocation.
     pub extra_args: Vec<String>,
     /// `nitro run --all`: force a full-suite run and score it into the trust
     /// ledger (see `DependencyGraph::verified_full_runs`).
     pub run_all: bool,
+    /// pytest's `-x`, as an execution modifier on whatever would otherwise
+    /// run: selection still happens, the dispatch appends `-x`, and the
+    /// baseline advances only if nothing failed (an early stop means later
+    /// selected tests never ran). See `ClientRequest::Run::exit_first`.
+    pub exit_first: bool,
 }
 
 impl RunOptions {
     /// A plain diff-selected run -- the only shape speculation may claim,
     /// since a speculative pre-run always ran exactly this shape.
     fn is_plain(&self) -> bool {
-        self.targets.is_empty() && self.extra_args.is_empty() && !self.run_all
+        self.targets.is_empty() && self.extra_args.is_empty() && !self.run_all && !self.exit_first
     }
 
     /// Targeted mode: run the agent's chosen subset instead of selecting.
@@ -531,9 +538,16 @@ async fn handle_run_with_options(
     // partitioned across workers -- the pool derives its IDs from a live pytest
     // collection this function never sees -- so `test_ids` is no longer a complete
     // record of what was dispatched. The pool records it at dispatch time instead.
+    // `-x` joins the dispatch arguments here, NOT in `options.extra_args`:
+    // it must modify the run (stop early) without having switched it into
+    // targeted mode above.
+    let mut dispatch_args = options.extra_args.clone();
+    if options.exit_first {
+        dispatch_args.push("-x".to_string());
+    }
     let timeout_result = tokio::time::timeout(
         worker_timeout,
-        pool.run_tests_with_args(test_ids, &options.extra_args, &pool_config),
+        pool.run_tests_with_args(test_ids, &dispatch_args, &pool_config),
     )
     .await;
 
@@ -646,7 +660,12 @@ async fn handle_run_with_options(
     // way `nitro-cli`'s one-shot CI path does for its own `WorkerResponse`. See
     // `run::apply_run_result`'s doc for why this is factored out rather than
     // inlined here a second time. `!targeted` is the no-baseline-advance safety
-    // hinge -- see that doc's first paragraph.
+    // hinge -- see that doc's first paragraph. An `-x` run that actually
+    // stopped early (any failure, including one the quarantine later relabeled
+    // flaky -- pytest had already stopped by then) additionally must not
+    // advance: every selected test after the stop never ran.
+    let stopped_early =
+        options.exit_first && worker_response.results.iter().any(|r| !r.passed || r.flaky);
     let mut response = run::apply_run_result(
         &path,
         graph,
@@ -654,7 +673,7 @@ async fn handle_run_with_options(
         scan.working_tree(),
         fallback_reason,
         cached_ids,
-        !targeted,
+        !targeted && !stopped_early,
     );
 
     if options.run_all {
@@ -781,6 +800,7 @@ mod tests {
             targets: vec![],
             extra_args: vec![],
             run_all: false,
+            exit_first: false,
         };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
@@ -830,6 +850,7 @@ mod tests {
             targets: vec![],
             extra_args: vec![],
             run_all: false,
+            exit_first: false,
         };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
@@ -4571,6 +4592,96 @@ mod targeted_and_all_run_tests {
             "{s:?}"
         );
         assert_eq!(s.passed, 1, "the real target still ran: {s:?}");
+    }
+
+    /// `-x` is an execution modifier, not a targeting switch: selection still
+    /// decides WHAT runs (review finding: bare `nitro run -x` used to bypass
+    /// selection and run the whole suite), and an early stop must hold the
+    /// baseline back so the tests pytest never reached stay selected.
+    #[tokio::test]
+    async fn exit_first_keeps_selection_and_holds_the_baseline_on_early_stop() {
+        let dir = fixture(
+            "exit-first",
+            &[
+                (
+                    "lib.py",
+                    "def alpha(a):\n    return a + 1\n\n\ndef omega(a):\n    return a * 2\n",
+                ),
+                (
+                    "test_aaa.py",
+                    "from lib import alpha\n\n\ndef test_alpha():\n    assert alpha(1) == 2\n",
+                ),
+                (
+                    "test_zzz.py",
+                    "from lib import omega\n\n\ndef test_omega():\n    assert omega(2) == 4\n",
+                ),
+                ("test_other.py", "def test_unrelated():\n    assert True\n"),
+            ],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let x_opts = || RunOptions {
+            exit_first: true,
+            ..Default::default()
+        };
+
+        let first = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "baseline",
+        );
+        assert_eq!(first.passed, 3, "{first:?}");
+
+        // Break alpha AND touch omega: both lib tests are impacted, the
+        // unrelated one is not. `-x` must run the SELECTION (2 tests max),
+        // not the whole suite, and must stop at the alpha failure.
+        fs::write(
+            dir.join("lib.py"),
+            "def alpha(a):\n    return a + 2\n\n\ndef omega(a):\n    return int(a) * 2\n",
+        )
+        .unwrap();
+        let stopped = summary(run_with(&dir, &state, x_opts()).await, "-x early stop");
+        assert_eq!(stopped.failed, 1, "{stopped:?}");
+        assert!(
+            stopped.selected < 3,
+            "-x must not have bypassed selection into a full-suite run: {stopped:?}"
+        );
+
+        // The early stop means test_zzz never ran on this content: the next
+        // plain run must still see lib.py as changed and execute it.
+        let plain = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "plain after -x",
+        );
+        let zzz_ran = plain.selected
+            > plain
+                .failures
+                .iter()
+                .filter(|f| f.previously_failing)
+                .count()
+                + plain.cached;
+        assert!(
+            zzz_ran,
+            "the baseline must not have advanced past the early stop: {plain:?}"
+        );
+        assert_eq!(plain.failed, 1, "only alpha is genuinely broken: {plain:?}");
+
+        // Fix alpha; a clean `-x` run did not stop early, so it MAY advance
+        // the baseline: the plain run after it selects nothing new.
+        fs::write(
+            dir.join("lib.py"),
+            "def alpha(a):\n    return a + 1\n\n\ndef omega(a):\n    return int(a) * 2\n",
+        )
+        .unwrap();
+        let clean_x = summary(run_with(&dir, &state, x_opts()).await, "clean -x");
+        assert_eq!(clean_x.failed, 0, "{clean_x:?}");
+        let after = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "plain after clean -x",
+        );
+        assert_eq!(
+            after.selected - after.cached,
+            0,
+            "a clean -x run reacted to the whole selection and may advance: {after:?}"
+        );
     }
 
     /// `nitro run --all`: full suite regardless of the (empty) diff, and each

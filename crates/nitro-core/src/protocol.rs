@@ -214,6 +214,15 @@ pub enum ClientRequest {
         /// been skipping anything.
         #[serde(default)]
         run_all: bool,
+        /// pytest's `-x` (stop at the first failure), as an EXECUTION
+        /// modifier -- deliberately NOT part of `extra_args`, because it must
+        /// not switch the run into targeted mode: `nitro run -x` still runs
+        /// the diff-based selection, just stopped early. The daemon appends
+        /// `-x` at dispatch time and refuses to advance the baseline if the
+        /// run actually stopped early (tests after the stop never ran, so
+        /// the tree has not been fully reacted to).
+        #[serde(default)]
+        exit_first: bool,
     },
 }
 

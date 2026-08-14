@@ -29,12 +29,12 @@ not already running) and a `python3` worker process -- both resolved via
 
 - The `nitro` and `nitrod` binaries built by this workspace (`cargo build
   --release`, or `--debug`) must be on `PATH`.
-- Whatever `python3` resolves to on `PATH` must have `pytest`,
-  `pytest-testmon`, and this project's `nitro_worker` package (`pip install
-  -e ../../python`) installed, plus the fixture repo's own runtime/test
-  dependencies -- otherwise the "nitro" and "pytest-testmon" arms will fail
-  or silently no-op while "plain pytest" happens to work off the ambient
-  interpreter.
+- Whatever `python3` resolves to on `PATH` must have `pytest` and
+  `pytest-testmon` installed, plus the fixture repo's own runtime/test
+  dependencies -- otherwise the "pytest-testmon" arm will fail or silently
+  no-op while "plain pytest" happens to work off the ambient interpreter.
+  (`nitro_worker` needs no install at all: the daemon embeds its own copy
+  and materializes it under `.nitro/` -- see `nitrod::worker`.)
 
 `nitro bench` (the CLI subcommand) takes care of the binary half of this
 automatically by prepending its own binary's directory to `PATH` before

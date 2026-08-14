@@ -116,6 +116,7 @@ pub async fn run(
     targets: Vec<String>,
     extra_args: Vec<String>,
     run_all: bool,
+    exit_first: bool,
 ) -> Result<ClientResponse> {
     let mut graph = nitrod::persist::load(project_path);
     let targeted = !run_all && !(targets.is_empty() && extra_args.is_empty());
@@ -192,6 +193,12 @@ pub async fn run(
     // diff costs exactly what it did before: one interpreter. `nitro_worker`
     // exits on its own once stdin closes (see `WarmWorker::shutdown`), so
     // there's nothing left running once this function returns.
+    // See the daemon path: `-x` modifies the dispatch without entering
+    // targeted mode.
+    let mut dispatch_args = extra_args.clone();
+    if exit_first {
+        dispatch_args.push("-x".to_string());
+    }
     let mut pool = WorkerPool::spawn(project_path, "nitro")
         .await
         .context(run::WORKER_START_ERROR)?;
@@ -202,7 +209,7 @@ pub async fn run(
     // batch whether that batch ran on one worker or several.
     let timeout_result = tokio::time::timeout(
         nitrod::server::WORKER_RUN_TIMEOUT,
-        pool.run_tests_with_args(test_ids, &extra_args, &PoolConfig::from_env()),
+        pool.run_tests_with_args(test_ids, &dispatch_args, &PoolConfig::from_env()),
     )
     .await;
 
@@ -270,7 +277,9 @@ pub async fn run(
     };
 
     // `!targeted` is the no-baseline-advance safety hinge -- see
-    // `run::apply_run_result`'s doc.
+    // `run::apply_run_result`'s doc -- and an `-x` run that stopped early
+    // must not advance either (same rule as the daemon path).
+    let stopped_early = exit_first && worker_response.results.iter().any(|r| !r.passed || r.flaky);
     let mut response = run::apply_run_result(
         project_path,
         &mut graph,
@@ -278,7 +287,7 @@ pub async fn run(
         scan.working_tree(),
         fallback_reason,
         cached_ids,
-        !targeted,
+        !targeted && !stopped_early,
     );
     if run_all {
         response = run::score_full_run(project_path, &mut graph, response, would_have_run.as_ref());

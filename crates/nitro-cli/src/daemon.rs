@@ -155,6 +155,7 @@ pub async fn run(
     targets: Vec<String>,
     extra_args: Vec<String>,
     run_all: bool,
+    exit_first: bool,
 ) -> Result<ClientResponse> {
     ensure_daemon(project_path).await?;
 
@@ -166,6 +167,7 @@ pub async fn run(
         targets,
         extra_args,
         run_all,
+        exit_first,
     };
     let mut line = serde_json::to_string(&request)?;
     line.push('\n');

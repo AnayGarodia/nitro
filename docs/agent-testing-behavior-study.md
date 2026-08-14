@@ -29,6 +29,13 @@ instructions of any kind. Streams archived alongside the benchmark data.
 
 ## What this changes about nitro
 
+(Status note, added after the fact: both "(build)" items below SHIPPED --
+target passthrough with `-k`/`-x`, and `nitro run --all` with the trust
+ledger -- and the hook message now translates the agent's command and names
+`nitro impact`. The bullets are kept in their original present-tense form as
+the study's record; see docs/agent-feedback-sessions.md for how the shipped
+versions tested with fresh agents.)
+
 - **Target passthrough (build).** `nitro run <paths/ids> [-k EXPR]` must run
   the AGENT'S chosen subset on the warm worker. Today the hook denies `pytest
   tests/ -k ansi` and suggests plain `nitro run`, which discards the agent's

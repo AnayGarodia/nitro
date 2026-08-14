@@ -59,9 +59,14 @@ test): both are `nitro run` hard-erroring (`ClientResponse::Error`) instead of
 completing a selection. That's the *safer* of the two failure modes -- Nitro
 refused to guess rather than silently under-selecting -- but both are still
 real release blockers, since a `nitro run` that cannot complete is not
-meaningfully faster or safer than not having Nitro at all. Filed here rather
-than fixed in this task, since fixing either needs a change to `nitro_worker`
-or `nitro-core`, outside this task's file scope (`bench/correctness/` only).
+meaningfully faster or safer than not having Nitro at all. STATUS: BOTH ARE
+FIXED. #1: `nitro_worker` now constructs `Coverage(...)` with
+`config_file=False` (see the rationale comment beside it in
+`python/nitro_worker/__main__.py`). #2: `DependencyGraph::prune_test` exists
+and is driven by the worker's confirmed-stale self-heal (see
+`nitro_core::graph` and `nitrod::run::apply_run_result`), with an end-to-end
+self-heal test in `nitrod::server`. The paragraphs below are kept as the
+original findings record.
 
 **1. Coverage-config isolation (found against `pytest-dev/pluggy`).**
 `nitro_worker`'s `_CoverageCollectorPlugin` (`python/nitro_worker/__main__.py`)
@@ -109,10 +114,9 @@ carrying forward stale coverage records across real commit history, not
 about pytest struggling with large batches or about warm-process staleness
 in general.
 
-Both findings suggest real follow-up work for `nitro-core`/`nitro_worker`
-(e.g. `config_file=False` on the `Coverage()` constructor for #1; some form of
-graph pruning or "retry without the unresolvable ID" fallback for #2), tracked
-outside this task.
+Both follow-ups have since shipped exactly as suggested here:
+`config_file=False` on the `Coverage()` constructor for #1, and graph pruning
+driven by per-ID positive staleness evidence for #2.
 
 **Fixed during review: ground-truth parsing previously missed `ERROR` lines.**
 `full_suite_failures` originally only matched `-ra`'s `"FAILED <id> - ..."`

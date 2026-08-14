@@ -1,11 +1,13 @@
 //! `nitro init`: make a project nitro-ready in one command.
 //!
 //! There is deliberately almost nothing to do. The daemon carries its own
-//! Python worker (see `nitrod::worker`'s `EMBEDDED_WORKER_FILES`), so "install"
-//! is the two Rust binaries and nothing else -- no pip step, no config file,
-//! no per-project setup. What's left for `init` is the one integration that
-//! can't be implicit: registering the Claude Code hook that reroutes an
-//! agent's habitual `pytest` invocations through `nitro run`. Everything init
+//! workers (Python and vitest -- see `nitrod::worker`'s
+//! `EMBEDDED_WORKER_FILES`), so "install" is the two Rust binaries and nothing
+//! else -- no pip step, no config file, no per-project setup. What's left for
+//! `init` is the integrations that can't be implicit: the Claude Code hook
+//! that reroutes an agent's habitual pytest/vitest invocations through
+//! `nitro run`, a `## nitro` section in the project's CLAUDE.md so agents
+//! learn the commands up front, and `.nitro/` in .gitignore. Everything init
 //! does is idempotent -- running it twice changes nothing the second time.
 
 use anyhow::{Context, Result};
@@ -23,7 +25,8 @@ pub fn run(project_path: &Path) -> Result<()> {
     if !project_path.join(".git").exists() {
         println!("note: this directory is not a git repository -- nitro's change detection needs one (git init)");
     }
-    match nitrod::worker::detect_worker_kind(project_path) {
+    let worker_kind = nitrod::worker::detect_worker_kind(project_path);
+    match worker_kind {
         nitrod::worker::WorkerKind::Python => {
             let pytest_present = std::process::Command::new("python3")
                 .args(["-c", "import pytest"])
@@ -56,10 +59,10 @@ pub fn run(project_path: &Path) -> Result<()> {
 
     register_hook(&project_path.join(".claude/settings.json"))?;
     ensure_gitignored(project_path)?;
-    let wrote_claude_md = ensure_claude_md(project_path)?;
+    let wrote_claude_md = ensure_claude_md(project_path, worker_kind)?;
 
     println!("nitro is set up:");
-    println!("  - Claude Code hook installed ({HOOK_RELATIVE_PATH}): pytest invocations reroute to `nitro run`");
+    println!("  - Claude Code hook installed ({HOOK_RELATIVE_PATH}): pytest/vitest invocations reroute to `nitro run`");
     if wrote_claude_md {
         println!("  - CLAUDE.md updated: agents learn nitro's commands up front, not from a deny");
     }
@@ -76,14 +79,22 @@ pub fn run(project_path: &Path) -> Result<()> {
 /// "nothing upfront told me this repo had a custom runner." This is the
 /// upfront half: agents read CLAUDE.md before their first command.
 const CLAUDE_MD_MARKER: &str = "## nitro";
-const CLAUDE_MD_BLOCK: &str = "\
+const CLAUDE_MD_COMMON_HEAD: &str = "\
 ## nitro
 
 Run tests with `nitro run` (never pytest/vitest directly) -- it keeps a warm
 test worker and runs only the tests impacted by your changes.
 
 - `nitro run` -- tests impacted by your current diff
-- `nitro run <paths> [-k EXPR] [-x]` -- exactly your chosen subset, warm
+";
+/// The subset line differs per runtime: `-k`/`-x` are pytest flags the vitest
+/// worker rejects, and a CLAUDE.md that advertises them in a vitest project
+/// would send every agent's first targeted run into an error.
+const CLAUDE_MD_SUBSET_PYTHON: &str =
+    "- `nitro run <paths> [-k EXPR] [-x]` -- exactly your chosen subset, warm\n";
+const CLAUDE_MD_SUBSET_VITEST: &str =
+    "- `nitro run <test files>` -- exactly your chosen files, warm\n";
+const CLAUDE_MD_COMMON_TAIL: &str = "\
 - `nitro run --all` -- full-suite confirmation run (feeds the trust ledger)
 - `nitro run --base-ref <ref>` -- impact vs a git ref instead of the last run
 - `nitro impact` -- preview what would run, without running (add `--json` for detail)
@@ -94,12 +105,16 @@ test worker and runs only the tests impacted by your changes.
 /// a `## nitro` section is already there -- idempotent like everything else
 /// here. Returns whether it wrote anything. Never rewrites existing content:
 /// CLAUDE.md is the user's file, nitro only ever appends its own section.
-fn ensure_claude_md(project_path: &Path) -> Result<bool> {
+fn ensure_claude_md(project_path: &Path, kind: nitrod::worker::WorkerKind) -> Result<bool> {
     let path = project_path.join("CLAUDE.md");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     if existing.contains(CLAUDE_MD_MARKER) {
         return Ok(false);
     }
+    let subset_line = match kind {
+        nitrod::worker::WorkerKind::Python => CLAUDE_MD_SUBSET_PYTHON,
+        nitrod::worker::WorkerKind::Vitest => CLAUDE_MD_SUBSET_VITEST,
+    };
     let mut content = existing;
     if !content.is_empty() && !content.ends_with("\n\n") {
         if !content.ends_with('\n') {
@@ -107,7 +122,9 @@ fn ensure_claude_md(project_path: &Path) -> Result<bool> {
         }
         content.push('\n');
     }
-    content.push_str(CLAUDE_MD_BLOCK);
+    content.push_str(CLAUDE_MD_COMMON_HEAD);
+    content.push_str(subset_line);
+    content.push_str(CLAUDE_MD_COMMON_TAIL);
     std::fs::write(&path, content).context("could not update CLAUDE.md")?;
     Ok(true)
 }
@@ -191,7 +208,7 @@ mod claude_md_tests {
     #[test]
     fn creates_claude_md_when_absent() {
         let dir = temp_dir("create");
-        assert!(ensure_claude_md(&dir).unwrap());
+        assert!(ensure_claude_md(&dir, nitrod::worker::WorkerKind::Python).unwrap());
         let content = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
         assert!(content.starts_with("## nitro"), "{content}");
         assert!(content.contains("nitro impact"), "{content}");
@@ -201,7 +218,7 @@ mod claude_md_tests {
     fn appends_without_touching_existing_content_and_is_idempotent() {
         let dir = temp_dir("append");
         std::fs::write(dir.join("CLAUDE.md"), "# My project\n\nRules here.\n").unwrap();
-        assert!(ensure_claude_md(&dir).unwrap());
+        assert!(ensure_claude_md(&dir, nitrod::worker::WorkerKind::Python).unwrap());
         let after_first = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
         assert!(
             after_first.starts_with("# My project\n\nRules here.\n"),
@@ -210,7 +227,7 @@ mod claude_md_tests {
         assert!(after_first.contains("## nitro"), "{after_first}");
 
         assert!(
-            !ensure_claude_md(&dir).unwrap(),
+            !ensure_claude_md(&dir, nitrod::worker::WorkerKind::Python).unwrap(),
             "second run must be a no-op"
         );
         let after_second = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();

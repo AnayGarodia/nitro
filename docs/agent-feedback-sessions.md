@@ -113,9 +113,10 @@ What it wanted:
 ## Open items the sessions produced
 
 - Explain small selections proactively (sessions 1 and 3 -- the one ask
-  that recurred). Candidate: a single `(why: nitro impact)` hint when a
-  selective run picks <= N tests, or an `--explain` flag; undecided because
-  the same agents also validated the terse-output doctrine.
-- Upfront discoverability beyond the deny message (session 3): `nitro init`
-  writing one line into the repo's CLAUDE.md is the obvious candidate.
-- Coverage-gap surfacing (session 2) -- adjacent product, not v1.
+  that recurred). SHIPPED: selective runs print one `selected for changes
+  in: ...` line backed by `RunSummary::changed_files`, computed by the same
+  helper selection itself uses.
+- Upfront discoverability beyond the deny message (session 3). SHIPPED:
+  `nitro init` appends a `## nitro` section to the repo's CLAUDE.md
+  (runtime-aware, append-only, idempotent).
+- Coverage-gap surfacing (session 2) -- adjacent product, still open.

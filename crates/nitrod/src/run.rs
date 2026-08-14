@@ -563,7 +563,11 @@ pub fn invalidate_dispatched(
         return;
     }
     for test_id in dispatched {
-        graph.record_non_pass(test_id);
+        // `_matching`, not the exact-key wipe: a targeted run dispatches the
+        // agent's own strings, which may be file or directory PATHS. The
+        // exact-key wipe silently no-ops on those, leaving cached passes for
+        // tests a lost run may have just observed failing (review finding).
+        graph.record_non_pass_matching(test_id);
     }
     let _ = crate::persist::save(project_path, graph);
 }

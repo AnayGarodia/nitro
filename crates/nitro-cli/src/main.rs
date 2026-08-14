@@ -25,6 +25,8 @@ enum Commands {
         #[arg(short = 'q', hide = true)]
         quiet: bool,
         /// Stop at the first failure (passed through to pytest as `-x`).
+        /// Combines with normal selection: the impacted tests still run,
+        /// just stopped early. Python projects only.
         #[arg(short = 'x')]
         exitfirst: bool,
         /// Emit the complete run result as one JSON object on stdout instead
@@ -80,9 +82,12 @@ enum Commands {
         targets: Vec<String>,
     },
     /// Set this project up for nitro in one idempotent command: install the
-    /// Claude Code PreToolUse hook that reroutes pytest invocations through
-    /// `nitro run`, and sanity-check the environment (git, pytest). There is
-    /// no pip step and no config file -- the daemon embeds its own worker.
+    /// Claude Code PreToolUse hook that reroutes pytest/vitest invocations
+    /// through `nitro run`, append a `## nitro` section to CLAUDE.md (so
+    /// agents learn the commands up front), add `.nitro/` to .gitignore, and
+    /// sanity-check the environment (git, plus pytest or node_modules
+    /// depending on the detected runtime). There is no pip/npm step and no
+    /// config file -- the daemon embeds its own workers.
     Init,
     /// Show which tests the current changes would run, without running
     /// anything: no worker, no pytest, no writes -- the same selection code
@@ -133,14 +138,19 @@ async fn main() -> anyhow::Result<()> {
                 extra_args.push("-k".to_string());
                 extra_args.push(expr);
             }
-            if exitfirst {
-                extra_args.push("-x".to_string());
-            }
-            if all && (!targets.is_empty() || !extra_args.is_empty()) {
-                anyhow::bail!("--all runs the whole suite; drop the targets/-k arguments");
+            if all && (!targets.is_empty() || !extra_args.is_empty() || exitfirst) {
+                anyhow::bail!("--all runs the whole suite; drop the targets/-k/-x arguments");
             }
             let response = if no_daemon {
-                ci::run(&project_path, base_ref.as_deref(), targets, extra_args, all).await?
+                ci::run(
+                    &project_path,
+                    base_ref.as_deref(),
+                    targets,
+                    extra_args,
+                    all,
+                    exitfirst,
+                )
+                .await?
             } else {
                 daemon::run(
                     &project_path,
@@ -149,13 +159,14 @@ async fn main() -> anyhow::Result<()> {
                     targets,
                     extra_args,
                     all,
+                    exitfirst,
                 )
                 .await?
             };
             if json {
                 print_response_json(response);
             } else {
-                print_response(response, verbose);
+                print_response(response, verbose, exitfirst);
             }
         }
         Commands::Init => {
@@ -270,7 +281,7 @@ fn print_response_json(response: ClientResponse) {
     }
 }
 
-fn print_response(response: ClientResponse, verbose: bool) {
+fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
     match response {
         ClientResponse::RunResult(summary) => {
             if let Some(reason) = &summary.fallback_reason {
@@ -387,6 +398,15 @@ fn print_response(response: ClientResponse, verbose: bool) {
                         standing.len() - shown
                     );
                 }
+            }
+            if exitfirst && summary.failed > 0 {
+                // -x stops pytest at the first failure: any target past it was
+                // never attempted and has NO verdict above. Without this line
+                // the summary reads as the whole request's answer -- the
+                // review's "silently dropped from every signal" finding.
+                println!(
+                    "  note: -x stopped at the first failure -- remaining targets were not run"
+                );
             }
             if summary.failed > 0 {
                 std::process::exit(1);

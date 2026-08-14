@@ -492,6 +492,32 @@ impl DependencyGraph {
         }
     }
 
+    /// `record_non_pass`, but the argument may be a PATH-shaped dispatch
+    /// target rather than a node ID. A targeted `nitro run tests/test_a.py`
+    /// dispatches the string the agent typed, and if that run is lost (a
+    /// pooled sibling died, a timeout), the eviction path must wipe the
+    /// cached passes of everything the target could have executed -- and an
+    /// exact-key remove of `"tests/test_a.py"` matches no cached
+    /// `"tests/test_a.py::test_x"` entry at all, silently keeping a pass
+    /// fingerprint for a test that may just have been watched failing. So a
+    /// target wipes itself, everything under it as a file (`target::...`),
+    /// and everything under it as a directory (`target/...`). Over-wiping is
+    /// the safe direction: a wiped pass only costs one re-execution.
+    pub fn record_non_pass_matching(&mut self, target: &str) {
+        self.record_non_pass(target);
+        let file_prefix = format!("{}::", target.trim_end_matches('/'));
+        let dir_prefix = format!("{}/", target.trim_end_matches('/'));
+        let under_target: Vec<String> = self
+            .pass_fingerprints
+            .keys()
+            .filter(|k| k.starts_with(&file_prefix) || k.starts_with(&dir_prefix))
+            .cloned()
+            .collect();
+        for key in under_target {
+            self.record_non_pass(&key);
+        }
+    }
+
     /// A real execution verdict for `test_id`: failed -> it joins every
     /// future selection until it passes; passed -> it leaves that set. Only
     /// callers holding an actual executed result may call this -- a cached
@@ -1143,6 +1169,41 @@ mod tests {
 
     fn cache_hit(g: &DependencyGraph, test_id: &str, current: &HashMap<String, String>) -> bool {
         g.has_cached_pass(test_id, &g.dependency_index(), current)
+    }
+
+    /// Review finding: a lost TARGETED run's dispatch list holds the agent's
+    /// own path-shaped strings, and the exact-key wipe no-ops on those --
+    /// leaving a cached pass for a test the lost run may have watched fail.
+    /// The `_matching` wipe must catch node IDs under a file target and under
+    /// a directory target alike.
+    #[test]
+    fn a_path_shaped_dispatch_target_wipes_the_cached_passes_under_it() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("tests/test_a.py::test_x", &["src/lib.py".to_string()]);
+        g.record_coverage("tests/test_b.py::test_y", &["src/lib.py".to_string()]);
+        let current = tree(&[
+            ("src/lib.py", "h1"),
+            ("tests/test_a.py", "h2"),
+            ("tests/test_b.py", "h3"),
+        ]);
+        record_pass_now(&mut g, "tests/test_a.py::test_x", &current);
+        record_pass_now(&mut g, "tests/test_b.py::test_y", &current);
+        assert!(cache_hit(&g, "tests/test_a.py::test_x", &current));
+
+        // File-shaped target wipes exactly its own tests.
+        g.record_non_pass_matching("tests/test_a.py");
+        assert!(
+            !cache_hit(&g, "tests/test_a.py::test_x", &current),
+            "the file target must wipe the node ids under it"
+        );
+        assert!(
+            cache_hit(&g, "tests/test_b.py::test_y", &current),
+            "an unrelated file's cache survives"
+        );
+
+        // Directory-shaped target wipes everything under the directory.
+        g.record_non_pass_matching("tests/");
+        assert!(!cache_hit(&g, "tests/test_b.py::test_y", &current));
     }
 
     fn tree(entries: &[(&str, &str)]) -> HashMap<String, String> {
