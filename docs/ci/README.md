@@ -9,9 +9,15 @@ it gives you and why it is defensible:
   <PR base>` selects from the accumulated dependency graph
   (`.nitro/graph.json`, carried between jobs by the actions cache). A
   focused diff runs its blast radius; a doc-only diff runs ~nothing;
-  anything the graph cannot vouch for -- new files, unknown coverage, a
-  broken previous run -- falls back to the FULL suite automatically. The
-  fallback is printed, never silent.
+  anything the graph cannot vouch for -- an unknown source file, unknown
+  coverage, a broken previous run -- falls back to the FULL suite
+  automatically. The fallback is printed, never silent. Two deliberate
+  narrowings of that rule: a brand-new test file runs itself (it IS the
+  coverage for itself, and it cannot alter what existing tests import),
+  and a file whose measured import-time surface is byte-identical after
+  the edit (a comment or docstring in an `__init__.py` every test
+  imports) does not trigger the fallback -- both still print what they
+  selected and why.
 - **Merges to main run everything, scored.** `nitro run --no-daemon --all`
   forces a full execution and feeds the trust ledger: a full run whose
   failures were all already known increments `verified_full_runs` --
