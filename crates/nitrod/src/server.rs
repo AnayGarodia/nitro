@@ -75,6 +75,103 @@ fn idle_timeout() -> Option<Duration> {
     }
 }
 
+/// How long the daemon must sit quiet before it spends the idle CPU on a
+/// full-suite verification run -- the trust ledger filling itself. The
+/// ledger only grows on `--all` runs, agents rarely volunteer those, and
+/// "can I trust the selection" was the recurring dogfood question; this
+/// answers it with idle time nobody was using. `NITRO_IDLE_VERIFY=off`
+/// disables, `NITRO_IDLE_VERIFY=<seconds>` overrides, `always` keeps the
+/// default delay but lifts the suite-size cap (see `idle_verify_candidate`).
+const DEFAULT_IDLE_VERIFY_AFTER: Duration = Duration::from_secs(120);
+
+fn idle_verify_after() -> Option<Duration> {
+    match std::env::var("NITRO_IDLE_VERIFY").as_deref().map(str::trim) {
+        Ok("off") | Ok("0") => None,
+        Ok("always") => Some(DEFAULT_IDLE_VERIFY_AFTER),
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_secs)
+            .or(Some(DEFAULT_IDLE_VERIFY_AFTER)),
+        Err(_) => Some(DEFAULT_IDLE_VERIFY_AFTER),
+    }
+}
+
+/// Which project (if any) gets this idle period's verification. Eligible:
+/// baseline established (a first-contact project has nothing to verify
+/// against) and not yet verified this quiet period. The suite-size cap is
+/// the UX hinge: a verification HOLDS THE PROJECT LOCK, so a returning
+/// agent's first request waits behind it -- bounded by suite duration. A
+/// recorded full-suite estimate under 60s makes that worst case a bounded
+/// blip; anything larger only verifies under NITRO_IDLE_VERIFY=always. No
+/// recorded durations means no estimate, which reads as "too big" -- the
+/// safe direction for the lock, and one real `--all` fixes it.
+async fn idle_verify_candidate(
+    state: &ProjectState,
+    already_verified: &std::collections::HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    const IDLE_VERIFY_MAX_SUITE_MS: u64 = 60_000;
+    let lift_cap = std::env::var("NITRO_IDLE_VERIFY").as_deref() == Ok("always");
+    let mut state = state.lock().await;
+    for (project, (_, graph)) in state.iter_mut() {
+        if already_verified.contains(project) || !graph.baseline_established() {
+            continue;
+        }
+        let estimate: Option<u64> = full_suite_estimate_ms(graph);
+        let small_enough = matches!(estimate, Some(ms) if ms < IDLE_VERIFY_MAX_SUITE_MS);
+        if small_enough || lift_cap {
+            return Some(project.clone());
+        }
+    }
+    None
+}
+
+/// One full-suite run through the production `--all` path: same scoring,
+/// same trust-ledger increment, same SELECTION ALARM check a user-invoked
+/// `nitro run --all` gets. The result is discarded as display (nobody is
+/// watching) -- its entire effect is the graph: verified_full_runs grows,
+/// standing failures refresh, and the next request's summary line carries
+/// the higher count. Failures here are logged, never raised: a broken idle
+/// verification must not take the daemon down.
+async fn run_idle_verification(project: &Path, state: ProjectState) {
+    let options = RunOptions {
+        targets: Vec::new(),
+        extra_args: Vec::new(),
+        run_all: true,
+        exit_first: false,
+    };
+    let project_str = project.to_string_lossy().to_string();
+    let response = handle_run_with_options(
+        &project_str,
+        None,
+        options,
+        state,
+        worker_run_timeout(),
+        PoolConfig::from_env(),
+    )
+    .await;
+    match response {
+        ClientResponse::RunResult(summary) => {
+            eprintln!(
+                "nitrod: idle verification for {} -- {} tests, {} failed{}",
+                project.display(),
+                summary.selected,
+                summary.failed,
+                summary
+                    .verified_full_runs
+                    .map(|n| format!(", trust ledger now {n}"))
+                    .unwrap_or_default()
+            );
+        }
+        ClientResponse::Error { message } => {
+            eprintln!(
+                "nitrod: idle verification for {} failed: {message}",
+                project.display()
+            );
+        }
+    }
+}
+
 pub async fn serve(socket_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
     if let Some(parent) = socket_path.parent() {
@@ -108,6 +205,14 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
+    // One idle verification per quiet period, per project: reset by any
+    // client activity, so an agent that comes back and edits gets a fresh
+    // one after the next quiet stretch. `exhausted` parks the verify arm
+    // once every known project has had its turn -- without it the arm would
+    // re-fire instantly forever (elapsed stays past the threshold) and spin
+    // the select loop.
+    let mut idle_verified: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut idle_verify_exhausted = false;
     loop {
         // Recomputed every iteration from the last activity mark, so any
         // accept or handler completion pushes the horizon out.
@@ -123,12 +228,28 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
                 None => std::future::pending::<()>().await,
             }
         };
+        let idle_verify_check = async {
+            match idle_verify_after() {
+                Some(after) if !idle_verify_exhausted => {
+                    let elapsed = last_activity
+                        .lock()
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    tokio::time::sleep(after.saturating_sub(elapsed)).await;
+                }
+                _ => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 if let Ok(mut t) = last_activity.lock() {
                     *t = std::time::Instant::now();
                 }
+                // Client activity opens the next quiet period: every project
+                // earns a fresh idle verification after this session's edits.
+                idle_verified.clear();
+                idle_verify_exhausted = false;
                 in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let state = state.clone();
                 let speculation = speculation.clone();
@@ -143,6 +264,23 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
                     }
                     in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
+            }
+            _ = idle_verify_check => {
+                let quiet = in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && last_activity
+                        .lock()
+                        .map(|t| idle_verify_after().is_some_and(|after| t.elapsed() >= after))
+                        .unwrap_or(false);
+                if quiet {
+                    match idle_verify_candidate(&state, &idle_verified).await {
+                        Some(project) => {
+                            idle_verified.insert(project.clone());
+                            run_idle_verification(&project, state.clone()).await;
+                        }
+                        None => idle_verify_exhausted = true,
+                    }
+                }
+                // Not quiet, or nothing eligible: loop and re-arm.
             }
             _ = idle_check => {
                 let quiet = in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
