@@ -1,6 +1,7 @@
 mod check;
 mod ci;
 mod daemon;
+mod draft_test;
 mod graph_seed;
 mod impact;
 mod init;
@@ -110,6 +111,16 @@ enum Commands {
         /// shard's test list is a ready-made `nitro run <ids>` argument set.
         #[arg(long)]
         shards: Option<usize>,
+        /// Turn the test-gap signal into a file: draft a test skeleton for
+        /// this uncovered source file -- repo-convention path and naming,
+        /// one raising stub per public def. Prints to stdout; add --write
+        /// to place it (never overwrites).
+        #[arg(long, value_name = "SOURCE_FILE")]
+        draft_test: Option<String>,
+        /// With --draft-test: write the skeleton at the conventional path
+        /// instead of printing it.
+        #[arg(long)]
+        write: bool,
     },
     /// Run the project's own static checkers -- currently ruff and mypy --
     /// and report one combined verdict. mypy runs through dmypy (its warm
@@ -256,7 +267,13 @@ async fn main() -> anyhow::Result<()> {
             json,
             base_ref,
             shards,
+            draft_test,
+            write,
         } => {
+            if let Some(source_file) = draft_test {
+                draft_test::run(&PathBuf::from("."), &source_file, write)?;
+                return Ok(());
+            }
             let report = impact::query(&PathBuf::from("."), base_ref.as_deref(), shards)?;
             if json {
                 println!("{}", serde_json::json!({ "impact": report }));

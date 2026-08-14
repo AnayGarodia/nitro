@@ -453,6 +453,13 @@ impl DependencyGraph {
 
     /// How many tests this graph has ever recorded coverage for. Reporting
     /// only ("12 of 1189 tests impacted") -- selection never reads a count.
+    /// Every known test id, unordered. Read-only view for callers that mine
+    /// the id set itself (e.g. `--draft-test` reading the repo's test
+    /// placement conventions off it) rather than selecting from it.
+    pub fn all_test_ids(&self) -> impl Iterator<Item = &String> {
+        self.all_tests.iter()
+    }
+
     pub fn test_count(&self) -> usize {
         self.all_tests.len()
     }
