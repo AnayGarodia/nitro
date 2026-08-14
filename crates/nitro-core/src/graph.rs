@@ -193,6 +193,36 @@ pub struct DependencyGraph {
     /// daemon restart cannot forget a known failure either.
     #[serde(default)]
     failing_tests: HashSet<String>,
+    /// Test IDs whose failure has actually been SHOWN to a client and that
+    /// the client has not since been shown passing or told were resolved.
+    /// Distinct from `failing_tests` on purpose: the daemon learns verdicts
+    /// from background work too (speculative pre-runs, idle verification),
+    /// so `failing_tests` tracks what the DAEMON knows while this tracks
+    /// what the CLIENT has been told -- and the difference between them is
+    /// exactly the bookkeeping two real trust bugs came down to. A failure
+    /// shown once and then cleared by a background run must be ANNOUNCED as
+    /// resolved on the next client response, never silently dropped to
+    /// "0 selected, 0 failed" (the blind-eval false green); and a failure
+    /// the daemon discovered in the background but never showed anyone must
+    /// be labeled NEW when the client finally sees it, not "(already failing
+    /// before this change)" (the same eval's mislabeled regression).
+    /// Selection never reads this set -- re-running until pass keys off
+    /// `failing_tests` alone. Persisted, so a daemon restart cannot forget
+    /// what a client was shown either.
+    #[serde(default)]
+    reported_failing: HashSet<String>,
+    /// The most recent BACKGROUND run (speculative pre-run or idle
+    /// verification) completed since the last client contact, if any.
+    /// Recorded by those paths, cleared one-shot at the client boundary.
+    /// Exists to answer the second blind-eval trust finding: a bare
+    /// `nitro run`/`nitro impact` measures change since nitro LAST REACTED
+    /// to the tree, and a background run reacts -- so "0 file(s) changed"
+    /// right after a real edit is correct but reads as broken unless the
+    /// response can say "a background run already covered that edit".
+    /// Persisted so the read-only `nitro impact` (a separate process that
+    /// only ever loads graph.json) can print it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_background_run: Option<crate::protocol::BackgroundRunNote>,
     /// Set when the last real pytest invocation could not complete -- most
     /// importantly a COLLECTION failure (a test file that no longer imports),
     /// which produces no test items, no verdicts, and therefore nothing the
@@ -710,6 +740,80 @@ impl DependencyGraph {
             .filter(|t| self.all_tests.contains(*t))
     }
 
+    /// See the `reported_failing` field: has this test's failure been shown
+    /// to a client and not since been shown/announced resolved? The one
+    /// consumer outside this module is failure attribution (`nitrod::run`),
+    /// whose "(already failing before this change)" label must mean "YOU
+    /// were already told about this", not "the daemon already knew".
+    pub fn reported_failing_contains(&self, test_id: &str) -> bool {
+        self.reported_failing.contains(test_id)
+    }
+
+    /// The client-boundary update for `reported_failing`, called once per
+    /// response that actually reaches a client. `shown` is exactly what that
+    /// response tells the client, id by id: executed and cached verdicts,
+    /// with failures marked false.
+    ///
+    /// Returns the ids to ANNOUNCE as resolved in the background: previously
+    /// reported as failing, not failing now, and not part of this response's
+    /// own results (a test this response re-ran and showed passing needs no
+    /// second announcement). The set itself then updates from the response's
+    /// own contents -- never a wholesale sync to `failing_tests`, because a
+    /// targeted run's response says nothing about tests outside its targets,
+    /// and marking a background-discovered failure "shown" without it ever
+    /// appearing in a response would recreate the mislabel this exists to
+    /// fix.
+    pub fn reconcile_reported_failures(&mut self, shown: &HashMap<String, bool>) -> Vec<String> {
+        let mut resolved: Vec<String> = self
+            .reported_failing
+            .iter()
+            .filter(|id| !self.failing_tests.contains(*id) && !shown.contains_key(*id))
+            .cloned()
+            .collect();
+        resolved.sort();
+        let mut updated = self.reported_failing.clone();
+        for id in &resolved {
+            updated.remove(id);
+        }
+        for (id, passed) in shown {
+            if *passed {
+                updated.remove(id);
+            } else {
+                updated.insert(id.clone());
+            }
+        }
+        if updated != self.reported_failing {
+            self.reported_failing = updated;
+            self.dirty = true;
+        }
+        resolved
+    }
+
+    /// See the `last_background_run` field. Recording is last-writer-wins:
+    /// the note answers "what has nitro already reacted to since you last
+    /// asked", and the newest background run is that answer.
+    pub fn record_background_run(&mut self, note: crate::protocol::BackgroundRunNote) {
+        if self.last_background_run.as_ref() != Some(&note) {
+            self.last_background_run = Some(note);
+            self.dirty = true;
+        }
+    }
+
+    /// See the `last_background_run` field.
+    pub fn last_background_run(&self) -> Option<&crate::protocol::BackgroundRunNote> {
+        self.last_background_run.as_ref()
+    }
+
+    /// One-shot consumption at the client boundary: once a client response
+    /// has had the chance to carry the note, the next background run starts
+    /// a fresh story.
+    pub fn clear_background_run(&mut self) {
+        if self.last_background_run.is_some() {
+            self.last_background_run = None;
+            self.dirty = true;
+        }
+    }
+
     /// Selects tests impacted by `changed_files`. If every changed file is one the
     /// graph has coverage data for, only the tests covering those files are
     /// selected. If ANY changed file is unknown to the graph -- or the graph has no
@@ -956,6 +1060,11 @@ impl DependencyGraph {
     pub fn prune_test(&mut self, test_id: &str) {
         self.dirty = true;
         self.failing_tests.remove(test_id);
+        // A confirmed-gone test has nothing left to resolve or announce: a
+        // deleted failing test is not "fixed in the background", it's gone,
+        // and leaving it here would announce a resolution for an id no run
+        // can ever show again.
+        self.reported_failing.remove(test_id);
         self.all_tests.remove(test_id);
         for tests in self.file_to_tests.values_mut() {
             tests.remove(test_id);
@@ -1297,6 +1406,53 @@ mod tests {
         let g2 = DependencyGraph::from_json(&json).unwrap();
         let result = g2.impacted_tests(&["src/foo.py".to_string()]);
         assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+    }
+
+    /// The client-shown failure state and the background-run note must
+    /// survive a daemon restart exactly like the failing set does: a
+    /// `reported_failing` held only in memory would re-mislabel every
+    /// failure it tracked, and a note that vanished on restart would
+    /// re-break the "0 selected after a real edit" explanation.
+    #[test]
+    fn reported_failures_and_background_note_round_trip_through_json() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_verdict("test_a", false);
+        g.reconcile_reported_failures(&HashMap::from([("test_a".to_string(), false)]));
+        g.record_background_run(crate::protocol::BackgroundRunNote {
+            changed_files: vec!["src/foo.py".to_string()],
+            selected: 7,
+            failed: 1,
+            run_all: false,
+        });
+
+        let g2 = DependencyGraph::from_json(&g.to_json()).unwrap();
+        assert!(g2.reported_failing_contains("test_a"));
+        assert_eq!(g2.last_background_run(), g.last_background_run());
+        assert_eq!(g2.last_background_run().unwrap().selected, 7);
+    }
+
+    /// The false-green announcement contract at the graph level: reported +
+    /// no-longer-failing + not in this response = announced resolved, and
+    /// the announcement empties the slot so it happens exactly once.
+    #[test]
+    fn reconcile_announces_a_background_resolution_exactly_once() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_red", &["src/foo.py".to_string()]);
+        g.record_verdict("test_red", false);
+        assert!(g
+            .reconcile_reported_failures(&HashMap::from([("test_red".to_string(), false)]))
+            .is_empty());
+        // A background run clears the failure without any client seeing it.
+        g.record_verdict("test_red", true);
+
+        let resolved = g.reconcile_reported_failures(&HashMap::new());
+        assert_eq!(resolved, vec!["test_red".to_string()]);
+        assert!(
+            g.reconcile_reported_failures(&HashMap::new()).is_empty(),
+            "announced once, then quiet"
+        );
+        assert!(!g.reported_failing_contains("test_red"));
     }
 
     // --- per-file content hashes: "changed since nitro's own last run" ---

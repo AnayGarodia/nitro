@@ -145,13 +145,14 @@ async fn run_idle_verification(project: &Path, state: ProjectState) {
         &project_str,
         None,
         options,
-        state,
+        state.clone(),
         worker_run_timeout(),
         PoolConfig::from_env(),
     )
     .await;
     match response {
         ClientResponse::RunResult(summary) => {
+            record_background_run_note(project, &state, &summary, true).await;
             eprintln!(
                 "nitrod: idle verification for {} -- {} tests, {} failed{}",
                 project.display(),
@@ -429,11 +430,12 @@ async fn handle_run(
                     if let ClientResponse::RunResult(summary) = &mut response {
                         let elapsed_ms = request_started.elapsed().as_millis() as u64;
                         let (this_run, saved, runs) =
-                            record_session_saving(&project, state, elapsed_ms).await;
+                            record_session_saving(&project, state.clone(), elapsed_ms).await;
                         summary.session_this_run_saved_ms = this_run;
                         summary.session_saved_ms = saved;
                         summary.session_runs = runs;
                     }
+                    finalize_client_response(&project, &state, &mut response).await;
                     return response;
                 }
             }
@@ -460,7 +462,8 @@ async fn handle_run(
                     if let ClientResponse::RunResult(summary) = &mut response {
                         summary.speculative = true;
                     }
-                    speculation.rearm(&project, state);
+                    speculation.rearm(&project, state.clone());
+                    finalize_client_response(&project, &state, &mut response).await;
                     return response;
                 }
             }
@@ -489,13 +492,46 @@ async fn handle_run(
         if let ClientResponse::RunResult(summary) = &mut response {
             let elapsed_ms = request_started.elapsed().as_millis() as u64;
             let (this_run, saved, runs) =
-                record_session_saving(&project, state, elapsed_ms).await;
+                record_session_saving(&project, state.clone(), elapsed_ms).await;
             summary.session_this_run_saved_ms = this_run;
             summary.session_saved_ms = saved;
             summary.session_runs = runs;
         }
     }
+    finalize_client_response(&project, &state, &mut response).await;
     response
+}
+
+/// The one place responses leave the daemon toward a client: applies
+/// `run::finalize_client_summary` (background-resolved announcement,
+/// reported-failing update, background-note delivery -- see its doc) against
+/// the project's live graph and persists the result. Background paths
+/// (speculative pre-runs, idle verification) call `handle_run_with_options`
+/// directly and never come through here -- that asymmetry IS the fix: the
+/// daemon may learn in the background, but "what the client has been shown"
+/// only ever changes when a client is actually shown something.
+///
+/// A project absent from the state map (possible in theory for a claimed
+/// response on a daemon that somehow never ran the full path) just skips the
+/// bookkeeping -- the next real run repairs it.
+async fn finalize_client_response(
+    project: &Path,
+    state: &ProjectState,
+    response: &mut ClientResponse,
+) {
+    let ClientResponse::RunResult(summary) = response else {
+        return;
+    };
+    let mut state = state.lock().await;
+    let Some((_, graph)) = state.get_mut(project) else {
+        return;
+    };
+    run::finalize_client_summary(graph, summary);
+    // Persisted at the boundary, not left to the next run's save: a
+    // `reported_failing` update held only in memory dies with the daemon and
+    // re-mislabels every failure it tracked. `persist::save` skips the write
+    // when nothing actually changed.
+    let _ = crate::persist::save(project, graph);
 }
 
 /// This daemon's running "time saved" ledger, per project. See
@@ -559,7 +595,42 @@ pub(crate) async fn handle_run_for_speculation(
     project_path: &str,
     state: SharedProjectState,
 ) -> ClientResponse {
-    handle_run_with_timeout(project_path, None, state, worker_run_timeout()).await
+    let response =
+        handle_run_with_timeout(project_path, None, state.clone(), worker_run_timeout()).await;
+    if let ClientResponse::RunResult(summary) = &response {
+        record_background_run_note(&PathBuf::from(project_path), &state, summary, false).await;
+    }
+    response
+}
+
+/// Records what a BACKGROUND run just did (see
+/// `DependencyGraph::last_background_run`), so the next client interaction
+/// with an already-reacted-to tree can say what happened instead of a bare
+/// "0 selected". Only the two background paths call this; a run a client is
+/// waiting on needs no note about itself.
+async fn record_background_run_note(
+    project: &Path,
+    state: &ProjectState,
+    summary: &nitro_core::protocol::RunSummary,
+    run_all: bool,
+) {
+    // A run that reacted to nothing explains nothing: re-arming on an
+    // unchanged tree (the confirming pre-run after a claim) must not
+    // overwrite the note that still describes the last REAL reaction.
+    if !run_all && summary.selected == 0 {
+        return;
+    }
+    let mut state = state.lock().await;
+    let Some((_, graph)) = state.get_mut(project) else {
+        return;
+    };
+    graph.record_background_run(nitro_core::protocol::BackgroundRunNote {
+        changed_files: summary.changed_files.clone(),
+        selected: summary.selected,
+        failed: summary.failed,
+        run_all,
+    });
+    let _ = crate::persist::save(project, graph);
 }
 
 /// At most this many failures are retried; past it, the edit is just broken
@@ -4523,7 +4594,17 @@ mod failure_attribution_tests {
         let timeout = std::time::Duration::from_secs(60);
         let run = |state: ProjectState| {
             let path = dir.to_string_lossy().to_string();
-            async move { handle_run_with_timeout(&path, None, state, timeout).await }
+            let project = dir.clone();
+            async move {
+                let mut response =
+                    handle_run_with_timeout(&path, None, state.clone(), timeout).await;
+                // This test asserts CLIENT-facing labels (`previously_failing`
+                // now means "this failure was already shown to you"), so each
+                // response passes through the same boundary step `handle_run`
+                // applies to everything a client receives.
+                finalize_client_response(&project, &state, &mut response).await;
+                response
+            }
         };
         let expect = |response: ClientResponse, label: &str| match response {
             ClientResponse::RunResult(s) => s,

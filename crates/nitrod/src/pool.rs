@@ -1374,6 +1374,7 @@ mod tests {
             failure_detail: None,
             flaky: false,
             previously_failing: false,
+            known_failing_before: false,
             suspect_changes: vec![],
             reverting_would_fix: false,
             same_failure_as: None,

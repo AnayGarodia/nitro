@@ -12,3 +12,4 @@ python/.pytest_cache/
 # machine's pinned resolution is not a fact about the project.
 python/uv.lock
 .worktrees/
+__pycache__/

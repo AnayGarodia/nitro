@@ -59,6 +59,14 @@ pub struct ImpactReport {
     /// cache-served tests (they cost nothing to "run" anywhere).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shards: Option<Vec<ShardPlan>>,
+    /// The last background run (speculative pre-run or idle verification)
+    /// the daemon completed since a client last interacted, read straight
+    /// from the persisted graph (never cleared here -- impact is read-only).
+    /// This is the answer to the recurring "0 file(s) changed after a real
+    /// edit" confusion: a bare query measures change since nitro LAST
+    /// REACTED to the tree, and a background run reacts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_run: Option<nitro_core::protocol::BackgroundRunNote>,
     /// Changed files that NO known test executes -- the test-gap signal. For
     /// an agent this is often the more important half of the impact answer:
     /// "which tests re-run" says what is protected, this says what is NOT.
@@ -80,7 +88,11 @@ pub struct ShardPlan {
     pub tests: Vec<String>,
 }
 
-pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>) -> Result<ImpactReport> {
+pub fn query(
+    project_path: &Path,
+    base_ref: Option<&str>,
+    shards: Option<usize>,
+) -> Result<ImpactReport> {
     let graph = nitrod::persist::load(project_path);
     let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
 
@@ -114,6 +126,13 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
         vec![]
     };
 
+    // Only meaningful for the bare, consumable-delta question: a --base-ref
+    // query is anchored to git and background runs don't move that anchor.
+    let background_run = if base_ref.is_none() {
+        graph.last_background_run().cloned()
+    } else {
+        None
+    };
     let selection = run::select(&scan, &graph);
     let report = match run::plan(selection, &graph, scan.scanned_hashes()) {
         RunPlan::NothingToRun => ImpactReport {
@@ -124,6 +143,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
             cached: vec![],
             fallback_reason: None,
             shards: None,
+            background_run: background_run.clone(),
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::Fallback(reason) => ImpactReport {
@@ -138,6 +158,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
             fallback_reason: Some(reason),
             // A fallback has no list to split; the reason line IS the answer.
             shards: None,
+            background_run: background_run.clone(),
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::AllCached(cached) => ImpactReport {
@@ -148,6 +169,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
             cached,
             fallback_reason: None,
             shards: None,
+            background_run: background_run.clone(),
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::Selective { to_run, cached_ids } => {
@@ -165,6 +187,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
                 cached: cached_ids,
                 fallback_reason: None,
                 shards: shard_plans,
+                background_run,
                 changed_files_without_coverage,
             }
         }
@@ -172,7 +195,10 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
     Ok(report)
 }
 
-pub fn print_human(report: &ImpactReport) {
+/// `base_ref_used` gates the delta-semantics explainer: a `--base-ref` query
+/// already asked the git-anchored question, so "measured since nitro last
+/// reacted" would be describing the other mode.
+pub fn print_human(report: &ImpactReport, base_ref_used: bool) {
     println!(
         "{} file(s) changed, {} of {} known test(s) impacted",
         report.changed_files.len(),
@@ -187,6 +213,38 @@ pub fn print_human(report: &ImpactReport) {
             "  (all {} are previously-failing tests -- a failure stays selected on \
              every run until it passes)",
             report.selected
+        );
+    }
+    // The delta-semantics explainer (a real blind evaluation read "0 file(s)
+    // changed" on a genuine uncommitted edit as broken, 7+ times): a bare
+    // query measures change since nitro LAST REACTED to the tree -- and the
+    // daemon's background pre-runs react. Name what already happened, and
+    // point at the git-anchored question for anyone who meant that instead.
+    if report.changed_files.is_empty() && !base_ref_used {
+        if let Some(note) = &report.background_run {
+            if note.run_all {
+                println!(
+                    "  the daemon already verified this tree in the background: full suite, \
+                     {} test(s), {} failed",
+                    note.selected, note.failed
+                );
+            } else {
+                println!(
+                    "  the daemon already reacted to your last edit in the background{}: \
+                     {} test(s), {} failed",
+                    if note.changed_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", note.changed_files.join(", "))
+                    },
+                    note.selected,
+                    note.failed
+                );
+            }
+        }
+        println!(
+            "  (changes are measured since nitro last reacted to this tree, not against \
+             git -- for a git diff view: nitro impact --base-ref HEAD)"
         );
     }
     // The test-gap signal prints in every state, including fallback: "this

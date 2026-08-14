@@ -25,13 +25,26 @@ pub struct TestResult {
     /// flake again, and a cached pass would report it without running).
     #[serde(default)]
     pub flaky: bool,
-    /// Set by the DAEMON, never by the worker: this test was already failing
-    /// before the current change -- it entered this run's selection from the
-    /// standing-failure set, not because the edit touched it. The distinction
-    /// an agent needs from a failure report is "did I just break this or was
-    /// it broken when I got here", and this is the second half of that answer.
+    /// Set by the DAEMON, never by the worker: this test's failure had
+    /// already been SHOWN to the client before the current change (see
+    /// `DependencyGraph::reported_failing` -- what the client has been told,
+    /// not merely what the daemon knows; a failure a background pre-run
+    /// discovered but never surfaced is still NEW here). The distinction an
+    /// agent needs from a failure report is "did I just break this or was it
+    /// broken when I got here", and this is the second half of that answer.
     #[serde(default)]
     pub previously_failing: bool,
+    /// Daemon-internal only, never serialized: was this test in the graph's
+    /// `failing_tests` set before this run's verdicts were recorded -- i.e.
+    /// did the DAEMON already know it was failing, whether or not any client
+    /// had been shown it. The trust ledger keys off this (a `--all` run whose
+    /// failures were all already daemon-known has confirmed selection, even
+    /// if a client never asked in between), while `previously_failing` above
+    /// carries the client-facing label. Splitting them is what lets a
+    /// background-discovered failure read as NEW to the agent without
+    /// blocking the ledger.
+    #[serde(skip)]
+    pub known_failing_before: bool,
     /// Set by the DAEMON, never by the worker: for a NEW failure, the places
     /// this run's edit touched that the failing test actually executed through
     /// -- `"file.py::function_name"` for an edited/new `def` the test ran,
@@ -345,6 +358,41 @@ pub struct RunSummary {
     /// without tracking anything between invocations.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub session_this_run_saved_ms: u64,
+    /// Test IDs whose failure was shown to the client on an earlier run and
+    /// that now pass -- verified by a background run (speculative pre-run or
+    /// idle verification), not by anything this response itself executed.
+    /// Set at the client boundary from `DependencyGraph::reported_failing`.
+    /// This is the anti-false-green field: a failure surfaced once must
+    /// either stay red in later responses or be ANNOUNCED resolved here --
+    /// a silent "0 selected, 0 failed" after a red run is the exact trust
+    /// failure a blind evaluation confirmed against a real repo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_resolved: Vec<String>,
+    /// Set on a plain run that selected nothing, when a background run has
+    /// completed since the last client contact: what that background run
+    /// already did. "0 selected" right after a real edit is correct -- a
+    /// bare run measures change since nitro LAST REACTED, and the background
+    /// run reacted -- but without this context it reads as nitro ignoring
+    /// the edit. Cleared one-shot at the boundary either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_note: Option<BackgroundRunNote>,
+}
+
+/// What one background run (speculative pre-run or idle verification) did,
+/// for the "you asked about a tree nitro already reacted to" explanations --
+/// see `RunSummary::background_note` and `DependencyGraph::last_background_run`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackgroundRunNote {
+    /// The changed files that drove the background run's selection. Empty on
+    /// an idle full-suite verification (nothing changed; that's the point).
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub selected: usize,
+    pub failed: usize,
+    /// True when the background run was an idle full-suite verification
+    /// rather than an edit-driven pre-run.
+    #[serde(default)]
+    pub run_all: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

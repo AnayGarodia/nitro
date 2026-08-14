@@ -499,10 +499,16 @@ pub fn score_full_run(
     would_have_run: Option<&std::collections::HashSet<String>>,
 ) -> ClientResponse {
     if let ClientResponse::RunResult(summary) = &mut response {
+        // Keyed off DAEMON knowledge (`known_failing_before`), not the
+        // client-facing `previously_failing` label: the ledger asks whether
+        // the full suite agreed with what selection already knew, and a
+        // failure a background pre-run discovered (but no client was shown
+        // yet) was known -- selection was already re-running it. The
+        // client-facing label deliberately calls that same failure NEW.
         let new_failures: Vec<&str> = summary
             .failures
             .iter()
-            .filter(|f| !f.previously_failing)
+            .filter(|f| !f.known_failing_before)
             .map(|f| f.id.as_str())
             .collect();
         if new_failures.is_empty() {
@@ -676,7 +682,14 @@ fn attribute_failures(
     worker_response: &mut WorkerResponse,
     scan: Option<&WorkingTreeScan>,
 ) {
-    let previously_failing: HashSet<&String> = graph.known_failing().collect();
+    // Two "already failing" questions, answered separately (see the two
+    // fields' docs in protocol.rs). The daemon-knowledge set feeds the trust
+    // ledger; the client-facing "(already failing before this change)" label
+    // keys off what the client was actually SHOWN -- background pre-runs
+    // record verdicts before any client sees them, and labeling a
+    // just-introduced regression "already failing" because a speculation got
+    // there first told a real evaluation agent to disregard its own bug.
+    let previously_known: HashSet<&String> = graph.known_failing().collect();
     let changed_files: HashSet<String> = scan
         .map(|s| {
             nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &s.hashes)
@@ -695,7 +708,8 @@ fn attribute_failures(
         if result.passed || !result.executed {
             continue;
         }
-        if previously_failing.contains(&result.id) {
+        result.known_failing_before = previously_known.contains(&result.id);
+        if graph.reported_failing_contains(&result.id) {
             result.previously_failing = true;
             continue;
         }
@@ -1062,6 +1076,52 @@ pub fn apply_run_result(
     })
 }
 
+/// The client boundary's bookkeeping, applied to every `RunResult` that
+/// actually reaches a client (and ONLY those -- speculative pre-runs and
+/// idle verifications never come through here). This is the second half of
+/// the false-green fix; see `DependencyGraph::reported_failing` for the
+/// state it maintains and the two trust bugs it exists for.
+///
+/// Three things happen, in order:
+/// 1. `background_resolved` is computed: previously-reported failures that
+///    now pass without appearing in this response's own results. The blind
+///    eval's confirmed false green was exactly this set going unannounced --
+///    61 failures shown once, cleared by a background full run, and the next
+///    bare `nitro run` answering "0 selected, 0 failed" as if they had never
+///    existed.
+/// 2. `reported_failing` updates from this response's own contents (never a
+///    wholesale sync -- see `reconcile_reported_failures`).
+/// 3. A plain response that selected nothing picks up the pending
+///    background-run note (a bare run measures change since nitro LAST
+///    REACTED, and a background run reacts -- without the note, "0 selected"
+///    after a real edit reads as the edit being ignored), and the note is
+///    consumed either way.
+///
+/// The caller owns persistence: this mutates the graph, and a
+/// `reported_failing` update that lives only in memory would be forgotten by
+/// a daemon restart and re-mislabel everything it tracked.
+pub fn finalize_client_summary(
+    graph: &mut DependencyGraph,
+    summary: &mut nitro_core::protocol::RunSummary,
+) {
+    let mut shown: HashMap<String, bool> = HashMap::new();
+    for id in &summary.executed_test_ids {
+        shown.insert(id.clone(), true);
+    }
+    for id in &summary.cached_test_ids {
+        shown.insert(id.clone(), true);
+    }
+    // Failures last, overriding the executed-passes default above.
+    for failure in &summary.failures {
+        shown.insert(failure.id.clone(), false);
+    }
+    summary.background_resolved = graph.reconcile_reported_failures(&shown);
+    if summary.selected == 0 {
+        summary.background_note = graph.last_background_run().cloned();
+    }
+    graph.clear_background_run();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,14 +1319,15 @@ mod score_full_run_tests {
     use super::*;
     use nitro_core::protocol::TestResult;
 
-    fn failure(id: &str, previously_failing: bool) -> TestResult {
+    fn failure(id: &str, already_failing: bool) -> TestResult {
         TestResult {
             id: id.to_string(),
             passed: false,
             duration_ms: 1,
             failure_detail: None,
             flaky: false,
-            previously_failing,
+            previously_failing: already_failing,
+            known_failing_before: already_failing,
             suspect_changes: vec![],
             reverting_would_fix: false,
             same_failure_as: None,
@@ -1348,6 +1409,12 @@ mod score_full_run_tests {
             &pre_edit_hashes,
         );
         graph.record_verdict("tests/test_a.py::test_standing_red", false);
+        // ...and the client has been SHOWN that failure (the label now keys
+        // off reported-to-client, not merely daemon-known -- see
+        // attribute_failures).
+        let shown: HashMap<String, bool> =
+            [("tests/test_a.py::test_standing_red".to_string(), false)].into();
+        graph.reconcile_reported_failures(&shown);
 
         let mut response = WorkerResponse {
             results: vec![
@@ -1468,5 +1535,198 @@ mod score_full_run_tests {
             .as_deref()
             .expect("the one signature that means selection missed a dependency");
         assert!(alarm.contains("test_a.py::test_new_red"), "{alarm}");
+    }
+}
+
+/// The two blind-eval trust defects, pinned at the unit level: the daemon
+/// learning a verdict in the background is not the same event as the client
+/// being told, and everything here tests the seam between the two. See
+/// `DependencyGraph::reported_failing` and `finalize_client_summary`.
+#[cfg(test)]
+mod client_boundary_tests {
+    use super::*;
+    use nitro_core::protocol::{BackgroundRunNote, RunSummary, TestResult, WorkerResponse};
+
+    fn failure(id: &str) -> TestResult {
+        TestResult {
+            id: id.to_string(),
+            passed: false,
+            duration_ms: 1,
+            failure_detail: None,
+            flaky: false,
+            previously_failing: false,
+            known_failing_before: false,
+            suspect_changes: vec![],
+            reverting_would_fix: false,
+            same_failure_as: None,
+            executed: true,
+        }
+    }
+
+    fn shown_failing(id: &str) -> HashMap<String, bool> {
+        [(id.to_string(), false)].into()
+    }
+
+    /// The eval's mislabeled regression: with `.testmondata-wal` churn in the
+    /// tree, a speculative run discovered 16 brand-new failures (recording
+    /// them into `failing_tests`) before the client's own fallback run --
+    /// which then called them "(already failing before this change)". The
+    /// client-facing label must key off what the client was SHOWN.
+    #[test]
+    fn a_daemon_known_but_never_reported_failure_is_labeled_new_to_the_client() {
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("t.py::shown", &["src/a.py".to_string()]);
+        graph.record_coverage("t.py::background_only", &["src/a.py".to_string()]);
+        // Both failing as far as the daemon knows...
+        graph.record_verdict("t.py::shown", false);
+        graph.record_verdict("t.py::background_only", false);
+        // ...but only one was ever in a client response.
+        graph.reconcile_reported_failures(&shown_failing("t.py::shown"));
+
+        let mut response = WorkerResponse {
+            results: vec![failure("t.py::shown"), failure("t.py::background_only")],
+            ..Default::default()
+        };
+        attribute_failures(&graph, &mut response, None);
+
+        assert!(response.results[0].previously_failing, "{:?}", response.results[0]);
+        assert!(
+            !response.results[1].previously_failing,
+            "the client never saw this failure -- it is NEWS: {:?}",
+            response.results[1]
+        );
+        assert!(
+            response.results[1].known_failing_before,
+            "the trust ledger's view is daemon knowledge, which did know: {:?}",
+            response.results[1]
+        );
+    }
+
+    /// The eval's confirmed false green: 61 failures shown once, cleared by
+    /// a background full run, and the very next bare `nitro run` answering
+    /// "0 selected, 0 passed, 0 failed" as if they had never existed. A
+    /// resolution must be announced -- exactly once.
+    #[test]
+    fn a_background_resolved_failure_is_announced_once_never_silently_dropped() {
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("t.py::red", &["src/a.py".to_string()]);
+        graph.record_verdict("t.py::red", false);
+        graph.reconcile_reported_failures(&shown_failing("t.py::red"));
+        // A background run (never through the client boundary) sees it pass.
+        graph.record_verdict("t.py::red", true);
+
+        // The next bare run selects nothing -- previously the silent 0/0/0.
+        let mut summary = RunSummary::default();
+        finalize_client_summary(&mut graph, &mut summary);
+        assert_eq!(
+            summary.background_resolved,
+            vec!["t.py::red".to_string()],
+            "a reported failure that quietly started passing must be announced"
+        );
+
+        let mut second = RunSummary::default();
+        finalize_client_summary(&mut graph, &mut second);
+        assert!(
+            second.background_resolved.is_empty(),
+            "announced once, then done: {second:?}"
+        );
+    }
+
+    /// A pass this response itself shows needs no second announcement -- the
+    /// agent fixed the code, this run re-ran the test, "passed" is the whole
+    /// story.
+    #[test]
+    fn a_pass_shown_by_this_response_is_not_double_announced() {
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("t.py::red", &["src/a.py".to_string()]);
+        graph.record_verdict("t.py::red", false);
+        graph.reconcile_reported_failures(&shown_failing("t.py::red"));
+        graph.record_verdict("t.py::red", true);
+
+        let mut summary = RunSummary {
+            selected: 1,
+            passed: 1,
+            executed_test_ids: vec!["t.py::red".to_string()],
+            ..Default::default()
+        };
+        finalize_client_summary(&mut graph, &mut summary);
+        assert!(
+            summary.background_resolved.is_empty(),
+            "it passed IN this response -- announcing it again is a second claim: {summary:?}"
+        );
+        assert!(
+            !graph.reported_failing_contains("t.py::red"),
+            "shown passing, so it leaves the reported set"
+        );
+    }
+
+    /// The wholesale-sync trap: a targeted run's response says nothing about
+    /// tests outside its targets, so it must neither mark a
+    /// background-discovered failure as "shown" nor un-report a still-red
+    /// one it didn't run.
+    #[test]
+    fn a_targeted_response_says_nothing_about_tests_outside_its_targets() {
+        let mut graph = DependencyGraph::new();
+        for id in ["t.py::reported_red", "t.py::background_red", "t.py::target"] {
+            graph.record_coverage(id, &["src/a.py".to_string()]);
+        }
+        graph.record_verdict("t.py::reported_red", false);
+        graph.reconcile_reported_failures(&shown_failing("t.py::reported_red"));
+        // Background work discovers another failure the client never saw.
+        graph.record_verdict("t.py::background_red", false);
+
+        // Client runs an unrelated target, which passes.
+        let mut summary = RunSummary {
+            selected: 1,
+            passed: 1,
+            executed_test_ids: vec!["t.py::target".to_string()],
+            ..Default::default()
+        };
+        finalize_client_summary(&mut graph, &mut summary);
+
+        assert!(summary.background_resolved.is_empty(), "{summary:?}");
+        assert!(
+            graph.reported_failing_contains("t.py::reported_red"),
+            "still red, still reported -- untouched by an unrelated response"
+        );
+        assert!(
+            !graph.reported_failing_contains("t.py::background_red"),
+            "never in any response, so never marked as shown"
+        );
+    }
+
+    /// The consumable-delta note: recorded by a background run, delivered on
+    /// the next zero-selected client response, consumed either way.
+    #[test]
+    fn the_background_note_is_delivered_on_a_zero_selected_response_and_consumed() {
+        let mut graph = DependencyGraph::new();
+        graph.record_background_run(BackgroundRunNote {
+            changed_files: vec!["src/a.py".to_string()],
+            selected: 254,
+            failed: 0,
+            run_all: false,
+        });
+
+        let mut summary = RunSummary::default();
+        finalize_client_summary(&mut graph, &mut summary);
+        let note = summary.background_note.expect("a 0-selected response carries the note");
+        assert_eq!(note.selected, 254);
+        assert!(graph.last_background_run().is_none(), "consumed at the boundary");
+
+        // A response with real work of its own consumes the note silently.
+        graph.record_background_run(BackgroundRunNote {
+            changed_files: vec![],
+            selected: 3,
+            failed: 0,
+            run_all: false,
+        });
+        let mut busy = RunSummary {
+            selected: 3,
+            passed: 3,
+            ..Default::default()
+        };
+        finalize_client_summary(&mut graph, &mut busy);
+        assert!(busy.background_note.is_none(), "{busy:?}");
+        assert!(graph.last_background_run().is_none());
     }
 }

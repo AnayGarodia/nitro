@@ -23,7 +23,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run tests impacted by the current changes.
+    /// Run tests impacted by the current changes. "Changed" means changed
+    /// since nitro LAST REACTED to this tree -- and the daemon's background
+    /// pre-runs react too, so a bare run right after an edit can honestly
+    /// answer "0 selected" with a note about the background run that already
+    /// covered it. For change-vs-git semantics, use --base-ref.
     Run {
         #[arg(short = 'v', long)]
         verbose: bool,
@@ -45,6 +49,11 @@ enum Commands {
         /// working unchanged.
         #[arg(long)]
         json: bool,
+        /// Compute impact against a git ref (`HEAD`, `main`, a SHA) instead
+        /// of against nitro's own last reaction to the tree. This is the
+        /// stateless, repeatable question: the same uncommitted edit keeps
+        /// answering the same way however many times you ask, because git is
+        /// the anchor and background runs don't move it.
         #[arg(long)]
         base_ref: Option<String>,
         /// Select and run impacted tests without a background `nitrod` daemon
@@ -100,12 +109,20 @@ enum Commands {
     /// anything: no worker, no pytest, no writes -- the same selection code
     /// `nitro run` uses, answered in milliseconds from `.nitro/graph.json`.
     /// Built for agents planning an edit ("what's the blast radius of
-    /// touching this file?") before paying for a real run.
+    /// touching this file?") before paying for a real run. Like `nitro run`,
+    /// "changed" means changed since nitro LAST REACTED to the tree
+    /// (background pre-runs react too) -- "0 file(s) changed" on a real edit
+    /// usually means a background run already covered it, and the output
+    /// says so. Use --base-ref HEAD for the git-anchored question.
     Impact {
         /// Emit the report as one JSON object (`{"impact": {...}}`) instead
         /// of human-oriented lines.
         #[arg(long)]
         json: bool,
+        /// Compute impact against a git ref (`HEAD`, `main`, a SHA) instead
+        /// of against nitro's own last reaction to the tree -- stateless and
+        /// repeatable: the same uncommitted edit answers the same way every
+        /// time, because background runs don't move a git anchor.
         #[arg(long)]
         base_ref: Option<String>,
         /// Pack the would-run tests into N duration-balanced shards for a CI
@@ -308,7 +325,7 @@ async fn main() -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::json!({ "impact": report }));
             } else {
-                impact::print_human(&report);
+                impact::print_human(&report, base_ref.is_some());
             }
         }
         Commands::Check { json } => {
@@ -487,6 +504,74 @@ fn render_response(response: ClientResponse, verbose: bool, exitfirst: bool) -> 
                     "  pre-run in the background when the tree last changed -- \
                      results are for exactly this content"
                 );
+            }
+            // The anti-false-green line: a failure shown on an earlier run
+            // that a background run has since observed passing must be
+            // ANNOUNCED, never silently dropped from the next summary. States
+            // the fact, not the cause -- the agent may have fixed it (and the
+            // background run verified the fix), or it may be a failure that
+            // only reproduces as a subset (test-order dependence).
+            if !summary.background_resolved.is_empty() {
+                const RESOLVED_SHOWN: usize = 5;
+                let shown: Vec<&str> = summary
+                    .background_resolved
+                    .iter()
+                    .take(RESOLVED_SHOWN)
+                    .map(String::as_str)
+                    .collect();
+                let more = summary.background_resolved.len() - shown.len();
+                let suffix = if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  RESOLVED: {} previously-reported failure(s) now pass, verified by a \
+                     background run: {}{suffix}",
+                    summary.background_resolved.len(),
+                    shown.join(", ")
+                );
+                println!(
+                    "       if you didn't change code to fix them, they may only fail as a \
+                     subset -- `nitro bisect-order <id>` checks test-order dependence"
+                );
+            }
+            // The consumable-delta explainer: a plain run measures change
+            // since nitro LAST REACTED to the tree, and background pre-runs
+            // react. Without this, "0 selected" right after a real edit
+            // reads as the edit being ignored.
+            if let Some(note) = &summary.background_note {
+                if note.run_all {
+                    println!(
+                        "  0 selected because nothing changed since nitro's last reaction -- \
+                         an idle full-suite verification already ran {} test(s) ({} failed)",
+                        note.selected, note.failed
+                    );
+                } else {
+                    let files: Vec<&str> = note
+                        .changed_files
+                        .iter()
+                        .take(3)
+                        .map(String::as_str)
+                        .collect();
+                    let more = note.changed_files.len() - files.len();
+                    let suffix = if more > 0 {
+                        format!(" (+{more} more)")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  0 selected because a background pre-run already reacted to your \
+                         last edit{}: {} test(s), {} failed",
+                        if files.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({}{suffix})", files.join(", "))
+                        },
+                        note.selected,
+                        note.failed
+                    );
+                }
             }
             // The "why" line the feedback sessions asked for, kept to ONE
             // line: which changed files drove this selection. Only present on

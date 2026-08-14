@@ -213,7 +213,6 @@ const NEVER_SCANNED_COMPONENTS: &[&str] = &[
     "__pycache__",
     ".pytest_cache",
     "node_modules",
-    ".testmondata",
     ".hypothesis",
     ".mypy_cache",
     ".ruff_cache",
@@ -226,6 +225,13 @@ fn is_never_scanned(rel_path: &str) -> bool {
             // `.coverage` plus its parallel-mode variants (`.coverage.host.pid.rand`),
             // which no fixed list can enumerate.
             || component.starts_with(".coverage")
+            // `.testmondata` plus its sqlite WAL siblings (`.testmondata-shm`,
+            // `.testmondata-wal`), which an exact-name entry missed: with the
+            // WAL files present (testmon interrupted mid-write, or simply a
+            // WAL-mode database), every nitro run fell back to the full suite
+            // AND -- worse -- a blind evaluation caught the fallback labeling
+            // 16 brand-new failures "(already failing before this change)".
+            || component.starts_with(".testmondata")
     })
 }
 
@@ -882,6 +888,12 @@ mod tests {
     fn test_tool_artifacts_are_never_scanned() {
         for artifact in [
             ".testmondata",
+            // The sqlite WAL siblings the exact-name entry missed -- with
+            // these in the tree a blind evaluation reproduced permanent
+            // fallback plus mislabeled brand-new failures.
+            ".testmondata-shm",
+            ".testmondata-wal",
+            "subdir/.testmondata-wal",
             ".coverage",
             ".coverage.myhost.12345.789",
             ".hypothesis/examples/deadbeef",
