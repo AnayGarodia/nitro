@@ -26,6 +26,25 @@ it gives you and why it is defensible:
   `SELECTION ALARM` naming the test. That line is the falsifier: selective
   CI without it is faith, with it is an audited claim.
 
+## Seeding: warm from first contact
+
+The merge job can publish its graph so nobody else pays the first-run
+fallback:
+
+```yaml
+# after the merge job's `nitro run --no-daemon --all`:
+- run: nitro graph export --out nitro-graph-seed.json
+- uses: actions/upload-artifact@v4
+  with: { name: nitro-graph-seed, path: nitro-graph-seed.json }
+```
+
+A fresh clone (or a teammate's first session) then runs
+`nitro graph import nitro-graph-seed.json` and its first `nitro run`
+selects like a machine that has been running all along -- everything
+changed since the seed's commit selects normally, everything else is
+already known. Import never overwrites existing local state without
+`--force`.
+
 ## What this is worth
 
 Per-commit fleet measurements (see ../benchmarks.md) show

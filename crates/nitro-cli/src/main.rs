@@ -1,6 +1,7 @@
 mod check;
 mod ci;
 mod daemon;
+mod graph_seed;
 mod impact;
 mod init;
 mod mcp;
@@ -152,12 +153,38 @@ enum Commands {
     /// explicit version for ending a session deliberately. The next
     /// `nitro run` starts a fresh daemon transparently.
     Stop,
+    /// Move the dependency graph between machines: CI exports after its full
+    /// run, a fresh clone imports, and its first `nitro run` selects like a
+    /// machine that has been running all along ("warm from first contact").
+    #[command(subcommand)]
+    Graph(GraphCommands),
     /// Run the benchmark harness against a fixture repo.
     Bench {
         #[arg(long)]
         repo_dir: PathBuf,
         #[arg(long, default_value_t = 20)]
         invocations: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum GraphCommands {
+    /// Write this project's graph as a portable seed file (with the commit
+    /// it describes) for other machines to import.
+    Export {
+        /// Output path for the seed file.
+        #[arg(long, default_value = "nitro-graph-seed.json")]
+        out: PathBuf,
+    },
+    /// Adopt a seed exported elsewhere. Refuses to overwrite existing local
+    /// state without --force (local state is the fresher truth). Everything
+    /// changed since the seed's commit selects normally on the next run.
+    Import {
+        /// The seed file to import.
+        seed: PathBuf,
+        /// Replace existing local graph state.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -253,6 +280,14 @@ async fn main() -> anyhow::Result<()> {
         Commands::Stop => {
             stop_daemon(&PathBuf::from("."));
         }
+        Commands::Graph(command) => match command {
+            GraphCommands::Export { out } => {
+                graph_seed::export(&PathBuf::from("."), &out)?;
+            }
+            GraphCommands::Import { seed, force } => {
+                graph_seed::import(&PathBuf::from("."), &seed, force)?;
+            }
+        },
         Commands::Bench {
             repo_dir,
             invocations,
