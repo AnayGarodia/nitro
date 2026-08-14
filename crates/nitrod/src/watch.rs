@@ -306,6 +306,8 @@ impl Speculation {
         let response =
             crate::server::handle_run_for_speculation(&project.to_string_lossy(), state).await;
 
+        write_speculation_news(project, &response);
+
         let mut slots = self.slots.lock().await;
         // Store errors too: serving the identical error the request would have
         // produced is still faithful. The fingerprint recorded is the PRE-run
@@ -320,6 +322,51 @@ impl Speculation {
         );
         let _ = done_tx.send(true);
     }
+}
+
+/// The ambient-push channel: when a background pre-run finds NEW failures,
+/// `.nitro/speculation-news.json` carries the one line worth pushing into an
+/// agent's context BEFORE it asks -- "your last edit broke test X" arriving
+/// with the next prompt instead of after the next run. A hook (see
+/// hooks/userpromptsubmit-nitro-news.sh, installed by `nitro init`) reads
+/// and CONSUMES it, so delivery is one-shot.
+///
+/// News means new news only: standing failures are context the agent already
+/// has, so a pre-run whose failures are all previously_failing -- or that
+/// passed, or errored -- REMOVES the file instead. Every completed pre-run
+/// settles the file one way or the other, so it can never describe an older
+/// tree than the newest speculation (edits fire the watcher, the watcher
+/// re-runs, the file is rewritten or removed).
+fn write_speculation_news(project: &Path, response: &ClientResponse) {
+    let news_path = project.join(".nitro").join("speculation-news.json");
+    let new_failures: Vec<&nitro_core::protocol::TestResult> = match response {
+        ClientResponse::RunResult(summary) if summary.failed > 0 => summary
+            .failures
+            .iter()
+            .filter(|f| !f.previously_failing)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if new_failures.is_empty() {
+        let _ = std::fs::remove_file(&news_path);
+        return;
+    }
+    let items: Vec<serde_json::Value> = new_failures
+        .iter()
+        .take(5)
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id,
+                "suspect_changes": f.suspect_changes,
+                "reverting_would_fix": f.reverting_would_fix,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "new_failures": items,
+        "total_new_failures": new_failures.len(),
+    });
+    let _ = std::fs::write(&news_path, payload.to_string());
 }
 
 /// The filtered view a targeted claim serves: the stored plain run's summary

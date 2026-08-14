@@ -17,6 +17,8 @@ use std::path::Path;
 /// `init` works from an installed binary with no checkout anywhere near it.
 const HOOK_SCRIPT: &str = include_str!("../../../hooks/pretooluse-pytest.sh");
 const HOOK_RELATIVE_PATH: &str = ".claude/hooks/nitro-pretooluse.sh";
+const NEWS_HOOK_SCRIPT: &str = include_str!("../../../hooks/userpromptsubmit-nitro-news.sh");
+const NEWS_HOOK_RELATIVE_PATH: &str = ".claude/hooks/nitro-news.sh";
 
 pub fn run(project_path: &Path) -> Result<()> {
     // Sanity, not gatekeeping: nitro needs a git repo (change detection asks
@@ -62,15 +64,20 @@ pub fn run(project_path: &Path) -> Result<()> {
         }
     }
 
-    let hook_path = project_path.join(HOOK_RELATIVE_PATH);
-    std::fs::create_dir_all(hook_path.parent().expect("constant path has a parent"))
-        .context("could not create .claude/hooks/")?;
-    std::fs::write(&hook_path, HOOK_SCRIPT).context("could not write the hook script")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
-            .context("could not mark the hook script executable")?;
+    for (relative, script) in [
+        (HOOK_RELATIVE_PATH, HOOK_SCRIPT),
+        (NEWS_HOOK_RELATIVE_PATH, NEWS_HOOK_SCRIPT),
+    ] {
+        let hook_path = project_path.join(relative);
+        std::fs::create_dir_all(hook_path.parent().expect("constant path has a parent"))
+            .context("could not create .claude/hooks/")?;
+        std::fs::write(&hook_path, script).context("could not write the hook script")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
+                .context("could not mark the hook script executable")?;
+        }
     }
 
     register_hook(&project_path.join(".claude/settings.json"))?;
@@ -209,6 +216,29 @@ fn register_hook(settings_path: &Path) -> Result<()> {
         entries.push(serde_json::json!({
             "matcher": "Bash",
             "hooks": [{ "type": "command", "command": HOOK_RELATIVE_PATH }]
+        }));
+    }
+
+    // The ambient-push hook (see hooks/userpromptsubmit-nitro-news.sh):
+    // injects "your last edit broke test X" into the agent's next prompt
+    // when a background pre-run found new failures. Same idempotency rule.
+    let user_prompt_submit = settings
+        .as_object_mut()
+        .context(".claude/settings.json must be a JSON object at the top level")?
+        .get_mut("hooks")
+        .and_then(|h| h.as_object_mut())
+        .context("the \"hooks\" key in .claude/settings.json must be an object")?
+        .entry("UserPromptSubmit")
+        .or_insert_with(|| serde_json::json!([]));
+    let entries = user_prompt_submit
+        .as_array_mut()
+        .context("\"hooks.UserPromptSubmit\" in .claude/settings.json must be an array")?;
+    let already_installed = entries
+        .iter()
+        .any(|entry| entry.to_string().contains("nitro-news"));
+    if !already_installed {
+        entries.push(serde_json::json!({
+            "hooks": [{ "type": "command", "command": NEWS_HOOK_RELATIVE_PATH }]
         }));
     }
 
