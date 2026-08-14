@@ -259,6 +259,7 @@ async fn handle_run(
     state: ProjectState,
     speculation: crate::watch::Speculation,
 ) -> ClientResponse {
+    let request_started = std::time::Instant::now();
     let project = PathBuf::from(project_path);
     // Arm the watcher on first contact, so every LATER edit gets a
     // speculative pre-run. This request itself may already be servable from
@@ -283,7 +284,18 @@ async fn handle_run(
                     // likeliest next ask is a confirming re-run on this very
                     // tree. Fire-and-forget; a wrong guess costs background
                     // work only (see crate::watch's module doc).
-                    speculation.rearm(&project, state);
+                    speculation.rearm(&project, state.clone());
+                    // Session accounting counts this serve too -- an
+                    // instantly-answered plain run is the LARGEST saving,
+                    // not an exception to the ledger.
+                    if let ClientResponse::RunResult(summary) = &mut response {
+                        let elapsed_ms = request_started.elapsed().as_millis() as u64;
+                        let (this_run, saved, runs) =
+                            record_session_saving(&project, state, elapsed_ms).await;
+                        summary.session_this_run_saved_ms = this_run;
+                        summary.session_saved_ms = saved;
+                        summary.session_runs = runs;
+                    }
                     return response;
                 }
             }
@@ -332,9 +344,73 @@ async fn handle_run(
     // state is not what a plain speculation would have produced, and only
     // plain requests can ever claim.
     if base_ref.is_none() && options.is_plain() {
-        speculation.rearm(&project, state);
+        speculation.rearm(&project, state.clone());
+    }
+    let mut response = response;
+    if base_ref.is_none() && options.is_plain() {
+        if let ClientResponse::RunResult(summary) = &mut response {
+            let elapsed_ms = request_started.elapsed().as_millis() as u64;
+            let (this_run, saved, runs) =
+                record_session_saving(&project, state, elapsed_ms).await;
+            summary.session_this_run_saved_ms = this_run;
+            summary.session_saved_ms = saved;
+            summary.session_runs = runs;
+        }
     }
     response
+}
+
+/// This daemon's running "time saved" ledger, per project. See
+/// `RunSummary::session_saved_ms` for the accounting rules and both
+/// honesty clamps. Daemon-lifetime by design: "this session" means "since
+/// this daemon started", which matches how agents experience a session.
+fn session_ledger() -> &'static std::sync::Mutex<HashMap<PathBuf, (u64, u64)>> {
+    static LEDGER: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>> =
+        std::sync::OnceLock::new();
+    LEDGER.get_or_init(Default::default)
+}
+
+/// Add one plain run's saving to the ledger and return the project's new
+/// totals. `(0, 0)` -- and no ledger entry -- until the graph's recorded
+/// durations cover >=90% of its known tests: a half-measured suite must not
+/// manufacture a baseline. The claim-path caller passes near-zero elapsed
+/// (speculation answered instantly), which is exactly right: the saving IS
+/// the full run the caller never waited for.
+async fn record_session_saving(
+    project: &Path,
+    state: ProjectState,
+    elapsed_ms: u64,
+) -> (u64, u64, u64) {
+    let estimate = {
+        let mut state = state.lock().await;
+        state
+            .get_mut(&PathBuf::from(project))
+            .and_then(|(_, graph)| full_suite_estimate_ms(graph))
+    };
+    let Some(full_suite_estimate_ms) = estimate else {
+        return (0, 0, 0);
+    };
+    let saved = full_suite_estimate_ms.saturating_sub(elapsed_ms);
+    let mut ledger = session_ledger().lock().expect("session ledger poisoned");
+    let entry = ledger.entry(project.to_path_buf()).or_insert((0, 0));
+    entry.0 += saved;
+    entry.1 += 1;
+    (saved, entry.0, entry.1)
+}
+
+/// The footer's baseline: what a full suite costs, as the sum of recorded
+/// per-test durations. `None` -- no baseline, no accounting -- until
+/// recorded durations cover >=90% of known tests, so a half-measured suite
+/// never manufactures savings. Deliberately EXCLUDES pytest's own
+/// startup/collection cost (it was never measured), which makes every
+/// number this produces an understatement.
+fn full_suite_estimate_ms(graph: &DependencyGraph) -> Option<u64> {
+    let total = graph.test_count();
+    let durations = graph.test_durations();
+    if total == 0 || durations.len() * 10 < total * 9 {
+        return None;
+    }
+    Some(durations.values().sum())
 }
 
 /// Entry point for `crate::watch`'s speculative pre-runs: the full production
@@ -771,6 +847,51 @@ mod tests {
     use std::fs;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
+
+    /// The session ledger's honesty rules, pinned: no baseline until >=90% of
+    /// known tests have recorded durations; savings clamp at zero; totals
+    /// accumulate per project. Exercised on the pure pieces
+    /// (`full_suite_estimate_ms` + the ledger arithmetic) because building a
+    /// `ProjectState` entry needs a real spawned worker pool.
+    #[test]
+    fn session_savings_require_a_measured_baseline_and_accumulate() {
+        // Fully measured: two tests at 5s each -> 10s baseline.
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("tests/test_a.py::test_a", &["src/a.py".to_string()]);
+        graph.record_coverage("tests/test_b.py::test_b", &["src/b.py".to_string()]);
+        graph.record_duration("tests/test_a.py::test_a", 5000);
+        graph.record_duration("tests/test_b.py::test_b", 5000);
+        assert_eq!(full_suite_estimate_ms(&graph), Some(10_000));
+
+        // Half-measured (1 of 2 recorded): below the 90% bar, no baseline,
+        // no manufactured savings.
+        let mut graph = DependencyGraph::new();
+        graph.record_coverage("tests/test_a.py::test_a", &["src/a.py".to_string()]);
+        graph.record_coverage("tests/test_b.py::test_b", &["src/b.py".to_string()]);
+        graph.record_duration("tests/test_a.py::test_a", 5000);
+        assert_eq!(full_suite_estimate_ms(&graph), None);
+
+        // Empty graph: no baseline.
+        assert_eq!(full_suite_estimate_ms(&DependencyGraph::new()), None);
+
+        // Ledger arithmetic on the process-global map, unique key per test:
+        // accumulates across runs, and a run SLOWER than its baseline (cold
+        // spawn, tiny suite) clamps to zero saved but still counts -- the
+        // footer must never go negative and never inflate.
+        let key = PathBuf::from("/session-ledger-test/arithmetic");
+        for (estimate, elapsed, expect) in [
+            (10_000u64, 400u64, (9600u64, 9600u64, 1u64)),
+            (10_000, 400, (9600, 19_200, 2)),
+            (100, 5000, (0, 19_200, 3)),
+        ] {
+            let saved = estimate.saturating_sub(elapsed);
+            let mut ledger = session_ledger().lock().unwrap();
+            let entry = ledger.entry(key.clone()).or_insert((0, 0));
+            entry.0 += saved;
+            entry.1 += 1;
+            assert_eq!((saved, entry.0, entry.1), expect);
+        }
+    }
 
     #[tokio::test]
     async fn a_client_run_request_gets_a_run_result_back() {

@@ -421,6 +421,7 @@ pub fn nothing_to_run(
         changed_files: vec![],
         speculative: false,
         executed_test_ids: vec![],
+        ..Default::default()
     })
 }
 
@@ -461,6 +462,7 @@ pub fn all_cached(
         changed_files: vec![],
         speculative: false,
         executed_test_ids: vec![],
+        ..Default::default()
     })
 }
 
@@ -977,6 +979,7 @@ pub fn apply_run_result(
         changed_files: vec![],
         speculative: false,
         executed_test_ids,
+        ..Default::default()
     })
 }
 
@@ -1207,6 +1210,7 @@ mod score_full_run_tests {
             changed_files: vec![],
             speculative: false,
             executed_test_ids: vec![],
+            ..Default::default()
         })
     }
 

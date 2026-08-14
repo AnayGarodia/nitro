@@ -362,6 +362,7 @@ fn filter_to_targets(
         changed_files: vec![],
         speculative: summary.speculative,
         executed_test_ids: targets.to_vec(),
+        ..Default::default()
     }
 }
 

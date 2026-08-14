@@ -335,6 +335,19 @@ fn print_response_json(response: ClientResponse) {
     }
 }
 
+/// "3m 42s" / "42s" / "0.8s" -- the footer's unit of account. Sub-second
+/// totals never reach the footer (the print gates require >=10s or a minute
+/// crossing), but the function stays total.
+fn human_duration(ms: u64) -> String {
+    if ms >= 60_000 {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000)
+    } else if ms >= 10_000 {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
 fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
     match response {
         ClientResponse::RunResult(summary) => {
@@ -482,6 +495,24 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
                 println!(
                     "  note: -x stopped at the first failure -- remaining targets were not run"
                 );
+            }
+            // The time-saved footer, rate-limited WITHOUT client-side state:
+            // print when this run alone saved >=10s, or when the session
+            // total crossed a whole minute during this run -- both computable
+            // from the (before, after) pair the two summary fields imply.
+            // A line every run would be context noise to an agent; a line at
+            // these moments is the feature's receipt.
+            if summary.session_runs > 0 {
+                let after = summary.session_saved_ms;
+                let this_run = summary.session_this_run_saved_ms;
+                let before = after - this_run;
+                if this_run >= 10_000 || before / 60_000 != after / 60_000 {
+                    println!(
+                        "  nitro saved ~{} this session ({} run(s), vs recorded full-suite time)",
+                        human_duration(after),
+                        summary.session_runs
+                    );
+                }
             }
             if summary.failed > 0 {
                 std::process::exit(1);

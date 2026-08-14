@@ -226,7 +226,7 @@ pub enum ClientRequest {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunSummary {
     pub selected: usize,
     pub total: usize,
@@ -306,6 +306,30 @@ pub struct RunSummary {
     /// "nothing verifiable" and correctly refuses every targeted claim.
     #[serde(skip)]
     pub executed_test_ids: Vec<String>,
+    /// Wall-clock milliseconds this daemon has saved its callers so far this
+    /// session (daemon lifetime), and how many plain selective runs it
+    /// counted. Per run: (recorded full-suite duration) minus (time this
+    /// request actually took), clamped at zero. Honest by construction in
+    /// both directions -- the baseline is the SUM OF RECORDED per-test
+    /// durations, which excludes pytest's own startup/collection cost, so it
+    /// UNDERSTATES what a real full run costs; and it is only computed at
+    /// all when >=90% of known tests have a recorded duration, so a
+    /// half-measured suite never manufactures savings. Targeted, --all, and
+    /// --base-ref runs are never counted (their honest baseline is
+    /// unknowable). Zero until the graph has durations.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub session_saved_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub session_runs: u64,
+    /// This run's own contribution to `session_saved_ms` -- what lets the
+    /// (stateless) CLI decide whether this run is a footer-worthy moment
+    /// without tracking anything between invocations.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub session_this_run_saved_ms: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +441,7 @@ mod tests {
             changed_files: vec![],
             speculative: false,
             executed_test_ids: vec![],
+            ..Default::default()
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();
