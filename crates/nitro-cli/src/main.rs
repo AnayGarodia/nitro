@@ -280,6 +280,27 @@ fn print_response(response: ClientResponse, verbose: bool) {
                 "{} selected, {} passed, {} failed",
                 summary.selected, summary.passed, summary.failed
             );
+            // The "why" line the feedback sessions asked for, kept to ONE
+            // line: which changed files drove this selection. Only present on
+            // selective runs (the daemon leaves it empty everywhere else).
+            if !summary.changed_files.is_empty() && summary.selected > 0 {
+                let shown: Vec<&str> = summary
+                    .changed_files
+                    .iter()
+                    .take(4)
+                    .map(|f| f.as_str())
+                    .collect();
+                let more = summary.changed_files.len() - shown.len();
+                let suffix = if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  selected for changes in: {}{suffix} -- `nitro impact` shows the mapping",
+                    shown.join(", ")
+                );
+            }
             // A cached result is still a real answer, but it is not a fresh
             // execution, and a tool that reports results it did not just produce
             // without saying so is one nobody can debug when it's wrong. Always

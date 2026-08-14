@@ -268,6 +268,15 @@ pub struct RunSummary {
     /// for ones a person just typed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_targets: Vec<String>,
+    /// On a selective run: the changed files the selection was computed FROM
+    /// -- the answer to "why were these tests selected", which headless-agent
+    /// feedback asked for in two of three sessions. Exactly the list
+    /// `nitrod::run::select` used (same hash diff, same inert filter), so the
+    /// explanation cannot drift from the selection. Empty on fallback runs
+    /// (the fallback reason already names its cause), targeted runs (the
+    /// caller chose the tests), and `--all`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +379,7 @@ mod tests {
             verified_full_runs: None,
             selection_alarm: None,
             missing_targets: vec![],
+            changed_files: vec![],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();

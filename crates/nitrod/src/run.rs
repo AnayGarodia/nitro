@@ -120,10 +120,7 @@ pub fn scan_changes(project_path: &Path, base_ref: Option<&str>) -> anyhow::Resu
 pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
     match scan {
         ChangeScan::WorkingTree(current) => {
-            let files = drop_presumed_inert(nitro_core::diff::changed_files_since_hashes(
-                graph.file_hashes(),
-                &current.hashes,
-            ));
+            let files = changed_files_in(scan, graph);
             // Built only for the files that actually changed -- the whole-file
             // hash comparison above is the cheap first pass, and hashing regions
             // for a file nothing touched would be work with no possible effect.
@@ -140,7 +137,22 @@ pub fn select(scan: &ChangeScan, graph: &DependencyGraph) -> SelectionResult {
             widen_changed_test_files_with_unknown_tests(&mut selection, &files, current, graph);
             selection
         }
-        ChangeScan::BaseRef(files) => graph.impacted_tests(&drop_presumed_inert(files.clone())),
+        ChangeScan::BaseRef(_) => graph.impacted_tests(&changed_files_in(scan, graph)),
+    }
+}
+
+/// The exact changed-file list `select` computes its selection from -- the
+/// same hash comparison, the same inert-path filter -- factored out so the
+/// daemon and CI paths can also hand it to the caller as the ANSWER to "why
+/// were these tests selected" (`RunSummary::changed_files`). One
+/// implementation, so the explanation can never drift from the selection it
+/// explains.
+pub fn changed_files_in(scan: &ChangeScan, graph: &DependencyGraph) -> Vec<String> {
+    match scan {
+        ChangeScan::WorkingTree(current) => drop_presumed_inert(
+            nitro_core::diff::changed_files_since_hashes(graph.file_hashes(), &current.hashes),
+        ),
+        ChangeScan::BaseRef(files) => drop_presumed_inert(files.clone()),
     }
 }
 
@@ -406,6 +418,7 @@ pub fn nothing_to_run(
         verified_full_runs: None,
         selection_alarm: None,
         missing_targets: vec![],
+        changed_files: vec![],
     })
 }
 
@@ -443,6 +456,7 @@ pub fn all_cached(
         verified_full_runs: None,
         selection_alarm: None,
         missing_targets: vec![],
+        changed_files: vec![],
     })
 }
 
@@ -926,6 +940,7 @@ pub fn apply_run_result(
         verified_full_runs: None,
         selection_alarm: None,
         missing_targets: vec![],
+        changed_files: vec![],
     })
 }
 
@@ -1153,6 +1168,7 @@ mod score_full_run_tests {
             verified_full_runs: None,
             selection_alarm: None,
             missing_targets: vec![],
+            changed_files: vec![],
         })
     }
 

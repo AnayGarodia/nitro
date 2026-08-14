@@ -56,14 +56,60 @@ pub fn run(project_path: &Path) -> Result<()> {
 
     register_hook(&project_path.join(".claude/settings.json"))?;
     ensure_gitignored(project_path)?;
+    let wrote_claude_md = ensure_claude_md(project_path)?;
 
     println!("nitro is set up:");
     println!("  - Claude Code hook installed ({HOOK_RELATIVE_PATH}): pytest invocations reroute to `nitro run`");
+    if wrote_claude_md {
+        println!("  - CLAUDE.md updated: agents learn nitro's commands up front, not from a deny");
+    }
     println!("  - no other install steps -- the daemon carries its own test worker");
     println!(
         "run `nitro run` once now to establish the baseline (first run executes the whole suite)."
     );
     Ok(())
+}
+
+/// The discoverability block `nitro init` puts into the project's CLAUDE.md.
+/// The headless feedback sessions showed the hook's deny message was the ONLY
+/// way an agent ever learned `--all`, `impact`, or `--base-ref` existed --
+/// "nothing upfront told me this repo had a custom runner." This is the
+/// upfront half: agents read CLAUDE.md before their first command.
+const CLAUDE_MD_MARKER: &str = "## nitro";
+const CLAUDE_MD_BLOCK: &str = "\
+## nitro
+
+Run tests with `nitro run` (never pytest/vitest directly) -- it keeps a warm
+test worker and runs only the tests impacted by your changes.
+
+- `nitro run` -- tests impacted by your current diff
+- `nitro run <paths> [-k EXPR] [-x]` -- exactly your chosen subset, warm
+- `nitro run --all` -- full-suite confirmation run (feeds the trust ledger)
+- `nitro run --base-ref <ref>` -- impact vs a git ref instead of the last run
+- `nitro impact` -- preview what would run, without running (add `--json` for detail)
+- `nitro run --json` -- structured output; failures always include full detail
+";
+
+/// Appends the block above to CLAUDE.md (creating the file if absent), unless
+/// a `## nitro` section is already there -- idempotent like everything else
+/// here. Returns whether it wrote anything. Never rewrites existing content:
+/// CLAUDE.md is the user's file, nitro only ever appends its own section.
+fn ensure_claude_md(project_path: &Path) -> Result<bool> {
+    let path = project_path.join("CLAUDE.md");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.contains(CLAUDE_MD_MARKER) {
+        return Ok(false);
+    }
+    let mut content = existing;
+    if !content.is_empty() && !content.ends_with("\n\n") {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push('\n');
+    }
+    content.push_str(CLAUDE_MD_BLOCK);
+    std::fs::write(&path, content).context("could not update CLAUDE.md")?;
+    Ok(true)
 }
 
 /// Appends `.nitro/` to the project's .gitignore unless some line already
@@ -129,4 +175,45 @@ fn register_hook(settings_path: &Path) -> Result<()> {
     std::fs::write(settings_path, serde_json::to_string_pretty(&settings)?)
         .context("could not write .claude/settings.json")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod claude_md_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nitro-init-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn creates_claude_md_when_absent() {
+        let dir = temp_dir("create");
+        assert!(ensure_claude_md(&dir).unwrap());
+        let content = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+        assert!(content.starts_with("## nitro"), "{content}");
+        assert!(content.contains("nitro impact"), "{content}");
+    }
+
+    #[test]
+    fn appends_without_touching_existing_content_and_is_idempotent() {
+        let dir = temp_dir("append");
+        std::fs::write(dir.join("CLAUDE.md"), "# My project\n\nRules here.\n").unwrap();
+        assert!(ensure_claude_md(&dir).unwrap());
+        let after_first = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+        assert!(
+            after_first.starts_with("# My project\n\nRules here.\n"),
+            "{after_first}"
+        );
+        assert!(after_first.contains("## nitro"), "{after_first}");
+
+        assert!(
+            !ensure_claude_md(&dir).unwrap(),
+            "second run must be a no-op"
+        );
+        let after_second = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+        assert_eq!(after_first, after_second);
+    }
 }

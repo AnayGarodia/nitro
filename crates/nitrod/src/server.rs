@@ -456,6 +456,15 @@ async fn handle_run_with_options(
     // `RunPlan::AllCached` is the case where nothing is left to execute at all, so
     // no worker is contacted and no timeout applies.
     let targeted = options.is_targeted();
+    // The "why" behind a selective run, computed from the same helper
+    // `select` itself uses (see `run::changed_files_in`). Attached to the
+    // summary only on selective outcomes below -- fallback runs already name
+    // their cause, and targeted/--all runs weren't selected by the diff.
+    let changed_for_explanation = if targeted || options.run_all {
+        Vec::new()
+    } else {
+        run::changed_files_in(&scan, graph)
+    };
     let selection = run::select(&scan, graph);
     // For `--all`, the selective plan is still computed -- not to run it, but to
     // judge afterwards whether a new failure is one a plain `nitro run` would
@@ -495,7 +504,11 @@ async fn handle_run_with_options(
                 return run::nothing_to_run(&path, graph, scan.scanned_hashes())
             }
             RunPlan::AllCached(ids) => {
-                return run::all_cached(&path, graph, scan.scanned_hashes(), ids)
+                let mut response = run::all_cached(&path, graph, scan.scanned_hashes(), ids);
+                if let ClientResponse::RunResult(summary) = &mut response {
+                    summary.changed_files = changed_for_explanation;
+                }
+                return response;
             }
             RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
             RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
@@ -650,6 +663,11 @@ async fn handle_run_with_options(
     if !requested_missing.is_empty() {
         if let ClientResponse::RunResult(summary) = &mut response {
             summary.missing_targets = requested_missing;
+        }
+    }
+    if let ClientResponse::RunResult(summary) = &mut response {
+        if summary.fallback_reason.is_none() {
+            summary.changed_files = changed_for_explanation;
         }
     }
     response
@@ -4424,6 +4442,11 @@ mod targeted_and_all_run_tests {
             "the baseline must not have advanced -- test_mul must run and fail: {plain:?}"
         );
         assert_eq!(plain.failures[0].id, "test_mul.py::test_mul");
+        assert_eq!(
+            plain.changed_files,
+            vec!["lib.py".to_string()],
+            "a selective run explains itself with the changed files that drove it: {plain:?}"
+        );
     }
 
     /// The speed half of the same hinge: what a targeted run PASSED is not

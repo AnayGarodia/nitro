@@ -126,6 +126,12 @@ pub async fn run(
     // select) is what makes this literally the same code as the daemon path
     // rather than a lookalike.
     let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
+    // Same explanation the daemon attaches -- see `run::changed_files_in`.
+    let changed_for_explanation = if targeted || run_all {
+        Vec::new()
+    } else {
+        run::changed_files_in(&scan, &graph)
+    };
     let selection = run::select(&scan, &graph);
     // See the daemon's `would_have_run`: the plain selection's impact set, kept
     // (for `--all` only) to judge afterwards whether a new failure was one
@@ -168,12 +174,12 @@ pub async fn run(
             // Nothing left to execute, so no pool is ever spawned -- the one-shot
             // path's version of "no worker round trip at all".
             RunPlan::AllCached(ids) => {
-                return Ok(run::all_cached(
-                    project_path,
-                    &mut graph,
-                    scan.scanned_hashes(),
-                    ids,
-                ))
+                let mut response =
+                    run::all_cached(project_path, &mut graph, scan.scanned_hashes(), ids);
+                if let ClientResponse::RunResult(summary) = &mut response {
+                    summary.changed_files = changed_for_explanation;
+                }
+                return Ok(response);
             }
             RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
             RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
@@ -280,6 +286,11 @@ pub async fn run(
     if !requested_missing.is_empty() {
         if let ClientResponse::RunResult(summary) = &mut response {
             summary.missing_targets = requested_missing;
+        }
+    }
+    if let ClientResponse::RunResult(summary) = &mut response {
+        if summary.fallback_reason.is_none() {
+            summary.changed_files = changed_for_explanation;
         }
     }
     Ok(response)
