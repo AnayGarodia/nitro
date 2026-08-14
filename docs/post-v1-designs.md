@@ -77,3 +77,36 @@ nitro has observed, which is exactly the right scope for "what should I
 write a test for next".
 
 Non-goal: line-precise coverage reports; that is coverage.py's product.
+
+## 4. Audited selective CI (the CI/CD product)
+
+What exists: `nitro run --no-daemon --base-ref` + graph.json in the CI cache
+(see ci.rs's module doc) already gives impact-selected PR runs with the
+full-suite fallback for anything uncertain.
+
+What to add:
+- A reusable workflow encoding the trust pattern: selective on PR pushes,
+  `--all` on merge to main. The trust ledger + selection_alarm are the audit
+  trail that makes selective CI believable -- every merge either confirms
+  the selective results or names the miss loudly. Ship as docs + a
+  .github/workflows example, not engine work.
+- Duration-aware sharding: the graph records duration_ms per test; pack CI
+  shards by measured duration (LPT over recorded times) instead of naive
+  file splits. Small addition to pool.rs's partitioner, typically 20-40%
+  wall-clock cut on multi-job matrices.
+- Warm runners: self-hosted / persistent runner pools can keep nitrod alive
+  between jobs for local-session economics. GitHub-hosted stays cold; say so.
+
+Scope honesty: nitro accelerates the test gate. Deploys are not nitro's
+problem.
+
+## 5. Agent QA stage (separate tool, not nitro)
+
+Evidence from this project's own development: headless agents with natural
+tasks found defects no unit test flagged (discoverability gaps, output
+noise, misleading flag semantics). Shape that worked, three times over:
+built artifact + natural task + no hint of what's under test + blunt
+reactions requested afterward; transcript is the artifact. Rules learned:
+advisory before blocking (agent findings are judgment, not determinism),
+and never let the prompt hint at expected findings -- framing contaminates.
+Build as a small standalone GitHub Action later; nitro stays a test runner.
