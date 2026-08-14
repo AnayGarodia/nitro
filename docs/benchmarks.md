@@ -68,3 +68,15 @@ TypeScript (3 arms): npx vitest run (cold CLI) | npx vitest run --changed=<prev>
   after the previous (discarded) run and are output-only.
 
 RESULTS PENDING -- tables land here when the pipeline completes.
+
+## Run 7 validity addendum
+
+Mid-run (paused for the blind runner-comparison sessions, resumed same
+binary), both Python harnesses gained per-arm EXIT CODE recording after a
+blind session caught pytest-testmon crashing on Python 3.14 with a
+normal-looking "N passed" on stdout (only exit code 3 told the truth), even
+with COVERAGE_CORE=ctrace pinned. Rule: rc 0/1 = ran to a verdict; anything
+else = that arm's timing is INVALID for comparison and is excluded, with the
+exclusion listed. The first 16 fleet repos were measured before the rc
+fields existed; each gets one post-hoc testmon validity probe (same venv,
+exit code checked) before any testmon comparison is cited for it.
