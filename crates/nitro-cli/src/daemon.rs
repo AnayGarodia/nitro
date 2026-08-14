@@ -157,9 +157,6 @@ pub async fn run(
     run_all: bool,
     exit_first: bool,
 ) -> Result<ClientResponse> {
-    ensure_daemon(project_path).await?;
-
-    let mut stream = UnixStream::connect(socket_path(project_path)).await?;
     let request = ClientRequest::Run {
         project_path: project_path.to_string_lossy().to_string(),
         base_ref: base_ref.map(String::from),
@@ -169,7 +166,29 @@ pub async fn run(
         run_all,
         exit_first,
     };
-    let mut line = serde_json::to_string(&request)?;
+    match request_once(project_path, &request).await {
+        Err(e) if is_dying_daemon_handshake(&e) => {
+            // `nitro stop` a moment before this call leaves a daemon that
+            // still ACCEPTS one last connection while shutting down, then
+            // closes it without a reply -- observed as `nitro stop; nitro run`
+            // failing with "EOF while parsing a value". The dead socket file
+            // is what made `ensure_daemon` believe a daemon was alive, so
+            // remove it and go around exactly once: the second attempt spawns
+            // a fresh daemon. One retry, not a loop -- a daemon that hangs up
+            // twice in a row has a real problem the user should see.
+            let _ = fs::remove_file(socket_path(project_path));
+            request_once(project_path, &request).await
+        }
+        result => result,
+    }
+}
+
+/// One complete exchange: daemon up, connect, send, read one reply line.
+async fn request_once(project_path: &Path, request: &ClientRequest) -> Result<ClientResponse> {
+    ensure_daemon(project_path).await?;
+
+    let mut stream = UnixStream::connect(socket_path(project_path)).await?;
+    let mut line = serde_json::to_string(request)?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
     stream.shutdown().await?;
@@ -177,7 +196,29 @@ pub async fn run(
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
     reader.read_line(&mut response_line).await?;
+    if response_line.trim().is_empty() {
+        // The daemon accepted the connection and closed it without one byte
+        // of reply. Distinguished from a serde error on a garbled reply: a
+        // garbled reply is a bug to surface, an empty one is the shutdown
+        // race `run` retries.
+        anyhow::bail!(DAEMON_HUNG_UP);
+    }
     Ok(serde_json::from_str(response_line.trim())?)
+}
+
+/// Marker message for the accepted-then-closed-without-reply handshake, plus
+/// the write-side shapes of the same race (the daemon closed the connection
+/// before or during our send).
+const DAEMON_HUNG_UP: &str = "the daemon closed the connection without replying";
+
+fn is_dying_daemon_handshake(error: &anyhow::Error) -> bool {
+    if error.to_string() == DAEMON_HUNG_UP {
+        return true;
+    }
+    matches!(
+        error.downcast_ref::<std::io::Error>().map(|io| io.kind()),
+        Some(std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
+    )
 }
 
 #[cfg(test)]
