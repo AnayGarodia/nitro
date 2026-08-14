@@ -1,3 +1,4 @@
+mod bisect_order;
 mod check;
 mod ci;
 mod daemon;
@@ -164,6 +165,15 @@ enum Commands {
     /// explicit version for ending a session deliberately. The next
     /// `nitro run` starts a fresh daemon transparently.
     Stop,
+    /// Diagnose an order-dependent test: bisect (with PLAIN pytest as ground
+    /// truth) which other test this one depends on running first -- or which
+    /// one pollutes it. For the trap where a test fails in a selective batch
+    /// or alone but passes under the full suite (or the reverse). Python
+    /// projects only; costs log2(N) pytest runs.
+    BisectOrder {
+        /// The failing test's full node id (tests/test_x.py::test_y).
+        test_id: String,
+    },
     /// Move the dependency graph between machines: CI exports after its full
     /// run, a fresh clone imports, and its first `nitro run` selects like a
     /// machine that has been running all along ("warm from first contact").
@@ -296,6 +306,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Stop => {
             stop_daemon(&PathBuf::from("."));
+        }
+        Commands::BisectOrder { test_id } => {
+            bisect_order::run(&PathBuf::from("."), &test_id)?;
         }
         Commands::Graph(command) => match command {
             GraphCommands::Export { out } => {

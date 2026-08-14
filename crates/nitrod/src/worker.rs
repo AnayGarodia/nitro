@@ -174,7 +174,7 @@ fn materialize_embedded_worker(project_path: &Path) -> Option<std::path::PathBuf
 ///    -- where `uv`/`python -m venv` conventionally put it; the second is
 ///    what makes monorepo subdirectories work.
 /// 4. `python3` from PATH -- the previous behavior, now the last resort.
-fn python_interpreter(project_path: &Path) -> std::path::PathBuf {
+pub fn python_interpreter(project_path: &Path) -> std::path::PathBuf {
     if let Ok(explicit) = std::env::var("NITRO_PYTHON") {
         let explicit = explicit.trim();
         if !explicit.is_empty() {
