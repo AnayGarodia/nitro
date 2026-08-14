@@ -1,5 +1,6 @@
 mod bisect_order;
 mod check;
+mod workspace;
 mod ci;
 mod daemon;
 mod draft_test;
@@ -242,6 +243,25 @@ async fn main() -> anyhow::Result<()> {
             if all && (!targets.is_empty() || !extra_args.is_empty() || exitfirst) {
                 anyhow::bail!("--all runs the whole suite; drop the targets/-k/-x arguments");
             }
+            // Workspace root: fan out over member packages instead of
+            // treating the root as one project. Only the plain and --all
+            // shapes fan out -- targeted runs, -k, -x, --base-ref and
+            // --no-daemon are per-package questions, answered by running
+            // inside the member.
+            if targets.is_empty()
+                && extra_args.is_empty()
+                && !exitfirst
+                && base_ref.is_none()
+                && !no_daemon
+            {
+                if let Some(ws) = workspace::detect(&project_path)? {
+                    let failed = workspace::run(&ws, verbose, json, all).await?;
+                    if failed {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+            }
             let response = if no_daemon {
                 ci::run(
                     &project_path,
@@ -430,6 +450,15 @@ fn human_duration(ms: u64) -> String {
 }
 
 fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
+    if render_response(response, verbose, exitfirst) {
+        std::process::exit(1);
+    }
+}
+
+/// The body of `print_response`, returning "did this run fail" instead of
+/// exiting -- workspace mode renders one response per member package and
+/// must aggregate verdicts rather than die at the first red package.
+fn render_response(response: ClientResponse, verbose: bool, exitfirst: bool) -> bool {
     match response {
         ClientResponse::RunResult(summary) => {
             if let Some(reason) = &summary.fallback_reason {
@@ -608,13 +637,11 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
                     );
                 }
             }
-            if summary.failed > 0 {
-                std::process::exit(1);
-            }
+            summary.failed > 0
         }
         ClientResponse::Error { message } => {
             eprintln!("nitro: {message}");
-            std::process::exit(1);
+            true
         }
     }
 }
