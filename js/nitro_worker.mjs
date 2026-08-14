@@ -13,8 +13,15 @@
 //
 // A "test id" here is a TEST FILE's project-relative path, not an individual
 // case. Vitest schedules per file, and file ids keep every daemon mechanism
-// (failing set, pass cache, prune, quarantine retry) working unchanged; the
-// per-case story is a follow-up. "Coverage" is the file's transitive import
+// (failing set, pass cache, prune, quarantine retry) working unchanged.
+// Per-case ids were considered and deferred on measurement (2026-08-13):
+// vitest's per-FILE costs dominate the per-CASE ones 10-15x on the real
+// corpus (zod's largest file: 155ms in test bodies inside a 7.8s file run,
+// typecheck+transform+import being per-file; zustand's basic.test.tsx: 69ms
+// in 22 test bodies inside a 1.05s run, jsdom environment alone 636ms), so
+// case-level selection can never skip the part that costs anything, and the
+// failing CASE is already named to the agent via `test.fullName` in the
+// failure payload below. "Coverage" is the file's transitive import
 // closure read off vitest's own module graph after the run -- vite already
 // resolved TS paths, aliases, and asset imports, so re-deriving imports by
 // lexing would only be worse. Line numbers carry no information at this
