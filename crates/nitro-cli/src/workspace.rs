@@ -73,7 +73,12 @@ pub fn detect(root: &Path) -> Result<Option<Workspace>> {
     }
     if patterns.is_none() {
         if let Ok(text) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
-            patterns = Some(parse_pnpm_packages(&text)?);
+            // pnpm also uses this file for plain settings (onlyBuiltDependencies,
+            // minimumReleaseAge, ...). Without a `packages:` key the repo is a
+            // single package, not a workspace.
+            if let Some(parsed) = parse_pnpm_packages(&text)? {
+                patterns = Some(parsed);
+            }
         }
     }
     if patterns.is_none() {
@@ -155,14 +160,19 @@ fn string_array(value: Option<&toml::Value>) -> Option<Vec<String>> {
 /// full YAML parser for a two-key file is a dependency this crate doesn't
 /// need). Negated patterns are exclusions we'd otherwise silently ignore --
 /// ignoring an EXCLUSION can only add packages, which is the safe
-/// direction, so they are applied like uv's `exclude`.
-fn parse_pnpm_packages(text: &str) -> Result<Vec<String>> {
+/// direction, so they are applied like uv's `exclude`. Returns `None` when
+/// the file has no `packages:` key at all: pnpm also uses this file for
+/// plain settings, so its presence alone does not make a workspace. A
+/// `packages:` key with no parseable entries still fails loudly.
+fn parse_pnpm_packages(text: &str) -> Result<Option<Vec<String>>> {
     let mut in_packages = false;
+    let mut saw_packages_key = false;
     let mut patterns = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("packages:") {
             in_packages = true;
+            saw_packages_key = true;
             continue;
         }
         if !in_packages {
@@ -174,13 +184,16 @@ fn parse_pnpm_packages(text: &str) -> Result<Vec<String>> {
         if let Some(entry) = trimmed.strip_prefix("- ") {
             patterns.push(entry.trim().trim_matches(['"', '\'']).to_string());
         } else {
-            break; // next top-level key
+            in_packages = false; // next top-level key
         }
     }
-    if patterns.is_empty() {
-        bail!("pnpm-workspace.yaml has no parseable `packages:` entries");
+    if !saw_packages_key {
+        return Ok(None);
     }
-    Ok(patterns)
+    if patterns.is_empty() {
+        bail!("pnpm-workspace.yaml has a `packages:` key but no parseable entries");
+    }
+    Ok(Some(patterns))
 }
 
 /// Member globs support the two shapes that cover real workspaces: a
@@ -663,7 +676,21 @@ mod tests {
     #[test]
     fn pnpm_packages_parse_and_stop_at_the_next_key() {
         let text = "packages:\n  - \"packages/*\"\n  - 'tools/cli'\ncatalog:\n  react: ^18\n";
-        let patterns = parse_pnpm_packages(text).unwrap();
+        let patterns = parse_pnpm_packages(text).unwrap().unwrap();
         assert_eq!(patterns, vec!["packages/*", "tools/cli"]);
+    }
+
+    #[test]
+    fn pnpm_settings_only_file_is_not_a_workspace() {
+        // pnpm uses pnpm-workspace.yaml for plain settings too (vercel/ms
+        // does exactly this); no `packages:` key means single package.
+        let text = "onlyBuiltDependencies:\n  - unrs-resolver\nminimumReleaseAge: 2880\n";
+        assert!(parse_pnpm_packages(text).unwrap().is_none());
+    }
+
+    #[test]
+    fn pnpm_packages_key_with_no_entries_still_fails_loudly() {
+        let text = "packages:\ncatalog:\n  react: ^18\n";
+        assert!(parse_pnpm_packages(text).is_err());
     }
 }
