@@ -458,6 +458,13 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
                 let (new_failures, standing): (Vec<_>, Vec<_>) =
                     summary.failures.iter().partition(|f| !f.previously_failing);
                 for failure in &new_failures {
+                    // A clustered failure is one line by construction: its
+                    // detail lives on the representative, and repeating the
+                    // attribution lines per member would undo the dedup.
+                    if let Some(rep) = &failure.same_failure_as {
+                        println!("  FAIL {} (same failure as {rep})", failure.id);
+                        continue;
+                    }
                     println!("  FAIL {}", failure.id);
                     // Attribution first, detail second: "did I just break this"
                     // is the question the reader answers before reading a

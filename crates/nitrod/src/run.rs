@@ -607,6 +607,56 @@ pub fn invalidate_dispatched(
 /// to a coarser suspect (whole file) or to silence, never to a wrong name.
 /// Nothing here feeds selection, caching, or the graph -- it annotates the
 /// report and stops.
+/// Collapse failures that are the SAME failure into one full report plus
+/// references. Motivated by a real payload: click's 61 environment-broken
+/// pager tests each carried an identical traceback, and 61 copies of one
+/// traceback is the single largest waste of agent context nitro produces.
+///
+/// Two failures cluster when the TAIL of their failure detail -- the last
+/// three non-empty lines, whitespace-normalized -- matches exactly. The tail
+/// is where the exception type, message, and failing assertion live; heads
+/// differ per test (parametrized ids, per-test stack frames) even when the
+/// failure is one bug. The FIRST failure of each cluster keeps its full
+/// detail; every later member drops the duplicate detail and carries
+/// `same_failure_as` naming the representative instead. Verdicts are
+/// untouched -- every member still counts failed, is still named, still
+/// enters the failing set; only the redundant BYTES go.
+fn cluster_identical_failures(worker_response: &mut WorkerResponse) {
+    fn tail_key(detail: &str) -> Option<String> {
+        let lines: Vec<&str> = detail
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let start = lines.len().saturating_sub(3);
+        Some(lines[start..].join("\n"))
+    }
+    let mut representative_by_tail: HashMap<String, String> = HashMap::new();
+    for result in &mut worker_response.results {
+        if result.passed || !result.executed {
+            continue;
+        }
+        let Some(detail) = &result.failure_detail else {
+            continue;
+        };
+        let Some(key) = tail_key(detail) else {
+            continue;
+        };
+        match representative_by_tail.get(&key) {
+            None => {
+                representative_by_tail.insert(key, result.id.clone());
+            }
+            Some(representative) => {
+                result.same_failure_as = Some(representative.clone());
+                result.failure_detail = None;
+            }
+        }
+    }
+}
+
 fn attribute_failures(
     graph: &DependencyGraph,
     worker_response: &mut WorkerResponse,
@@ -722,6 +772,7 @@ pub fn apply_run_result(
     // `record_covered_regions` replaces the region records, `record_file_hashes`
     // moves the changed-files baseline). Read them first or read them wrong.
     attribute_failures(graph, &mut worker_response, scan);
+    cluster_identical_failures(&mut worker_response);
     // The worker empirically confirmed -- each ID independently, via its own
     // solo `pytest --collect-only <that id>` pass; see nitro_worker's
     // `_run_tests` and `_check_single_id` -- that these specific requested IDs
@@ -1204,8 +1255,56 @@ mod score_full_run_tests {
             previously_failing,
             suspect_changes: vec![],
             reverting_would_fix: false,
+            same_failure_as: None,
             executed: true,
         }
+    }
+
+    /// Clustering rules pinned: identical traceback tails collapse onto the
+    /// first occurrence (full detail kept there, members carry the
+    /// reference and drop theirs); different tails never cluster; passes and
+    /// detail-less failures are untouched; verdict counts are untouched.
+    #[test]
+    fn identical_failure_tails_cluster_onto_one_representative() {
+        let same_tail = "  File \"tests/test_pager.py\", line 4, in test\n    output()\nOSError: [Errno 9] Bad file descriptor";
+        let mut response = WorkerResponse {
+            results: vec![
+                TestResult {
+                    failure_detail: Some(format!("frame a\n{same_tail}")),
+                    ..failure("t1", false)
+                },
+                TestResult {
+                    failure_detail: Some(format!("frame b, different head\n{same_tail}")),
+                    ..failure("t2", false)
+                },
+                TestResult {
+                    failure_detail: Some("AssertionError: 1 != 2".to_string()),
+                    ..failure("t3", false)
+                },
+                failure("t4_no_detail", false),
+            ],
+            ..Default::default()
+        };
+        cluster_identical_failures(&mut response);
+
+        assert!(response.results[0].same_failure_as.is_none());
+        assert!(response.results[0].failure_detail.is_some(), "representative keeps detail");
+        assert_eq!(
+            response.results[1].same_failure_as.as_deref(),
+            Some("t1"),
+            "{:?}",
+            response.results[1]
+        );
+        assert!(
+            response.results[1].failure_detail.is_none(),
+            "member's duplicate detail is dropped"
+        );
+        assert!(response.results[2].same_failure_as.is_none(), "different tail");
+        assert!(response.results[3].same_failure_as.is_none(), "no detail, no cluster");
+        assert!(
+            response.results.iter().all(|r| !r.passed),
+            "clustering never changes a verdict"
+        );
     }
 
     /// The revert-would-fix proof: a NEW failure whose pass cache holds a

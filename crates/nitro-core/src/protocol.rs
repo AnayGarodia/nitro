@@ -52,6 +52,15 @@ pub struct TestResult {
     /// run has no pre-edit passes to point at.
     #[serde(default)]
     pub reverting_would_fix: bool,
+    /// Set by the DAEMON when this failure's detail was byte-duplicate of
+    /// another failure in the same run (identical normalized traceback
+    /// tail): names the representative test whose `failure_detail` carries
+    /// the one full copy; this result's own detail is dropped as redundant.
+    /// The verdict is untouched -- the test still failed, is still counted
+    /// and named -- only the repeated bytes go. Motivated by a 61-identical-
+    /// traceback payload on a real repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_failure_as: Option<String>,
     /// True only when the test really ran its body to a verdict. False for a test
     /// that was collected but never executed -- a `skip`, a `skipif`, an
     /// `importorskip`, an `xfail`. The worker reports such a test with
