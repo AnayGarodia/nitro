@@ -42,6 +42,16 @@ pub struct TestResult {
     /// context for the agent, never an input to selection or caching.
     #[serde(default)]
     pub suspect_changes: Vec<String>,
+    /// Set by the DAEMON for a NEW failure: this test is in the pass cache
+    /// for EXACTLY the pre-edit content of every one of its dependencies --
+    /// i.e. reverting this run's changes provably returns it to a state it
+    /// has been observed to pass in. The strongest attribution the daemon can
+    /// make without running anything: not "your edit is near this failure"
+    /// but "undoing your edit fixes it". False means "no proof", never
+    /// "reverting won't help" -- the pass cache is bounded and a first-ever
+    /// run has no pre-edit passes to point at.
+    #[serde(default)]
+    pub reverting_would_fix: bool,
     /// True only when the test really ran its body to a verdict. False for a test
     /// that was collected but never executed -- a `skip`, a `skipif`, an
     /// `importorskip`, an `xfail`. The worker reports such a test with
@@ -96,7 +106,7 @@ pub enum WorkerCommand {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub results: Vec<TestResult>,
     /// test ID -> covered file -> the line numbers that test executed in it,

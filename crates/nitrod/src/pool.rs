@@ -1375,6 +1375,7 @@ mod tests {
             flaky: false,
             previously_failing: false,
             suspect_changes: vec![],
+            reverting_would_fix: false,
             // These are merge/partition tests: `executed` plays no part in either,
             // but a result that really ran is the honest default for a fixture
             // standing in for one pytest produced.

@@ -620,6 +620,13 @@ fn attribute_failures(
                 .collect()
         })
         .unwrap_or_default();
+    // For the revert-would-fix proof below: the graph's dependency index and
+    // its file hashes are, at this point in the run (before any mutation),
+    // exactly the PRE-EDIT state -- so `has_cached_pass` against them asks
+    // "is this test known to pass on the content every dependency had before
+    // this change?". Built once; the per-test call is a hash-map lookup plus
+    // one fingerprint.
+    let pre_edit_index = graph.dependency_index();
     for result in &mut worker_response.results {
         if result.passed || !result.executed {
             continue;
@@ -628,6 +635,13 @@ fn attribute_failures(
             result.previously_failing = true;
             continue;
         }
+        // The strongest claim first: a NEW failure whose pass cache holds a
+        // fingerprint for exactly the pre-edit content of all its
+        // dependencies is provably fixed by reverting this run's changes.
+        // Independent of the suspect heuristics below -- this is evidence,
+        // not inference -- and false only ever means "no proof available".
+        result.reverting_would_fix =
+            graph.has_cached_pass(&result.id, &pre_edit_index, graph.file_hashes());
         let Some(scan) = scan else {
             continue;
         };
@@ -1189,8 +1203,64 @@ mod score_full_run_tests {
             flaky: false,
             previously_failing,
             suspect_changes: vec![],
+            reverting_would_fix: false,
             executed: true,
         }
+    }
+
+    /// The revert-would-fix proof: a NEW failure whose pass cache holds a
+    /// fingerprint for exactly the pre-edit content of all its dependencies
+    /// gets the flag; a failure with no such recorded pass does not; and a
+    /// STANDING failure never gets it (its failure predates the edit, so
+    /// "reverting fixes it" would be exactly the misdirection
+    /// previously_failing exists to prevent).
+    #[test]
+    fn revert_would_fix_requires_a_recorded_pass_on_the_pre_edit_content() {
+        let mut graph = DependencyGraph::new();
+        let deps = vec!["src/a.py".to_string(), "tests/test_a.py".to_string()];
+        graph.record_coverage("tests/test_a.py::test_x", &deps);
+        graph.record_coverage("tests/test_a.py::test_never_passed", &deps);
+        graph.record_coverage("tests/test_a.py::test_standing_red", &deps);
+        let pre_edit_hashes: HashMap<String, String> = [
+            ("src/a.py".to_string(), "hash-old".to_string()),
+            ("tests/test_a.py".to_string(), "hash-t".to_string()),
+        ]
+        .into();
+        graph.record_file_hashes(pre_edit_hashes.clone());
+        // test_x passed on exactly the pre-edit state; test_never_passed
+        // has coverage but no recorded pass.
+        graph.record_pass(
+            "tests/test_a.py::test_x",
+            &graph.dependency_index(),
+            &pre_edit_hashes,
+        );
+        graph.record_verdict("tests/test_a.py::test_standing_red", false);
+
+        let mut response = WorkerResponse {
+            results: vec![
+                failure("tests/test_a.py::test_x", false),
+                failure("tests/test_a.py::test_never_passed", false),
+                failure("tests/test_a.py::test_standing_red", false),
+            ],
+            ..Default::default()
+        };
+        attribute_failures(&graph, &mut response, None);
+
+        assert!(
+            response.results[0].reverting_would_fix,
+            "known pass on the exact pre-edit dependency content: {:?}",
+            response.results[0]
+        );
+        assert!(
+            !response.results[1].reverting_would_fix,
+            "no recorded pass means no proof, flag stays off: {:?}",
+            response.results[1]
+        );
+        assert!(
+            response.results[2].previously_failing && !response.results[2].reverting_would_fix,
+            "a standing failure predates the edit -- never claim reverting fixes it: {:?}",
+            response.results[2]
+        );
     }
 
     fn summary_with(failures: Vec<TestResult>) -> ClientResponse {

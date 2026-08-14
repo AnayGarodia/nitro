@@ -452,6 +452,12 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
                             failure.suspect_changes.join(", ")
                         );
                     }
+                    if failure.reverting_would_fix {
+                        println!(
+                            "       reverting this change provably fixes it -- the test \
+                             passed on exactly the pre-edit content of all its dependencies"
+                        );
+                    }
                     if verbose {
                         if let Some(detail) = &failure.failure_detail {
                             println!("{detail}");
