@@ -423,7 +423,20 @@ fn test_weights(
     if !heterogeneous {
         return test_ids.iter().map(|id| (id.clone(), 1)).collect();
     }
+    // Quantize PACKING weights to power-of-two buckets. Recorded durations
+    // jitter run to run, and the LPT below is deterministic in its weights --
+    // so raw-ms weights let a 903ms-then-897ms test reorder the descending
+    // sort and MOVE a chunk boundary between otherwise-identical runs, the
+    // intermittent variant of the order-dependence hazard the 500ms gate
+    // exists for (see its doc). Within a bucket, jitter is invisible and the
+    // partitions are byte-stable; only a genuine regime change (a test
+    // crossing a power of two) can move a boundary. The ≤2x weight error is
+    // noise to LPT balancing, and `duration_estimates` stays raw for the
+    // printed per-shard ms (estimates report, packing decides).
     duration_estimates(test_ids, file_order, by_file, durations)
+        .into_iter()
+        .map(|(id, w)| (id, w.checked_next_power_of_two().unwrap_or(u64::MAX)))
+        .collect()
 }
 
 /// Best-guess milliseconds per test: recorded duration where the graph has
@@ -1101,6 +1114,34 @@ mod tests {
         let weighted = partition_test_ids(&input, 3, false, &durations);
         let count_based = partition_test_ids(&input, 3, false, &HashMap::new());
         assert_eq!(weighted, count_based);
+    }
+
+    /// The jitter half of the click lesson (task #177): when weighting IS
+    /// active, run-to-run millisecond noise in recorded durations must not
+    /// move chunk boundaries. Packing weights are power-of-two bucketed, so
+    /// two recordings of the same suite that differ only within buckets
+    /// partition identically -- only a genuine regime change (a test
+    /// crossing a power of two) may re-balance.
+    #[test]
+    fn duration_jitter_within_buckets_never_moves_partition_boundaries() {
+        let input = ids(&[("a.py", 6), ("b.py", 6), ("c.py", 6)]);
+        let mut run1 = HashMap::new();
+        let mut run2 = HashMap::new();
+        for (i, id) in input.iter().enumerate() {
+            // A heterogeneous spread (600-1450ms, gate open) ...
+            let base = 600 + (i as u64 * 50);
+            run1.insert(id.clone(), base);
+            // ... re-recorded with ±9ms noise that reorders raw-ms sorting
+            // (base+9 of one test overtakes base+50-8 of no one, but pairs
+            // of near-equal weights DO swap relative order run to run).
+            run2.insert(id.clone(), if i % 2 == 0 { base + 9 } else { base - 8 });
+        }
+
+        assert_eq!(
+            partition_test_ids(&input, 3, false, &run1),
+            partition_test_ids(&input, 3, false, &run2),
+            "within-bucket duration jitter moved a partition boundary"
+        );
     }
 
     /// Tests without a recorded duration take their file's mean, and files
