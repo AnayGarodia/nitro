@@ -320,14 +320,20 @@ fn print_response(response: ClientResponse, verbose: bool) {
                 );
             }
             if summary.failed > 0 || verbose {
-                for failure in &summary.failures {
+                // New failures first and in full -- they are the run's actual
+                // news. Standing failures are context, not news, and a suite
+                // with dozens of them (headless-agent feedback: 61 identical
+                // pager failures) buried the one signal line under a page of
+                // repetition. Collapse them past a handful; --verbose lists
+                // everything.
+                let (new_failures, standing): (Vec<_>, Vec<_>) =
+                    summary.failures.iter().partition(|f| !f.previously_failing);
+                for failure in &new_failures {
                     println!("  FAIL {}", failure.id);
                     // Attribution first, detail second: "did I just break this"
                     // is the question the reader answers before reading a
                     // traceback, so it goes where it is read first.
-                    if failure.previously_failing {
-                        println!("       already failing before this change");
-                    } else if !failure.suspect_changes.is_empty() {
+                    if !failure.suspect_changes.is_empty() {
                         println!(
                             "       appeared with your change to: {}",
                             failure.suspect_changes.join(", ")
@@ -338,6 +344,27 @@ fn print_response(response: ClientResponse, verbose: bool) {
                             println!("{detail}");
                         }
                     }
+                }
+                const STANDING_SHOWN: usize = 5;
+                let shown = if verbose {
+                    standing.len()
+                } else {
+                    STANDING_SHOWN.min(standing.len())
+                };
+                for failure in &standing[..shown] {
+                    println!("  FAIL {} (already failing before this change)", failure.id);
+                    if verbose {
+                        if let Some(detail) = &failure.failure_detail {
+                            println!("{detail}");
+                        }
+                    }
+                }
+                if standing.len() > shown {
+                    println!(
+                        "  ... and {} more already failing before this change \
+                         (--verbose lists all)",
+                        standing.len() - shown
+                    );
                 }
             }
             if summary.failed > 0 {
