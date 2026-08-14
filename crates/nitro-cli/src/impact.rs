@@ -104,6 +104,9 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
                     // file's import-time code -- a pure re-export __init__.py
                     // is covered by imports, not invisible to the suite.
                     && !graph.has_import_record(file)
+                    // A test file IS the suite; "no test covers your new
+                    // test" is noise, not a gap signal.
+                    && !nitro_core::graph::is_test_file_path(file)
             })
             .cloned()
             .collect()

@@ -2186,11 +2186,13 @@ mod tests {
     /// The completeness proof, and the reason a pooled fallback partitions a LIVE
     /// collection rather than anything the graph remembers.
     ///
-    /// After a first run has built a full graph, a brand-new test file AND a
-    /// brand-new test function inside an already-known file are added. Neither
-    /// exists in any record nitro holds. The next run falls back (the new file is
-    /// unknown), and a pooled fallback must still run both of them -- which it can
-    /// only do if its list came from pytest's own discovery at that moment.
+    /// After a first run has built a full graph, a brand-new test file, a
+    /// brand-new SOURCE module it imports, and a brand-new test function inside
+    /// an already-known file are all added. The unknown source module is what
+    /// forces the fallback (a new `test_*.py` alone no longer does -- it narrows
+    /// to running itself; see `is_test_file_path`'s gate in `graph.rs`), and a
+    /// pooled fallback must still run both new tests -- which it can only do if
+    /// its list came from pytest's own discovery at that moment.
     ///
     /// Partitioning against the graph's remembered test IDs would pass every other
     /// test in this file and silently drop exactly these two, turning a complete
@@ -2215,11 +2217,18 @@ mod tests {
             ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
         }
 
-        // A whole new test file the graph has never seen...
-        let mut new_file = String::from("from shared import step\n\n");
+        // A whole new test file the graph has never seen, importing a brand-new
+        // SOURCE module -- the unknown source file is the fallback trigger now
+        // that a lone new test file narrows to running itself instead.
+        fs::write(
+            dir.join("brand_new_helper.py"),
+            "def helper_step(n):\n    return n + 1\n",
+        )
+        .unwrap();
+        let mut new_file = String::from("from brand_new_helper import helper_step\n\n");
         for test in 0..6 {
             new_file.push_str(&format!(
-                "def test_brand_new_{test}():\n    assert step(1) == 2\n\n"
+                "def test_brand_new_{test}():\n    assert helper_step(1) == 2\n\n"
             ));
         }
         fs::write(dir.join("test_brand_new.py"), new_file).unwrap();
@@ -2234,7 +2243,7 @@ mod tests {
             ClientResponse::RunResult(r) => {
                 assert!(
                     r.fallback_reason.is_some(),
-                    "the new file is unknown to the graph, so this run must fall back: {r:?}"
+                    "the new SOURCE module is unknown to the graph, so this run must fall back: {r:?}"
                 );
                 assert_eq!(
                     r.selected, 43,

@@ -246,6 +246,20 @@ pub struct DependencyGraph {
     dirty: bool,
 }
 
+/// pytest's own default test-file patterns, and nothing looser: `test_*.py`
+/// or `*_test.py`. Everything else -- `conftest.py`, plugin modules, source
+/// files -- can influence OTHER tests and must keep the full fallback.
+/// Deliberately conservative: a project that customizes `python_files` to
+/// something these patterns miss just keeps the old always-fallback behavior
+/// for its new test files, which costs speed, never safety.
+pub fn is_test_file_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(stem) = name.strip_suffix(".py") else {
+        return false;
+    };
+    name.starts_with("test_") || stem.ends_with("_test")
+}
+
 /// Fingerprint of a test's complete dependency set at a given moment: a BLAKE3
 /// digest over every `(dependency path, content hash)` pair, in sorted order.
 ///
@@ -754,6 +768,20 @@ impl DependencyGraph {
             .filter(|f| !self.known_files.contains(*f))
             .filter(|f| !self.import_surface_unchanged(f, available))
             .partition(|f| self.has_import_record(f));
+        // A NEW test file is the second unknown the graph can answer more
+        // precisely than "run everything" (measured on wrapt: two of its
+        // seven walk commits fell back on a brand-new tests/*.py alone). A
+        // file the graph has never seen cannot have influenced any EXISTING
+        // test's recorded dependencies, and pytest's own test-file patterns
+        // (`test_*.py` / `*_test.py`) exclude `conftest.py` and plugins --
+        // the files that CAN reach into other tests. So when every unknown
+        // is a new test file, the safe-and-complete answer is: run each new
+        // file in full (the path selects everything pytest collects in it),
+        // alongside the normal selection for the known changed files. Any
+        // other unknown in the same change set still runs everything.
+        let (new_test_files, never_seen): (Vec<&String>, Vec<&String>) = never_seen
+            .into_iter()
+            .partition(|f| is_test_file_path(f));
         if !import_changed.is_empty() || !never_seen.is_empty() {
             let mut ids: Vec<String> = self.all_tests.iter().cloned().collect();
             ids.sort();
@@ -796,6 +824,14 @@ impl DependencyGraph {
         }
 
         let mut selected: HashSet<String> = self.known_failing().cloned().collect();
+        // Each new test file joins the selection as its own PATH: the worker
+        // hands a path to pytest, which collects and runs everything in it --
+        // complete for the one file whose contents the graph cannot know yet.
+        // The run that executes it records real per-test coverage, so the
+        // file is ordinary and known from the next invocation on.
+        for file in new_test_files {
+            selected.insert(file.clone());
+        }
         for file in changed_files {
             let Some(tests) = self.file_to_tests.get(file) else {
                 continue;
@@ -1001,6 +1037,67 @@ mod tests {
         );
         let reason = result.fallback_reason.expect(".pyi must fall back");
         assert!(reason.contains("no coverage data"), "{reason}");
+    }
+
+    /// New-test-file narrowing (task #144's second measured case): a
+    /// brand-new `test_*.py` no longer runs the whole known suite -- it joins
+    /// the selection as its own path (pytest collects and runs everything in
+    /// it), next to the normal selection for the known files. The narrowing
+    /// applies ONLY when every unknown is a new test file: any opaque
+    /// unknown in the same change set -- a source file, a `conftest.py` --
+    /// keeps the full fallback.
+    #[test]
+    fn a_new_test_file_selects_itself_instead_of_everything() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/lib.py".to_string()]);
+
+        let result =
+            g.impacted_tests_with_regions(&["tests/test_new_feature.py".to_string()], None);
+        assert_eq!(result.fallback_reason, None, "{result:?}");
+        assert_eq!(result.test_ids, vec!["tests/test_new_feature.py".to_string()]);
+
+        // Alongside a known changed file: normal selection for the known
+        // file, the path for the new one.
+        let result = g.impacted_tests_with_regions(
+            &[
+                "src/lib.py".to_string(),
+                "tests/test_new_feature.py".to_string(),
+            ],
+            None,
+        );
+        assert_eq!(result.fallback_reason, None, "{result:?}");
+        let mut expected = vec![
+            "test_a".to_string(),
+            "tests/test_new_feature.py".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(result.test_ids, expected);
+
+        // A new conftest.py (or any non-test-pattern unknown) in the same
+        // change set: full fallback, no narrowing.
+        let result = g.impacted_tests_with_regions(
+            &[
+                "tests/test_new_feature.py".to_string(),
+                "tests/conftest.py".to_string(),
+            ],
+            None,
+        );
+        assert!(
+            result.fallback_reason.is_some(),
+            "a new conftest can reach into every test -- must fall back: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_file_pattern_matches_pytests_defaults_and_nothing_looser() {
+        assert!(is_test_file_path("tests/test_foo.py"));
+        assert!(is_test_file_path("test_foo.py"));
+        assert!(is_test_file_path("tests/core/foo_test.py"));
+        assert!(!is_test_file_path("tests/conftest.py"));
+        assert!(!is_test_file_path("src/lib.py"));
+        assert!(!is_test_file_path("tests/test_data.json"));
+        assert!(!is_test_file_path("contest.py"));
+        assert!(!is_test_file_path("src/latest.py"));
     }
 
     #[test]
