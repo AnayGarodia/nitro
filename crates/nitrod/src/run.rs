@@ -97,9 +97,23 @@ impl ChangeScan {
 /// one.
 pub fn scan_changes(project_path: &Path, base_ref: Option<&str>) -> anyhow::Result<ChangeScan> {
     match base_ref {
-        None => Ok(ChangeScan::WorkingTree(
-            nitro_core::diff::scan_working_tree(project_path)?,
-        )),
+        None => {
+            // One stat cache per project for the life of this process (see
+            // `diff::ScanCache`): the daemon scans the same tree on every
+            // request, speculation arm, and no-op, and re-hashing unchanged
+            // files was most of that cost. The CLI's one-shot path shares
+            // this code and simply gets a cold cache -- identical behavior,
+            // no speedup, no divergence.
+            static SCAN_CACHES: std::sync::OnceLock<
+                std::sync::Mutex<HashMap<std::path::PathBuf, nitro_core::diff::ScanCache>>,
+            > = std::sync::OnceLock::new();
+            let caches = SCAN_CACHES.get_or_init(Default::default);
+            let mut caches = caches.lock().expect("scan cache lock poisoned");
+            let cache = caches.entry(project_path.to_path_buf()).or_default();
+            Ok(ChangeScan::WorkingTree(
+                nitro_core::diff::scan_working_tree_cached(project_path, cache)?,
+            ))
+        }
         Some(base) => Ok(ChangeScan::BaseRef(nitro_core::diff::changed_files(
             project_path,
             Some(base),

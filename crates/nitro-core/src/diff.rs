@@ -78,6 +78,66 @@ pub struct WorkingTreeScan {
     pub blocks: HashMap<String, FileBlocks>,
 }
 
+/// Stat-validated hash reuse across scans -- git's own index trick. A file
+/// whose (size, nanosecond mtime) match a cached entry keeps its cached hash
+/// without being read; anything else is read and hashed exactly as before.
+///
+/// The racy-clean guard is what makes this safe rather than fast-and-wrong:
+/// an entry is only ever trusted when the file's mtime is STRICTLY OLDER
+/// than the instant the entry was recorded. A file modified in the same
+/// instant it was hashed (or on a filesystem with coarse mtime granularity)
+/// is never trusted and gets re-read every scan -- the failure mode of a
+/// coarse clock is wasted hashing, never a missed edit. This is git's own
+/// rule, with git's own residual hole: content replaced with SAME size and a
+/// deliberately back-dated mtime (utime pinning) is invisible to any
+/// stat-based check, ours and git's alike. Real editors and agent tools
+/// never do that; `NITRO_STAT_CACHE=off` exists for anyone whose tooling
+/// does.
+#[derive(Debug, Default)]
+pub struct ScanCache {
+    entries: HashMap<PathBuf, ScanCacheEntry>,
+}
+
+#[derive(Debug)]
+struct ScanCacheEntry {
+    size: u64,
+    mtime: std::time::SystemTime,
+    hash: String,
+    recorded_at: std::time::SystemTime,
+}
+
+impl ScanCache {
+    fn lookup(&self, absolute: &Path, meta: &std::fs::Metadata) -> Option<&str> {
+        if std::env::var("NITRO_STAT_CACHE").as_deref() == Ok("off") {
+            return None;
+        }
+        let entry = self.entries.get(absolute)?;
+        let mtime = meta.modified().ok()?;
+        if entry.size == meta.len() && entry.mtime == mtime && entry.mtime < entry.recorded_at {
+            Some(&entry.hash)
+        } else {
+            None
+        }
+    }
+
+    fn record(&mut self, absolute: PathBuf, meta: &std::fs::Metadata, hash: String) {
+        let Ok(mtime) = meta.modified() else { return };
+        self.entries.insert(
+            absolute,
+            ScanCacheEntry {
+                size: meta.len(),
+                mtime,
+                hash,
+                // Taken AFTER the read completed: the entry is trusted later
+                // only if the file's mtime is strictly before this instant,
+                // so a write landing during or right after our read (same
+                // observable mtime) can never be served from cache.
+                recorded_at: std::time::SystemTime::now(),
+            },
+        );
+    }
+}
+
 /// Shells out to `git diff` rather than linking libgit2 -- git is already installed
 /// on essentially every machine this tool's audience runs on, and this avoids an
 /// extra native-linked dependency for a project whose whole pitch is being fast and
@@ -276,6 +336,7 @@ fn scan_git_tree(
     path_prefix: &str,
     depth: usize,
     out: &mut WorkingTreeScan,
+    cache: &mut ScanCache,
 ) -> anyhow::Result<()> {
     let output = Command::new("git")
         .args([
@@ -332,25 +393,43 @@ fn scan_git_tree(
             continue;
         }
         if file_type.is_file() {
-            if let Ok(bytes) = std::fs::read(&absolute) {
-                // Block structure comes off the SAME bytes the hash does -- see
-                // `WorkingTreeScan`. A file that cannot be scanned confidently is
-                // simply left out of `blocks`, which reads downstream as "no
-                // block data" and keeps the old whole-file behavior for it.
-                let hash = hash_bytes(&bytes);
-                if pyblocks::is_python_path(&path) {
-                    if let Some(blocks) = analyze_memoized(&hash, &bytes) {
-                        out.blocks.insert(path.clone(), blocks);
-                    }
+            // Stat-validated reuse (see `ScanCache`): an unchanged file skips
+            // the read, the hash, AND the block analysis. Skipping blocks is
+            // safe because every downstream consumer reads blocks only for
+            // CHANGED files (selection's `available`, preamble/region
+            // recording is Some-gated) -- an unchanged file's existing graph
+            // records already describe this exact content.
+            if let Ok(meta) = std::fs::symlink_metadata(&absolute) {
+                if let Some(hash) = cache.lookup(&absolute, &meta) {
+                    out.hashes.insert(path, hash.to_string());
+                    continue;
                 }
-                out.hashes.insert(path, hash);
+                if let Ok(bytes) = std::fs::read(&absolute) {
+                    // Block structure comes off the SAME bytes the hash does -- see
+                    // `WorkingTreeScan`. A file that cannot be scanned confidently is
+                    // simply left out of `blocks`, which reads downstream as "no
+                    // block data" and keeps the old whole-file behavior for it.
+                    let hash = hash_bytes(&bytes);
+                    if pyblocks::is_python_path(&path) {
+                        if let Some(blocks) = analyze_memoized(&hash, &bytes) {
+                            out.blocks.insert(path.clone(), blocks);
+                        }
+                    }
+                    // Re-stat AFTER the read: recording the pre-read metadata
+                    // would let a write that landed mid-read be cached under
+                    // the new mtime with the old bytes' hash.
+                    if let Ok(after) = std::fs::symlink_metadata(&absolute) {
+                        cache.record(absolute.clone(), &after, hash.clone());
+                    }
+                    out.hashes.insert(path, hash);
+                }
             }
             continue;
         }
         if file_type.is_dir() {
             // git lists a submodule as a single directory entry (a gitlink), never
             // as its contents.
-            scan_gitlink(&absolute, &path, depth, out);
+            scan_gitlink(&absolute, &path, depth, out, cache);
         }
         // Anything else -- sockets, FIFOs, devices -- is skipped, so an untracked
         // FIFO in the tree cannot hang the scan.
@@ -376,7 +455,13 @@ fn scan_git_tree(
 /// the precise failure this module exists to prevent. Per-file hashes have no such
 /// blind spot, and they additionally line up with the keys coverage records, so
 /// submodule files get real selective runs rather than only a fallback.
-fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut WorkingTreeScan) {
+fn scan_gitlink(
+    absolute: &Path,
+    path: &str,
+    depth: usize,
+    out: &mut WorkingTreeScan,
+    cache: &mut ScanCache,
+) {
     // An uninitialized submodule is an empty directory with no `.git` entry, and
     // `git ls-files` run inside one does NOT fail -- git walks UP to the outer
     // repository and exits 0 with unrelated output. Verified empirically. So the
@@ -389,7 +474,7 @@ fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut WorkingTree
         return;
     }
     let mut nested = WorkingTreeScan::default();
-    match scan_git_tree(absolute, &format!("{path}/"), depth + 1, &mut nested) {
+    match scan_git_tree(absolute, &format!("{path}/"), depth + 1, &mut nested, cache) {
         Ok(()) => {
             out.hashes.extend(nested.hashes);
             out.blocks.extend(nested.blocks);
@@ -435,10 +520,20 @@ fn scan_gitlink(absolute: &Path, path: &str, depth: usize, out: &mut WorkingTree
 /// nitro had recorded a hash for it before, its absence reads as "changed" in
 /// `changed_files_since_hashes`.
 pub fn scan_working_tree(repo_path: &Path) -> anyhow::Result<WorkingTreeScan> {
+    scan_working_tree_cached(repo_path, &mut ScanCache::default())
+}
+
+/// `scan_working_tree` with a caller-held `ScanCache` (see its doc): the
+/// daemon holds one per project so repeated scans re-hash only what changed.
+/// A fresh/default cache reproduces the uncached behavior byte for byte.
+pub fn scan_working_tree_cached(
+    repo_path: &Path,
+    cache: &mut ScanCache,
+) -> anyhow::Result<WorkingTreeScan> {
     let (root, prefix) = repo_root_and_prefix(repo_path)?;
 
     let mut root_relative = WorkingTreeScan::default();
-    scan_git_tree(&root, "", 0, &mut root_relative)?;
+    scan_git_tree(&root, "", 0, &mut root_relative, cache)?;
 
     let mut scan = WorkingTreeScan {
         hashes: HashMap::with_capacity(root_relative.hashes.len()),
@@ -594,6 +689,113 @@ pub fn is_presumed_inert(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stat cache's two invariants, pinned at the unit level:
+    /// (1) a matching (size, mtime) entry recorded strictly AFTER the file's
+    /// mtime is served; (2) the racy-clean guard -- an entry whose recorded
+    /// instant is not strictly after the file's mtime is NEVER served, so an
+    /// edit landing in the same observable instant (or a coarse-mtime
+    /// filesystem) always re-reads. An edit that changes size or mtime is a
+    /// plain miss.
+    #[test]
+    fn scan_cache_serves_stat_matches_and_refuses_racy_entries() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!(
+            "nitro-scan-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        // Pin the mtime firmly in the past so recorded_at (now) is strictly
+        // after it -- the trusted case, no sleeps needed.
+        let old = SystemTime::now() - Duration::from_secs(10);
+        filetime_set(&file, old);
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+
+        let mut cache = ScanCache::default();
+        cache.record(file.clone(), &meta, "hash-1".to_string());
+        assert_eq!(cache.lookup(&file, &meta), Some("hash-1"));
+
+        // Same size, same mtime, but the entry claims it was recorded AT the
+        // file's exact mtime (not strictly after): racy, must refuse. Uses
+        // the entry's own recorded mtime, not `old` -- utime truncates to
+        // whole seconds, so the two differ by the fractional part.
+        let recorded_mtime = cache.entries.get(&file).unwrap().mtime;
+        cache.entries.get_mut(&file).unwrap().recorded_at = recorded_mtime;
+        assert_eq!(cache.lookup(&file, &meta), None, "racy entry served");
+
+        // Restore trust, then a real edit: same byte count, new mtime -- miss.
+        cache.entries.get_mut(&file).unwrap().recorded_at = SystemTime::now();
+        std::fs::write(&file, "x = 2\n").unwrap();
+        let meta_after = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(cache.lookup(&file, &meta_after), None, "edit served stale");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn filetime_set(path: &Path, when: std::time::SystemTime) {
+        // std has no utime; shelling to touch keeps this dependency-free.
+        let secs = when
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &format!("import os,sys; os.utime(sys.argv[1], ({secs}, {secs}))"),
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("python3 utime");
+        assert!(out.status.success());
+    }
+
+    /// End to end: two cached scans of the same tree agree byte for byte
+    /// with an uncached scan, and an edit between cached scans is seen.
+    #[test]
+    fn cached_scans_match_uncached_and_see_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitro-scan-cache-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [("a.py", "def f():\n    return 1\n"), ("b.txt", "data\n")] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+
+        let mut cache = ScanCache::default();
+        let first = scan_working_tree_cached(&dir, &mut cache).unwrap();
+        let uncached = scan_working_tree(&dir).unwrap();
+        assert_eq!(first.hashes, uncached.hashes);
+
+        let second = scan_working_tree_cached(&dir, &mut cache).unwrap();
+        assert_eq!(second.hashes, first.hashes, "cached rescan must agree");
+
+        std::fs::write(dir.join("a.py"), "def f():\n    return 2\n").unwrap();
+        let third = scan_working_tree_cached(&dir, &mut cache).unwrap();
+        assert_ne!(
+            third.hashes.get("a.py"),
+            first.hashes.get("a.py"),
+            "an edit between cached scans must be seen"
+        );
+        assert_eq!(third.hashes.get("b.txt"), first.hashes.get("b.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Pins the digest to the published BLAKE3 test vectors.
     ///
