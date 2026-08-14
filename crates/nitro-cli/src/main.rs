@@ -4,6 +4,7 @@ mod daemon;
 mod impact;
 mod init;
 mod mcp;
+mod verify;
 
 use clap::{Parser, Subcommand};
 use nitro_core::protocol::ClientResponse;
@@ -122,6 +123,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// The one call that answers "is this edit safe?": run the impacted
+    /// tests AND the project's own static checkers (ruff, mypy via dmypy)
+    /// concurrently on the warm daemon, and return one verdict. `safe` iff
+    /// everything came back clean; exit 1 otherwise. Costs max(tests,
+    /// checks), not their sum.
+    Verify {
+        /// Emit one JSON object (`{"verify": {...}}`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        base_ref: Option<String>,
+    },
     /// Serve nitro as an MCP server over stdio, so any MCP-speaking agent
     /// harness (Codex, Cursor, OpenHands, SDK agents -- not just Claude
     /// Code's hook) gets `nitro_run`/`nitro_impact`/`nitro_check`/
@@ -226,6 +239,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Check { json } => {
             check::check_command(&PathBuf::from("."), json)?;
+        }
+        Commands::Verify { json, base_ref } => {
+            verify::run(&PathBuf::from("."), base_ref.as_deref(), json).await?;
         }
         Commands::Mcp { help_install } => {
             if help_install {

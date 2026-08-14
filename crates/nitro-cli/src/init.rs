@@ -113,6 +113,7 @@ const CLAUDE_MD_SUBSET_PYTHON: &str = "\
 const CLAUDE_MD_SUBSET_VITEST: &str =
     "- `nitro run <test files>` -- exactly your chosen files, warm\n";
 const CLAUDE_MD_COMMON_TAIL: &str = "\
+- `nitro verify` -- THE post-edit call: impacted tests + configured checkers concurrently, one verdict
 - `nitro run --all` -- full-suite confirmation run (feeds the trust ledger)
 - `nitro run --base-ref <ref>` -- impact vs a git ref instead of the last run
 - `nitro impact` -- preview what would run, without running (add `--json` for detail)

@@ -136,6 +136,19 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "nitro_verify",
+            "description": "THE post-edit call: run the impacted tests AND the project's own \
+                static checkers concurrently on the warm daemon and return one verdict -- \
+                `safe: true` iff everything came back clean. Prefer this over separate \
+                run/check calls; it costs max(tests, checks), not their sum.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": { "type": "string", "description": "Select tests against this git ref instead of the last run." }
+                }
+            }
+        },
+        {
             "name": "nitro_check",
             "description": "Run the project's own static checkers (ruff, mypy via its warm \
                 dmypy daemon) and return one combined verdict with verbatim error lines. \
@@ -165,6 +178,16 @@ async fn call_tool(project: &Path, message: &Value) -> Result<Value, (i64, Strin
     let outcome: Result<(Value, bool), String> = match name {
         "nitro_run" => run_tool(project, &args).await,
         "nitro_impact" => impact_tool(project, &args),
+        "nitro_verify" => {
+            let base_ref = args
+                .get("base_ref")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let (report, _test_line) =
+                crate::verify::collect(project, base_ref.as_deref()).await;
+            let is_error = !report.safe;
+            Ok((json!({ "verify": report }), is_error))
+        }
         "nitro_check" => {
             let report = check::collect(project);
             let failed = report.issues_total > 0
@@ -292,7 +315,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["nitro_run", "nitro_impact", "nitro_check", "nitro_status"]
+            vec![
+                "nitro_run",
+                "nitro_impact",
+                "nitro_verify",
+                "nitro_check",
+                "nitro_status"
+            ]
         );
         for tool in tools.as_array().unwrap() {
             assert!(
