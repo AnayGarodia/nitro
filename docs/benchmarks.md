@@ -80,3 +80,13 @@ else = that arm's timing is INVALID for comparison and is excluded, with the
 exclusion listed. The first 16 fleet repos were measured before the rc
 fields existed; each gets one post-hoc testmon validity probe (same venv,
 exit code checked) before any testmon comparison is cited for it.
+
+## Run 7 provenance addendum 2 (mixed output-only binaries, disclosed)
+
+The fleet's first 23 repos were measured on the binary at 9446b5d
+(641cfb454c4f); the remainder on 58c4cb3 (7a875c350fbd). The diff between
+them is the two blind-session presentation fixes only -- speculation label +
+executed/cached split in the CLI summary line -- verified by `git diff
+9446b5d..58c4cb3 --stat`: no selection, dispatch, worker, or timing-path
+code changed. Re-measuring 23 repos over a print-format change would have
+cost hours for zero informational value; disclosed here instead.
