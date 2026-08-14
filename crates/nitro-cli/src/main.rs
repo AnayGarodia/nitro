@@ -1,3 +1,4 @@
+mod check;
 mod ci;
 mod daemon;
 mod impact;
@@ -107,6 +108,19 @@ enum Commands {
         #[arg(long)]
         shards: Option<usize>,
     },
+    /// Run the project's own static checkers -- currently ruff and mypy --
+    /// and report one combined verdict. mypy runs through dmypy (its warm
+    /// daemon, status file under .nitro/) and answers in ~0.25s where plain
+    /// incremental mypy takes seconds; when dmypy cannot honor the project's
+    /// config it falls back to plain mypy and says so, never silently
+    /// changing which errors the project's own tooling would report. Only
+    /// checkers the project has configured itself ([tool.ruff], [tool.mypy],
+    /// mypy.ini, ...) ever run.
+    Check {
+        /// Emit the report as one JSON object (`{"check": {...}}`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop this project's background daemon (and with it, its warm worker
     /// pool). The daemon also exits on its own after 30 idle minutes
     /// (`NITRO_IDLE` overrides, `NITRO_IDLE=0` keeps it forever); this is the
@@ -197,6 +211,9 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 impact::print_human(&report);
             }
+        }
+        Commands::Check { json } => {
+            check::check_command(&PathBuf::from("."), json)?;
         }
         Commands::Stop => {
             stop_daemon(&PathBuf::from("."));

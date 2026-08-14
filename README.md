@@ -70,6 +70,16 @@ affected tests run unconditionally.
   not faith.
 - `nitro impact` shows exactly what would run and why before running it.
 
+## Not just tests: `nitro check`
+
+The same warm-verdict treatment for the project's own static checkers.
+`nitro check` runs ruff and mypy (through dmypy, mypy's warm daemon) and
+prints one combined verdict -- measured on a mid-size typed repo, 0.25s
+where plain incremental mypy takes 1.5s after the same edit. Only checkers
+the project has configured itself ever run, and when dmypy cannot honor a
+project's mypy config it falls back to plain mypy and says so -- nitro never
+silently changes which errors your own tooling would report.
+
 ## Install
 
 Two binaries. That is the whole install -- the daemon embeds its own

@@ -100,8 +100,10 @@ test worker and runs only the tests impacted by your changes.
 /// The subset line differs per runtime: `-k`/`-x` are pytest flags the vitest
 /// worker rejects, and a CLAUDE.md that advertises them in a vitest project
 /// would send every agent's first targeted run into an error.
-const CLAUDE_MD_SUBSET_PYTHON: &str =
-    "- `nitro run <paths> [-k EXPR] [-x]` -- exactly your chosen subset, warm\n";
+const CLAUDE_MD_SUBSET_PYTHON: &str = "\
+- `nitro run <paths> [-k EXPR] [-x]` -- exactly your chosen subset, warm
+- `nitro check` -- the project's own ruff + mypy (mypy via warm dmypy), one verdict
+";
 const CLAUDE_MD_SUBSET_VITEST: &str =
     "- `nitro run <test files>` -- exactly your chosen files, warm\n";
 const CLAUDE_MD_COMMON_TAIL: &str = "\
