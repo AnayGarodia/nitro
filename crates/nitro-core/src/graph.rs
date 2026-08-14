@@ -161,6 +161,28 @@ pub struct DependencyGraph {
     /// over-selects once.
     #[serde(default)]
     file_import_regions: HashMap<String, Vec<String>>,
+    /// file path -> the file's PREAMBLE hash as of the last run that measured
+    /// its import behavior. Companion to `file_import_regions`, for one
+    /// specific consumer: the import-only-file gate in
+    /// `impacted_tests_with_regions`'s unknown-file check.
+    ///
+    /// `file_import_regions` deliberately excludes preamble-carried lines
+    /// (module-level statements) because every PER-TEST dependency set
+    /// already contains the preamble hash -- but an import-only file has no
+    /// per-test records at all, so for it the regions alone say nothing
+    /// about module-level edits. Without this hash, "stored import regions
+    /// all still present" would read a version-bump in a re-export
+    /// `__init__.py` as invisible -- silent under-selection. With it, the
+    /// gate demands the preamble hash still be among the file's current
+    /// hashes too, so any module-level change (a new export, a new
+    /// statement) breaks the match and falls back.
+    ///
+    /// ABSENT means the same thing absence means one field up: never
+    /// measured under this scheme, trust nothing, fall back. A graph.json
+    /// written before this field existed loads with it empty and behaves
+    /// exactly as before until the next completed run records it.
+    #[serde(default)]
+    file_import_preambles: HashMap<String, String>,
     /// Test IDs whose LAST real execution failed and that have not passed
     /// since. Every selection includes them until they pass again -- the
     /// testmon contract, and a correctness requirement, not a convenience:
@@ -357,6 +379,58 @@ impl DependencyGraph {
                 self.file_import_regions.insert(file.to_string(), regions);
             }
         }
+    }
+
+    /// See the `file_import_preambles` field. Recorded from the same run that
+    /// records the file's import regions -- the two are one measurement.
+    pub fn record_import_preamble(&mut self, file: &str, preamble_hash: String) {
+        if self.file_import_preambles.get(file) != Some(&preamble_hash) {
+            self.dirty = true;
+            self.file_import_preambles
+                .insert(file.to_string(), preamble_hash);
+        }
+    }
+
+    /// True when `file` has a recorded import record -- regions AND preamble
+    /// -- i.e. imports have been measured executing it. Such a file is NOT
+    /// invisible to the suite even if no per-test coverage names it: every
+    /// test runs its import-time code. Read by `nitro impact`'s test-gap
+    /// signal so a pure re-export `__init__.py` stops being reported as
+    /// "NO TEST COVERS this".
+    pub fn has_import_record(&self, file: &str) -> bool {
+        self.file_import_regions.contains_key(file) && self.file_import_preambles.contains_key(file)
+    }
+
+    /// The import-only-file gate for the unknown-file fallback: `file` has
+    /// never earned per-test coverage (it executes only at import), but its
+    /// entire import-visible surface -- every recorded import region AND the
+    /// preamble that carries its module-level statements -- is still present
+    /// byte-for-byte among the file's current hashes. Under exactly that
+    /// evidence, the change is invisible to every test (a comment, a
+    /// docstring, formatting), and running 1000 tests for it protects
+    /// nothing.
+    ///
+    /// Everything else refuses: no scan blocks for the file (non-Python
+    /// files like `.pyi` stubs -- their consumers read them as DATA, which no
+    /// trace can see), no recorded regions, no recorded preamble (a graph
+    /// from before this field existed), or any hash missing (a real
+    /// import-visible edit). Refusal falls back to running everything, the
+    /// same direction every other uncertainty here resolves.
+    fn import_surface_unchanged(
+        &self,
+        file: &str,
+        available: Option<&HashMap<String, HashSet<String>>>,
+    ) -> bool {
+        let Some(present) = available.and_then(|a| a.get(file)) else {
+            return false;
+        };
+        let Some(regions) = self.file_import_regions.get(file) else {
+            return false;
+        };
+        let Some(preamble) = self.file_import_preambles.get(file) else {
+            return false;
+        };
+        present.contains(preamble) && regions.iter().all(|r| present.contains(r))
     }
 
     pub fn known_files(&self) -> HashSet<String> {
@@ -668,19 +742,54 @@ impl DependencyGraph {
             };
         }
 
-        let unknown: Vec<&String> = changed_files
+        // A file with no per-test coverage is not automatically a mystery:
+        // an import-only file (a pure re-export `__init__.py`) earns no
+        // coverage because its code runs before any test's context opens --
+        // but its import record can PROVE a change is invisible (see
+        // `import_surface_unchanged`). Only proven-invisible files are
+        // excused from the fallback; they then contribute zero tests in the
+        // loop below, exactly like a known file whose regions are intact.
+        let (import_changed, never_seen): (Vec<&String>, Vec<&String>) = changed_files
             .iter()
             .filter(|f| !self.known_files.contains(*f))
-            .collect();
-        if !unknown.is_empty() {
+            .filter(|f| !self.import_surface_unchanged(f, available))
+            .partition(|f| self.has_import_record(f));
+        if !import_changed.is_empty() || !never_seen.is_empty() {
             let mut ids: Vec<String> = self.all_tests.iter().cloned().collect();
             ids.sort();
+            // Two different honest reasons: "never measured" and "import-time
+            // code changed" both run everything, but the second is selection
+            // WORKING (every test executes that file's imports), not missing
+            // data -- and the old blanket "no coverage data" wording read as
+            // a bug report to a real user.
+            let mut parts: Vec<String> = Vec::new();
+            if !never_seen.is_empty() {
+                parts.push(format!(
+                    "no coverage data for {} changed file(s) ({})",
+                    never_seen.len(),
+                    never_seen
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !import_changed.is_empty() {
+                parts.push(format!(
+                    "import-time code changed in {} file(s) ({}) -- every test executes it",
+                    import_changed.len(),
+                    import_changed
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             return SelectionResult {
                 test_ids: ids,
                 fallback_reason: Some(format!(
-                    "no coverage data for {} changed file(s) ({}); running all {} known tests to stay safe",
-                    unknown.len(),
-                    unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                    "{}; running all {} known tests to stay safe",
+                    parts.join("; "),
                     self.all_tests.len()
                 )),
             };
@@ -807,6 +916,92 @@ impl DependencyGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The import-only-file gate (task #144, measured on wrapt): a file with
+    /// no per-test coverage anywhere -- a pure re-export `__init__.py` --
+    /// used to trip the unknown-file fallback on EVERY edit, comments
+    /// included (1190 tests for a trailing `# probe`). With a recorded
+    /// import record (regions + preamble), a change whose import-visible
+    /// surface is byte-identical selects nothing; any missing hash -- a
+    /// module-level edit, i.e. a changed preamble -- still runs everything,
+    /// under a reason that names the import-time change instead of claiming
+    /// "no coverage data".
+    #[test]
+    fn an_import_only_file_with_intact_import_surface_skips_the_fallback() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/lib.py".to_string()]);
+        // src/pkg/__init__.py: measured at import, never in per-test coverage.
+        g.record_import_regions("src/pkg/__init__.py", Some(vec!["region-r1".to_string()]));
+        g.record_import_preamble("src/pkg/__init__.py", "preamble-p1".to_string());
+
+        // Comment edit: whole-file hash changed, but every import-visible
+        // hash is still offered by the current scan.
+        let intact = HashMap::from([(
+            "src/pkg/__init__.py".to_string(),
+            HashSet::from(["preamble-p1".to_string(), "region-r1".to_string()]),
+        )]);
+        let result = g.impacted_tests_with_regions(
+            &["src/pkg/__init__.py".to_string()],
+            Some(&intact),
+        );
+        assert_eq!(result.fallback_reason, None, "{result:?}");
+        assert!(
+            result.test_ids.is_empty(),
+            "an import-invisible change selects nothing: {result:?}"
+        );
+
+        // Module-level edit: the preamble hash is gone from the scan even
+        // though the recorded regions survive. MUST fall back -- the regions
+        // deliberately exclude module-level statements, so their intactness
+        // alone proves nothing.
+        let preamble_changed = HashMap::from([(
+            "src/pkg/__init__.py".to_string(),
+            HashSet::from(["preamble-p2".to_string(), "region-r1".to_string()]),
+        )]);
+        let result = g.impacted_tests_with_regions(
+            &["src/pkg/__init__.py".to_string()],
+            Some(&preamble_changed),
+        );
+        let reason = result.fallback_reason.expect("a module-level edit must fall back");
+        assert!(
+            reason.contains("import-time code changed"),
+            "the reason must name the real cause, not claim missing data: {reason}"
+        );
+        assert_eq!(result.test_ids, vec!["test_a".to_string()]);
+    }
+
+    /// The gate trusts nothing it cannot verify: no recorded preamble (a
+    /// graph written before the field existed), or no scan blocks for the
+    /// file (a `.pyi` stub -- read as DATA by its consumers, invisible to
+    /// any trace), still falls back with the no-coverage reason.
+    #[test]
+    fn the_import_only_gate_refuses_without_full_evidence() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/lib.py".to_string()]);
+        // Regions recorded but NO preamble: pre-upgrade graph shape.
+        g.record_import_regions("src/pkg/__init__.py", Some(vec!["region-r1".to_string()]));
+
+        let intact = HashMap::from([(
+            "src/pkg/__init__.py".to_string(),
+            HashSet::from(["preamble-p1".to_string(), "region-r1".to_string()]),
+        )]);
+        let result = g.impacted_tests_with_regions(
+            &["src/pkg/__init__.py".to_string()],
+            Some(&intact),
+        );
+        assert!(
+            result.fallback_reason.is_some(),
+            "no recorded preamble = never measured under this scheme = fall back: {result:?}"
+        );
+
+        // A .pyi stub: nothing recorded, no blocks in the scan either.
+        let result = g.impacted_tests_with_regions(
+            &["src/stubs/__init__.pyi".to_string()],
+            Some(&HashMap::new()),
+        );
+        let reason = result.fallback_reason.expect(".pyi must fall back");
+        assert!(reason.contains("no coverage data"), "{reason}");
+    }
 
     #[test]
     fn durations_persist_across_serialization_and_die_with_their_test() {

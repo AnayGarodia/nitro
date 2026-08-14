@@ -100,6 +100,10 @@ pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>)
                     && graph
                         .tests_covering(file)
                         .is_none_or(|tests| tests.is_empty())
+                    // A measured import record means every test executes this
+                    // file's import-time code -- a pure re-export __init__.py
+                    // is covered by imports, not invisible to the suite.
+                    && !graph.has_import_record(file)
             })
             .cloned()
             .collect()

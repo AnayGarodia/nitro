@@ -847,6 +847,15 @@ pub fn apply_run_result(
                     file,
                     layout.get(file).and_then(|b| b.import_regions(lines)),
                 );
+                // The preamble is the other half of the same measurement: for
+                // an import-ONLY file (no per-test coverage anywhere), the
+                // regions deliberately exclude module-level statements --
+                // those live in the preamble -- so the unknown-file gate in
+                // `impacted_tests_with_regions` needs this hash to prove a
+                // change is import-invisible. See `file_import_preambles`.
+                if let Some(blocks) = layout.get(file) {
+                    graph.record_import_preamble(file, blocks.preamble_hash.clone());
+                }
             }
         }
     }
