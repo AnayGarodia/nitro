@@ -704,11 +704,40 @@ impl WorkerPool {
         test_ids: Option<Vec<String>>,
         config: &PoolConfig,
     ) -> anyhow::Result<WorkerResponse> {
+        self.run_tests_with_args(test_ids, &[], config).await
+    }
+
+    /// `run_tests` plus extra runner arguments (today: a `-k` expression from a
+    /// targeted `nitro run`), appended to every partition's invocation. Appending
+    /// the same filter to each partition is equivalent to filtering the whole
+    /// batch: `-k` deselects within whatever IDs a worker was given, so the union
+    /// across partitions equals one worker running all IDs with the filter.
+    pub async fn run_tests_with_args(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+        extra_args: &[String],
+        config: &PoolConfig,
+    ) -> anyhow::Result<WorkerResponse> {
         // Cleared first so a previous run's IDs can never be read as this one's by
         // the daemon's error arms. Every early return below therefore reports
         // "nothing dispatched", which is exactly right for all of them: they either
         // dispatched no explicit IDs, or dispatched nothing at all.
         self.dispatched.clear();
+
+        // A run carrying extra runner args (a `-k` expression) stays on the
+        // primary worker, sequentially. The filter's match count is unknown
+        // before the run, so any pool sizing here would be sized to the
+        // UNFILTERED batch -- growing interpreters for tests `-k` then
+        // deselects. Agents reach for `-k` precisely when they mean "a small
+        // targeted subset", and one warm worker is the right cost for that.
+        if !extra_args.is_empty() {
+            if let Some(ids) = &test_ids {
+                self.dispatched.clone_from(ids);
+            }
+            return self.workers[0]
+                .run_tests_with_args(test_ids, extra_args)
+                .await;
+        }
 
         // Whether `ids` below were DERIVED here from a live collection (a fallback
         // run) rather than handed in by the caller. It changes only what happens if

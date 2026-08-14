@@ -106,8 +106,19 @@ use nitrod::pool::{PoolConfig, WorkerPool};
 use nitrod::run::{self, RunPlan};
 use std::path::Path;
 
-pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientResponse> {
+/// `targets`/`extra_args`/`run_all` mirror the daemon's `RunOptions` exactly --
+/// see `nitrod::server`'s doc on that struct. The one-shot path honors them the
+/// same way: targets/extra args bypass selection and do NOT advance the
+/// baseline; `--all` forces a full run and scores the trust ledger.
+pub async fn run(
+    project_path: &Path,
+    base_ref: Option<&str>,
+    targets: Vec<String>,
+    extra_args: Vec<String>,
+    run_all: bool,
+) -> Result<ClientResponse> {
     let mut graph = nitrod::persist::load(project_path);
+    let targeted = !run_all && !(targets.is_empty() && extra_args.is_empty());
 
     // Same git-facing scan the daemon path uses -- see `nitrod::run`'s module
     // doc. No lock to avoid holding here (there is no lock at all in this
@@ -116,6 +127,15 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // rather than a lookalike.
     let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
     let selection = run::select(&scan, &graph);
+    // See the daemon's `would_have_run`: the plain selection's impact set, kept
+    // (for `--all` only) to judge afterwards whether a new failure was one
+    // selection would have missed.
+    let would_have_run: Option<std::collections::HashSet<String>> =
+        if run_all && selection.fallback_reason.is_none() {
+            Some(selection.test_ids.iter().cloned().collect())
+        } else {
+            None
+        };
     // Including the result cache, which `run::plan` owns -- see its doc. A CI job
     // re-running the same commit's tests (a flaky-retry re-run, a re-queued job on
     // an unchanged tree) is exactly the case the cache exists to make free, and it
@@ -123,7 +143,20 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // implementation. Note the cache is only ever consulted on a plain run: the
     // more common CI shape, `--base-ref`, scans no content hashes and so runs every
     // selected test for real, exactly as it did before this feature existed.
-    let (test_ids, fallback_reason, cached_ids) =
+    let (test_ids, fallback_reason, cached_ids) = if run_all {
+        (
+            None,
+            Some("--all: full verified run requested".to_string()),
+            Vec::new(),
+        )
+    } else if targeted {
+        let ids = if targets.is_empty() {
+            None
+        } else {
+            Some(targets.clone())
+        };
+        (ids, None, Vec::new())
+    } else {
         match run::plan(selection, &graph, scan.scanned_hashes()) {
             RunPlan::NothingToRun => {
                 return Ok(run::nothing_to_run(
@@ -144,7 +177,8 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
             }
             RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
             RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
-        };
+        }
+    };
 
     // A fresh, one-shot pool -- no daemon, no `ProjectState`, no reuse across
     // calls. It starts as a single worker and only grows if this selection is
@@ -162,7 +196,7 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // batch whether that batch ran on one worker or several.
     let timeout_result = tokio::time::timeout(
         nitrod::server::WORKER_RUN_TIMEOUT,
-        pool.run_tests(test_ids, &PoolConfig::from_env()),
+        pool.run_tests_with_args(test_ids, &extra_args, &PoolConfig::from_env()),
     )
     .await;
 
@@ -221,12 +255,32 @@ pub async fn run(project_path: &Path, base_ref: Option<&str>) -> Result<ClientRe
     // what `apply_run_result` decides below.
     pool.shutdown().await;
 
-    Ok(run::apply_run_result(
+    // Same as the daemon path: a targeted run's missing IDs are user-typed
+    // targets, surfaced rather than silently self-healed.
+    let requested_missing: Vec<String> = if targeted {
+        worker_response.missing_test_ids.clone()
+    } else {
+        Vec::new()
+    };
+
+    // `!targeted` is the no-baseline-advance safety hinge -- see
+    // `run::apply_run_result`'s doc.
+    let mut response = run::apply_run_result(
         project_path,
         &mut graph,
         worker_response,
         scan.working_tree(),
         fallback_reason,
         cached_ids,
-    ))
+        !targeted,
+    );
+    if run_all {
+        response = run::score_full_run(project_path, &mut graph, response, would_have_run.as_ref());
+    }
+    if !requested_missing.is_empty() {
+        if let ClientResponse::RunResult(summary) = &mut response {
+            summary.missing_targets = requested_missing;
+        }
+    }
+    Ok(response)
 }

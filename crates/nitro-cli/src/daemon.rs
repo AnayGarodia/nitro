@@ -152,6 +152,9 @@ pub async fn run(
     project_path: &Path,
     base_ref: Option<&str>,
     verbose: bool,
+    targets: Vec<String>,
+    extra_args: Vec<String>,
+    run_all: bool,
 ) -> Result<ClientResponse> {
     ensure_daemon(project_path).await?;
 
@@ -160,6 +163,9 @@ pub async fn run(
         project_path: project_path.to_string_lossy().to_string(),
         base_ref: base_ref.map(String::from),
         verbose,
+        targets,
+        extra_args,
+        run_all,
     };
     let mut line = serde_json::to_string(&request)?;
     line.push('\n');

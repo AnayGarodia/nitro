@@ -1218,6 +1218,19 @@ def _check_single_id(test_id):
     if not (plugin.session_started and plugin.collection_finished):
         return _INCONCLUSIVE
 
+    if "::" not in test_id:
+        # A bare file/directory PATH, not a `file::name` node ID. These only
+        # arrive from a targeted `nitro run <paths>` (the graph's own IDs
+        # always carry `::`), so the person-typed path is the thing to judge:
+        # it is stale only when the path itself is gone from disk. A path that
+        # exists is valid even when nothing was collected under it -- an empty
+        # test directory is NO_TESTS_COLLECTED on the retry, not a prune. The
+        # collector-id check below would misfire here: a real, collectible
+        # file's own collector ID is exactly what `collector_ids` contains,
+        # which for a node ID means "looked inside, name absent" but for a
+        # path target just means "the file exists" -- the opposite verdict.
+        return _STALE if not os.path.exists(test_id) else _VALID
+
     file_part = test_id.split("::")[0]
     if file_part in plugin.collector_ids or not os.path.exists(file_part):
         return _STALE
@@ -1407,7 +1420,11 @@ def _base_pytest_args():
     return args
 
 
-def _run_tests(test_ids):
+def _run_tests(test_ids, extra_args=None):
+    # extra_args: extra pytest arguments from a targeted `nitro run` (today a
+    # `-k` expression), appended verbatim. They only ever NARROW what runs
+    # within the requested targets -- selection safety is the daemon's concern
+    # (a targeted run never advances its baseline), not this function's.
     # test_ids is Option<Vec<String>> on the Rust side, and the three states it can
     # carry are NOT interchangeable: None means "run everything" (no test-id args to
     # pytest), Some([]) means "the diff affects zero tests, run nothing", and
@@ -1428,7 +1445,11 @@ def _run_tests(test_ids):
     # with our protocol -- fine for a single request/response `communicate()` call, but
     # it corrupts a persistent line-oriented stdout stream. Disable it so stdout carries
     # nothing but our own JSON line.
-    args = _base_pytest_args() + (list(test_ids) if test_ids is not None else [])
+    args = (
+        _base_pytest_args()
+        + list(extra_args or [])
+        + (list(test_ids) if test_ids is not None else [])
+    )
     exit_code, plugin = _run_pytest_with_coverage(args)
 
     # Checked before the exit-code handling below, and before the stale-ID self-heal
@@ -1509,7 +1530,7 @@ def _run_tests(test_ids):
                 return {"results": [], "coverage": {}, "import_coverage": {}, "error": None, "missing_test_ids": sorted(stale_ids)}
 
             _purge_stale_project_modules()
-            retry_args = _base_pytest_args() + valid_ids
+            retry_args = _base_pytest_args() + list(extra_args or []) + valid_ids
             retry_exit_code, retry_plugin = _run_pytest_with_coverage(retry_args)
             retry_error = None
             if int(retry_exit_code) in (2, 3, 4):
@@ -1650,9 +1671,13 @@ def main():
                 sys.stdout.write(json.dumps(response) + "\n")
                 sys.stdout.flush()
             elif _fork_isolation_enabled():
-                _run_tests_in_forked_child(command.get("test_ids"))
+                _run_tests_in_forked_child(
+                    command.get("test_ids"), command.get("extra_args") or []
+                )
             else:
-                response = _run_tests(command.get("test_ids"))
+                response = _run_tests(
+                    command.get("test_ids"), command.get("extra_args") or []
+                )
                 sys.stdout.write(json.dumps(response) + "\n")
                 sys.stdout.flush()
 
@@ -1677,7 +1702,7 @@ def _fork_isolation_enabled():
     return os.environ.get("NITRO_ISOLATE", "").strip() == "fork" and hasattr(os, "fork")
 
 
-def _run_tests_in_forked_child(test_ids):
+def _run_tests_in_forked_child(test_ids, extra_args=None):
     """One command, one child. The child inherits stdout and writes the
     response line itself; the parent only reaps it -- writing from both sides
     of a fork is how interleaved garbage lands on a protocol pipe, so exactly
@@ -1697,7 +1722,7 @@ def _run_tests_in_forked_child(test_ids):
         os.close(read_fd)
         code = 0
         try:
-            response = _run_tests(test_ids)
+            response = _run_tests(test_ids, extra_args)
             sys.stdout.write(json.dumps(response) + "\n")
             sys.stdout.flush()
             os.write(write_fd, b"1")

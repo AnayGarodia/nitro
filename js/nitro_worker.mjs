@@ -281,6 +281,21 @@ rl.on("line", (line) => {
           missing_test_ids: [],
           collected_test_ids: null,
         };
+      } else if ((command.extra_args ?? []).length > 0) {
+        // Extra runner args are pytest-shaped today (`-k EXPR`); vitest has no
+        // equivalent flag semantics, so refuse loudly rather than silently
+        // running MORE than the caller filtered for. File targets work fine --
+        // they arrive as test_ids, not extra_args.
+        response = {
+          results: [],
+          coverage: {},
+          import_coverage: {},
+          error:
+            "the vitest worker does not support extra runner arguments yet " +
+            `(got: ${command.extra_args.join(" ")}); name test files instead`,
+          missing_test_ids: [],
+          collected_test_ids: null,
+        };
       } else {
         response = await runTests(
           command.test_ids ?? null,

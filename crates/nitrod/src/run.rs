@@ -403,6 +403,9 @@ pub fn nothing_to_run(
         cached: 0,
         cached_test_ids: vec![],
         flaky_test_ids: vec![],
+        verified_full_runs: None,
+        selection_alarm: None,
+        missing_targets: vec![],
     })
 }
 
@@ -437,7 +440,62 @@ pub fn all_cached(
         cached,
         cached_test_ids: cached_ids,
         flaky_test_ids: vec![],
+        verified_full_runs: None,
+        selection_alarm: None,
+        missing_targets: vec![],
     })
+}
+
+/// Trust-ledger scoring for a completed `nitro run --all`, shared by the
+/// daemon and the one-shot CI path (same single-implementation rule as
+/// everything else in this module).
+///
+/// A full-suite run whose failures were all already known is direct evidence
+/// that selective runs have not been hiding a failure: it increments the
+/// graph's `verified_full_runs` counter and reports the new total. A NEW
+/// failure blocks the increment; and if plain selection would not even have
+/// SELECTED that test (`would_have_run` is the plain selection's impact set,
+/// `None` when it fell back to everything), that is the one signature meaning
+/// selection itself missed a dependency, and it is named in
+/// `selection_alarm` rather than left to look like an ordinary red test.
+pub fn score_full_run(
+    project_path: &Path,
+    graph: &mut DependencyGraph,
+    mut response: ClientResponse,
+    would_have_run: Option<&std::collections::HashSet<String>>,
+) -> ClientResponse {
+    if let ClientResponse::RunResult(summary) = &mut response {
+        let new_failures: Vec<&str> = summary
+            .failures
+            .iter()
+            .filter(|f| !f.previously_failing)
+            .map(|f| f.id.as_str())
+            .collect();
+        if new_failures.is_empty() {
+            summary.verified_full_runs = Some(graph.record_verified_full_run());
+            let _ = crate::persist::save(project_path, graph);
+        } else {
+            summary.verified_full_runs = Some(graph.verified_full_runs());
+            if let Some(would) = would_have_run {
+                let missed: Vec<&str> = new_failures
+                    .iter()
+                    .copied()
+                    .filter(|id| !would.contains(*id))
+                    .collect();
+                if !missed.is_empty() {
+                    summary.selection_alarm = Some(format!(
+                        "{} new failure(s) that a plain `nitro run` would NOT have \
+                         selected: {}. This means nitro's selection missed a real \
+                         dependency -- please report it, and rely on `nitro run --all` \
+                         until it is fixed.",
+                        missed.len(),
+                        missed.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    response
 }
 
 /// Wipes the cached passes of every test that was dispatched to a run whose
@@ -595,6 +653,16 @@ fn attribute_failures(
 /// This function also owns BOTH halves of the result cache's update, and the
 /// order they appear in below is the whole of what makes the cache safe. See the
 /// comments on each.
+/// `advance_baseline: false` is the safety hinge of targeted runs (`nitro run
+/// <targets>` / `-k EXPR`): such a run executes only the AGENT'S chosen subset,
+/// not the diff's full impact set, so completing one proves nothing about the
+/// other impacted tests. Advancing the file-hash baseline anyway would make the
+/// next plain `nitro run` see those files as "unchanged" and permanently skip
+/// the tests the targeted run left unrun -- silent under-selection, the one
+/// failure this project treats as a bug rather than a tradeoff. So a targeted
+/// run records everything that can only help (verdicts, coverage, cached
+/// passes -- the pass cache then serves those same tests instantly on the next
+/// plain run) but leaves the baseline and the run-completed markers untouched.
 pub fn apply_run_result(
     project_path: &Path,
     graph: &mut DependencyGraph,
@@ -602,6 +670,7 @@ pub fn apply_run_result(
     scan: Option<&WorkingTreeScan>,
     fallback_reason: Option<String>,
     cached_ids: Vec<String>,
+    advance_baseline: bool,
 ) -> ClientResponse {
     // The result cache still fingerprints over WHOLE-FILE content hashes and
     // nothing else -- deliberately left exactly as reviewed. See this module's
@@ -732,12 +801,25 @@ pub fn apply_run_result(
     // difference is the point: erasing a per-test record forces that test to be
     // re-verified, which is the safe direction, while erasing the import record
     // removes the only thing that would have forced anything.
-    if let Some(layout) = block_layout {
-        for (file, lines) in &worker_response.import_coverage {
-            graph.record_import_regions(
-                file,
-                layout.get(file).and_then(|b| b.import_regions(lines)),
-            );
+    // NOT on a targeted run (`advance_baseline == false`), and this gate is
+    // load-bearing: the import record is per FILE and speaks for EVERY test
+    // covering it, but a targeted run re-imported the file on behalf of only
+    // its own subset. Refreshing the shared record to the new content would
+    // make a module-level edit read as "unchanged" for all the OTHER tests
+    // covering the file -- they'd never run on the new content at all. Found
+    // by this feature's own cache test: the file-hash baseline was correctly
+    // held back while this record advanced underneath it. Leaving the record
+    // stale instead means the next plain run over-selects every test covering
+    // the file (the ones the targeted run already passed are served from the
+    // pass cache), which is the direction that costs speed, never safety.
+    if advance_baseline {
+        if let Some(layout) = block_layout {
+            for (file, lines) in &worker_response.import_coverage {
+                graph.record_import_regions(
+                    file,
+                    layout.get(file).and_then(|b| b.import_regions(lines)),
+                );
+            }
         }
     }
 
@@ -797,13 +879,15 @@ pub fn apply_run_result(
         }
     }
 
-    graph.record_run_completed();
-    // The run completed: pytest collected and ran, and every result is in
-    // hand. Only now is it true that nitro has reacted to these file
-    // contents, so only now may their hashes be recorded as the baseline the
-    // NEXT run measures against -- see `ChangeScan::WorkingTree`'s doc.
-    if let Some(current) = scanned_hashes {
-        graph.record_file_hashes(current.clone());
+    if advance_baseline {
+        graph.record_run_completed();
+        // The run completed: pytest collected and ran, and every result is in
+        // hand. Only now is it true that nitro has reacted to these file
+        // contents, so only now may their hashes be recorded as the baseline the
+        // NEXT run measures against -- see `ChangeScan::WorkingTree`'s doc.
+        if let Some(current) = scanned_hashes {
+            graph.record_file_hashes(current.clone());
+        }
     }
     let _ = crate::persist::save(project_path, graph);
 
@@ -839,6 +923,9 @@ pub fn apply_run_result(
         cached,
         cached_test_ids: cached_ids,
         flaky_test_ids,
+        verified_full_runs: None,
+        selection_alarm: None,
+        missing_targets: vec![],
     })
 }
 
@@ -1031,5 +1118,114 @@ mod first_run_baseline {
             RunPlan::AllCached(_) => "AllCached",
             RunPlan::Selective { .. } => "Selective",
         }
+    }
+}
+
+#[cfg(test)]
+mod score_full_run_tests {
+    use super::*;
+    use nitro_core::protocol::TestResult;
+
+    fn failure(id: &str, previously_failing: bool) -> TestResult {
+        TestResult {
+            id: id.to_string(),
+            passed: false,
+            duration_ms: 1,
+            failure_detail: None,
+            flaky: false,
+            previously_failing,
+            suspect_changes: vec![],
+            executed: true,
+        }
+    }
+
+    fn summary_with(failures: Vec<TestResult>) -> ClientResponse {
+        ClientResponse::RunResult(RunSummary {
+            selected: failures.len(),
+            total: failures.len(),
+            passed: 0,
+            failed: failures.len(),
+            failures,
+            fallback_reason: None,
+            cached: 0,
+            cached_test_ids: vec![],
+            flaky_test_ids: vec![],
+            verified_full_runs: None,
+            selection_alarm: None,
+            missing_targets: vec![],
+        })
+    }
+
+    fn unwrap_summary(response: ClientResponse) -> RunSummary {
+        match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("unexpected error: {message}"),
+        }
+    }
+
+    #[test]
+    fn already_known_failures_still_count_as_verification() {
+        let dir = std::env::temp_dir().join(format!("nitro-score-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut graph = DependencyGraph::new();
+        let scored = unwrap_summary(score_full_run(
+            &dir,
+            &mut graph,
+            summary_with(vec![failure("test_a.py::test_old_red", true)]),
+            Some(&HashSet::new()),
+        ));
+        assert_eq!(
+            scored.verified_full_runs,
+            Some(1),
+            "a standing failure was already reported by selective runs -- the full run \
+             CONFIRMS selection rather than indicting it: {scored:?}"
+        );
+        assert!(scored.selection_alarm.is_none(), "{scored:?}");
+    }
+
+    #[test]
+    fn a_new_failure_selection_would_have_caught_blocks_the_count_without_alarm() {
+        let dir = std::env::temp_dir().join(format!("nitro-score-caught-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut graph = DependencyGraph::new();
+        let would: HashSet<String> = ["test_a.py::test_new_red".to_string()].into();
+        let scored = unwrap_summary(score_full_run(
+            &dir,
+            &mut graph,
+            summary_with(vec![failure("test_a.py::test_new_red", false)]),
+            Some(&would),
+        ));
+        assert_eq!(
+            scored.verified_full_runs,
+            Some(0),
+            "a new failure is not a verification: {scored:?}"
+        );
+        assert!(
+            scored.selection_alarm.is_none(),
+            "selection would have selected it -- an ordinary failing edit, not a miss: {scored:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_failure_selection_would_have_missed_raises_the_alarm() {
+        let dir = std::env::temp_dir().join(format!("nitro-score-missed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut graph = DependencyGraph::new();
+        let would: HashSet<String> = HashSet::new();
+        let scored = unwrap_summary(score_full_run(
+            &dir,
+            &mut graph,
+            summary_with(vec![failure("test_a.py::test_new_red", false)]),
+            Some(&would),
+        ));
+        assert_eq!(scored.verified_full_runs, Some(0), "{scored:?}");
+        let alarm = scored
+            .selection_alarm
+            .as_deref()
+            .expect("the one signature that means selection missed a dependency");
+        assert!(alarm.contains("test_a.py::test_new_red"), "{alarm}");
     }
 }

@@ -250,7 +250,18 @@ impl WarmWorker {
         &mut self,
         test_ids: Option<Vec<String>>,
     ) -> anyhow::Result<WorkerResponse> {
-        self.send_run_tests(test_ids).await?;
+        self.run_tests_with_args(test_ids, &[]).await
+    }
+
+    /// `run_tests` plus extra runner arguments (a targeted run's `-k`
+    /// expression). Kept as a separate method so the many existing callers
+    /// stay unchanged and the args-carrying path is easy to find.
+    pub async fn run_tests_with_args(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+        extra_args: &[String],
+    ) -> anyhow::Result<WorkerResponse> {
+        self.send_run_tests_with_args(test_ids, extra_args).await?;
         self.recv_response().await
     }
 
@@ -277,9 +288,18 @@ impl WarmWorker {
         &mut self,
         test_ids: Option<Vec<String>>,
     ) -> anyhow::Result<()> {
+        self.send_run_tests_with_args(test_ids, &[]).await
+    }
+
+    pub(crate) async fn send_run_tests_with_args(
+        &mut self,
+        test_ids: Option<Vec<String>>,
+        extra_args: &[String],
+    ) -> anyhow::Result<()> {
         self.send(WorkerCommand::RunTests {
             test_ids,
             collect_only: false,
+            extra_args: extra_args.to_vec(),
         })
         .await
     }
@@ -297,6 +317,7 @@ impl WarmWorker {
         self.send(WorkerCommand::RunTests {
             test_ids: None,
             collect_only: true,
+            extra_args: vec![],
         })
         .await?;
         self.recv_response().await

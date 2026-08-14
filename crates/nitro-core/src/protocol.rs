@@ -86,6 +86,13 @@ pub enum WorkerCommand {
         /// which never sends this field, still parses as an ordinary run.
         #[serde(default)]
         collect_only: bool,
+        /// Extra runner arguments appended to the pytest invocation (today:
+        /// a `-k` expression from a targeted `nitro run`). Same
+        /// ride-on-run_tests reasoning as `collect_only`: an old worker
+        /// ignores the field and runs the ids unfiltered, which is a
+        /// superset of the ask -- more tests, never fewer. Defaults empty.
+        #[serde(default)]
+        extra_args: Vec<String>,
     },
 }
 
@@ -186,6 +193,27 @@ pub enum ClientRequest {
         project_path: String,
         base_ref: Option<String>,
         verbose: bool,
+        /// Explicit test targets (file paths or node ids) from the caller.
+        /// Non-empty switches the daemon into TARGETED mode: run exactly
+        /// this subset on the warm pool, skip selection, and -- critically --
+        /// do NOT advance the change-detection baseline (see
+        /// `run::apply_run_result`'s `advance_baseline` doc for why that is
+        /// the safety hinge). From the agent behavior study: agents' first
+        /// runs almost always carry their own targeting, and discarding it
+        /// forced them to choose between their hypothesis and warm speed.
+        #[serde(default)]
+        targets: Vec<String>,
+        /// Extra runner arguments to pass through (today: pytest's `-k`
+        /// expression). Same targeted-mode semantics as `targets`.
+        #[serde(default)]
+        extra_args: Vec<String>,
+        /// Run the ENTIRE suite regardless of what changed -- the
+        /// end-of-task confirmation step every observed agent performs, and
+        /// the trust ledger's input: a clean-tree full run whose failures
+        /// are all already known is positive evidence selection has not
+        /// been skipping anything.
+        #[serde(default)]
+        run_all: bool,
     },
 }
 
@@ -219,6 +247,27 @@ pub struct RunSummary {
     /// The IDs behind `cached`, for `--verbose` output. Empty when `cached` is 0.
     #[serde(default)]
     pub cached_test_ids: Vec<String>,
+    /// Set only on a `nitro run --all` result: how many full verified runs this
+    /// project has now accumulated (see `DependencyGraph::verified_full_runs`).
+    /// The trust ledger -- each count is one full-suite run whose failures were
+    /// all already known, i.e. one direct confirmation that selective runs have
+    /// not been hiding a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_full_runs: Option<u64>,
+    /// Set only when a `--all` run surfaces a failure that (a) was not already
+    /// known AND (b) plain selective `nitro run` would NOT have selected -- the
+    /// one signature that means selection itself missed something. A new failure
+    /// that selection would have caught anyway is just a failing edit and does
+    /// not set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_alarm: Option<String>,
+    /// Set only on a targeted run (`nitro run <targets>`): targets the agent
+    /// named that the worker confirmed do not exist (a typo'd path, a renamed
+    /// test). Never set for graph-internal stale IDs on plain runs -- those
+    /// self-heal silently, which is right for ids nitro chose itself but wrong
+    /// for ones a person just typed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +294,7 @@ mod tests {
         let cmd = WorkerCommand::RunTests {
             test_ids: Some(vec!["test_a".into(), "test_b".into()]),
             collect_only: false,
+            extra_args: vec![],
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: WorkerCommand = serde_json::from_str(&json).unwrap();
@@ -252,6 +302,7 @@ mod tests {
             WorkerCommand::RunTests {
                 test_ids,
                 collect_only,
+                ..
             } => {
                 assert_eq!(
                     test_ids,
@@ -316,6 +367,9 @@ mod tests {
             cached: 0,
             cached_test_ids: vec![],
             flaky_test_ids: vec![],
+            verified_full_runs: None,
+            selection_alarm: None,
+            missing_targets: vec![],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();

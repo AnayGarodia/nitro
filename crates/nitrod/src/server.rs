@@ -165,8 +165,25 @@ async fn handle_client(
         ClientRequest::Run {
             project_path,
             base_ref,
+            targets,
+            extra_args,
+            run_all,
             ..
-        } => handle_run(&project_path, base_ref.as_deref(), state, speculation).await,
+        } => {
+            let options = RunOptions {
+                targets,
+                extra_args,
+                run_all,
+            };
+            handle_run(
+                &project_path,
+                base_ref.as_deref(),
+                options,
+                state,
+                speculation,
+            )
+            .await
+        }
     };
 
     let mut out = serde_json::to_string(&response)?;
@@ -175,13 +192,45 @@ async fn handle_client(
     Ok(())
 }
 
+/// How a `nitro run` departs from the default "select from the diff" mode --
+/// straight off the wire from `ClientRequest::Run`'s optional fields. All
+/// three carry the agent-behavior study's two build items: target passthrough
+/// (`targets` + `extra_args`) and the verified full run (`run_all`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunOptions {
+    /// Paths / node IDs the agent named on the command line, run exactly as
+    /// given (selection bypassed). Empty = no explicit targets.
+    pub targets: Vec<String>,
+    /// Extra runner arguments (today: `-k EXPR`), appended to the invocation.
+    pub extra_args: Vec<String>,
+    /// `nitro run --all`: force a full-suite run and score it into the trust
+    /// ledger (see `DependencyGraph::verified_full_runs`).
+    pub run_all: bool,
+}
+
+impl RunOptions {
+    /// A plain diff-selected run -- the only shape speculation may claim,
+    /// since a speculative pre-run always ran exactly this shape.
+    fn is_plain(&self) -> bool {
+        self.targets.is_empty() && self.extra_args.is_empty() && !self.run_all
+    }
+
+    /// Targeted mode: run the agent's chosen subset instead of selecting.
+    /// Mutually exclusive with `run_all` by construction at the CLI, but if
+    /// both ever arrive, `run_all` wins -- running MORE, never fewer.
+    fn is_targeted(&self) -> bool {
+        !self.run_all && !(self.targets.is_empty() && self.extra_args.is_empty())
+    }
+}
+
 /// Production entry point -- always uses the real `WORKER_RUN_TIMEOUT`.
-/// Delegates to `handle_run_with_timeout`, which takes the timeout as a
+/// Delegates to `handle_run_with_options`, which takes the timeout as a
 /// parameter so tests can override it with something far shorter than 120s
 /// to exercise the timeout-eviction path without actually waiting 120s.
 async fn handle_run(
     project_path: &str,
     base_ref: Option<&str>,
+    options: RunOptions,
     state: ProjectState,
     speculation: crate::watch::Speculation,
 ) -> ClientResponse {
@@ -193,7 +242,7 @@ async fn handle_run(
     // today's behavior). base_ref requests ask a different question (diff
     // against a ref, not against nitro's own last run) and never claim.
     speculation.ensure_watching(&project, state.clone()).await;
-    if base_ref.is_none() {
+    if base_ref.is_none() && options.is_plain() {
         if let Ok(scan) = run::scan_changes(&project, None) {
             if let Some(hashes) = scan.scanned_hashes() {
                 let fp = crate::watch::fingerprint(hashes);
@@ -203,7 +252,15 @@ async fn handle_run(
             }
         }
     }
-    handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
+    handle_run_with_options(
+        project_path,
+        base_ref,
+        options,
+        state,
+        WORKER_RUN_TIMEOUT,
+        PoolConfig::from_env(),
+    )
+    .await
 }
 
 /// Entry point for `crate::watch`'s speculative pre-runs: the full production
@@ -318,9 +375,30 @@ async fn handle_run_with_timeout(
     .await
 }
 
+/// The plain diff-selected run every existing caller and test means -- kept at
+/// its original signature and delegating with default (empty) `RunOptions`.
 async fn handle_run_with_config(
     project_path: &str,
     base_ref: Option<&str>,
+    state: ProjectState,
+    worker_timeout: Duration,
+    pool_config: PoolConfig,
+) -> ClientResponse {
+    handle_run_with_options(
+        project_path,
+        base_ref,
+        RunOptions::default(),
+        state,
+        worker_timeout,
+        pool_config,
+    )
+    .await
+}
+
+async fn handle_run_with_options(
+    project_path: &str,
+    base_ref: Option<&str>,
+    options: RunOptions,
     state: ProjectState,
     worker_timeout: Duration,
     pool_config: PoolConfig,
@@ -377,8 +455,41 @@ async fn handle_run_with_config(
     // ordering that makes that safe, and for why this is the only call site.
     // `RunPlan::AllCached` is the case where nothing is left to execute at all, so
     // no worker is contacted and no timeout applies.
+    let targeted = options.is_targeted();
     let selection = run::select(&scan, graph);
-    let (test_ids, fallback_reason, cached_ids) =
+    // For `--all`, the selective plan is still computed -- not to run it, but to
+    // judge afterwards whether a new failure is one a plain `nitro run` would
+    // have caught anyway (an ordinary failing edit) or one selection would have
+    // MISSED (the trust ledger's alarm case). `None` here means "no miss is
+    // possible": either this isn't an `--all` run, or plain selection would
+    // have fallen back to running everything.
+    let would_have_run: Option<std::collections::HashSet<String>> =
+        if options.run_all && selection.fallback_reason.is_none() {
+            Some(selection.test_ids.iter().cloned().collect())
+        } else {
+            None
+        };
+    let (test_ids, fallback_reason, cached_ids) = if options.run_all {
+        // A forced full run: selection and the result cache are both bypassed
+        // on purpose -- the entire point is an execution nothing was skipped
+        // from. The graph still learns from it exactly like any fallback run.
+        (
+            None,
+            Some("--all: full verified run requested".to_string()),
+            Vec::new(),
+        )
+    } else if targeted {
+        // Target passthrough: run exactly the agent's chosen subset on the
+        // warm pool. Selection and the cache are bypassed; the run is applied
+        // WITHOUT advancing the baseline (see `apply_run_result`'s doc) so the
+        // next plain run still selects everything this subset didn't cover.
+        let ids = if options.targets.is_empty() {
+            None
+        } else {
+            Some(options.targets.clone())
+        };
+        (ids, None, Vec::new())
+    } else {
         match run::plan(selection, graph, scan.scanned_hashes()) {
             RunPlan::NothingToRun => {
                 return run::nothing_to_run(&path, graph, scan.scanned_hashes())
@@ -388,7 +499,8 @@ async fn handle_run_with_config(
             }
             RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
             RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
-        };
+        }
+    };
 
     // Bind the timeout's result before matching on it (rather than matching on
     // the awaited expression directly) so the `pool`/`graph` borrows end
@@ -406,8 +518,11 @@ async fn handle_run_with_config(
     // partitioned across workers -- the pool derives its IDs from a live pytest
     // collection this function never sees -- so `test_ids` is no longer a complete
     // record of what was dispatched. The pool records it at dispatch time instead.
-    let timeout_result =
-        tokio::time::timeout(worker_timeout, pool.run_tests(test_ids, &pool_config)).await;
+    let timeout_result = tokio::time::timeout(
+        worker_timeout,
+        pool.run_tests_with_args(test_ids, &options.extra_args, &pool_config),
+    )
+    .await;
 
     let worker_response = match timeout_result {
         Ok(Ok(r)) => r,
@@ -505,18 +620,39 @@ async fn handle_run_with_config(
     let worker_response =
         quarantine_flaky_failures(&path, worker_response, &standing_failures, worker_timeout).await;
 
+    // On a targeted run the "missing" IDs are targets a person (or agent) just
+    // typed, not graph-internal stale IDs -- surface them instead of letting a
+    // typo'd path read as a clean "0 selected, 0 failed".
+    let requested_missing: Vec<String> = if targeted {
+        worker_response.missing_test_ids.clone()
+    } else {
+        Vec::new()
+    };
+
     // Prune, record, persist, and build the final response -- exactly the same
     // way `nitro-cli`'s one-shot CI path does for its own `WorkerResponse`. See
     // `run::apply_run_result`'s doc for why this is factored out rather than
-    // inlined here a second time.
-    run::apply_run_result(
+    // inlined here a second time. `!targeted` is the no-baseline-advance safety
+    // hinge -- see that doc's first paragraph.
+    let mut response = run::apply_run_result(
         &path,
         graph,
         worker_response,
         scan.working_tree(),
         fallback_reason,
         cached_ids,
-    )
+        !targeted,
+    );
+
+    if options.run_all {
+        response = run::score_full_run(&path, graph, response, would_have_run.as_ref());
+    }
+    if !requested_missing.is_empty() {
+        if let ClientResponse::RunResult(summary) = &mut response {
+            summary.missing_targets = requested_missing;
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -624,6 +760,9 @@ mod tests {
             project_path: project_dir.to_string_lossy().to_string(),
             base_ref: None,
             verbose: false,
+            targets: vec![],
+            extra_args: vec![],
+            run_all: false,
         };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
@@ -670,6 +809,9 @@ mod tests {
             project_path: dir.to_string_lossy().to_string(),
             base_ref: None,
             verbose: false,
+            targets: vec![],
+            extra_args: vec![],
+            run_all: false,
         };
         let mut line = serde_json::to_string(&request).unwrap();
         line.push('\n');
@@ -4156,5 +4298,308 @@ mod new_test_detection_tests {
         fs::write(dir.join("test_foo.py"), fixed).unwrap();
         let third = summary(run(state.clone()).await, "after fix");
         assert_eq!(third.failed, 0, "{third:?}");
+    }
+}
+
+#[cfg(test)]
+mod targeted_and_all_run_tests {
+    use super::*;
+    use nitro_core::protocol::RunSummary;
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn fixture(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nitrod-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, content) in files {
+            fs::write(dir.join(file), content).unwrap();
+        }
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+        }
+        dir
+    }
+
+    fn summary(response: ClientResponse, label: &str) -> RunSummary {
+        match response {
+            ClientResponse::RunResult(s) => s,
+            ClientResponse::Error { message } => panic!("{label} errored: {message}"),
+        }
+    }
+
+    async fn run_with(
+        dir: &std::path::Path,
+        state: &ProjectState,
+        options: RunOptions,
+    ) -> ClientResponse {
+        handle_run_with_options(
+            &dir.to_string_lossy(),
+            None,
+            options,
+            state.clone(),
+            std::time::Duration::from_secs(60),
+            PoolConfig::from_env(),
+        )
+        .await
+    }
+
+    /// THE safety hinge of target passthrough, end to end: a targeted run
+    /// must not advance the change baseline, or the next plain run would
+    /// treat the edit as already-reacted-to and permanently skip the
+    /// impacted tests the targeted run didn't cover -- a broken test
+    /// silently shipping on nitro's word.
+    #[tokio::test]
+    async fn a_targeted_run_does_not_advance_the_baseline() {
+        let dir = fixture(
+            "targeted-baseline",
+            &[
+                (
+                    "lib.py",
+                    "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n",
+                ),
+                (
+                    "test_add.py",
+                    "from lib import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+                ),
+                (
+                    "test_mul.py",
+                    "from lib import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+                ),
+            ],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        let first = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "baseline",
+        );
+        assert_eq!(first.passed, 2, "{first:?}");
+
+        // The agent BREAKS mul, then does what the behavior study says agents
+        // do: a targeted first run of the file they're focused on -- which is
+        // the other one.
+        let broken = fs::read_to_string(dir.join("lib.py"))
+            .unwrap()
+            .replace("return a * b", "return a * b + 1");
+        fs::write(dir.join("lib.py"), broken).unwrap();
+
+        let targeted = summary(
+            run_with(
+                &dir,
+                &state,
+                RunOptions {
+                    targets: vec!["test_add.py".to_string()],
+                    ..Default::default()
+                },
+            )
+            .await,
+            "targeted",
+        );
+        assert_eq!(targeted.failed, 0, "{targeted:?}");
+        assert_eq!(
+            targeted.selected, 1,
+            "a targeted run runs the target and nothing else: {targeted:?}"
+        );
+
+        // The plain run after it MUST still see lib.py as changed and run the
+        // impacted test the targeted run skipped -- catching the break.
+        let plain = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "plain after targeted",
+        );
+        assert_eq!(
+            plain.failed, 1,
+            "the baseline must not have advanced -- test_mul must run and fail: {plain:?}"
+        );
+        assert_eq!(plain.failures[0].id, "test_mul.py::test_mul");
+    }
+
+    /// The speed half of the same hinge: what a targeted run PASSED is not
+    /// paid for twice. The plain run after it either drops the test from
+    /// selection outright (its per-test region records were legitimately
+    /// refreshed by the run that executed it -- each refreshed record is
+    /// evidence THAT test ran on exactly this content) or serves it from the
+    /// pass cache. Both are "zero re-executions"; which one happens depends
+    /// on whether region granularity could absorb the edit.
+    #[tokio::test]
+    async fn a_targeted_pass_is_not_reexecuted_by_the_next_plain_run() {
+        let dir = fixture(
+            "targeted-cache",
+            &[
+                ("lib.py", "def add(a, b):\n    return a + b\n"),
+                (
+                    "test_add.py",
+                    "from lib import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+                ),
+            ],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+
+        let first = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "baseline",
+        );
+        assert_eq!(first.passed, 1, "{first:?}");
+
+        // A harmless edit to add's body, then a targeted run of its test.
+        let edited = fs::read_to_string(dir.join("lib.py"))
+            .unwrap()
+            .replace("return a + b", "return b + a");
+        fs::write(dir.join("lib.py"), edited).unwrap();
+        let targeted = summary(
+            run_with(
+                &dir,
+                &state,
+                RunOptions {
+                    targets: vec!["test_add.py".to_string()],
+                    ..Default::default()
+                },
+            )
+            .await,
+            "targeted",
+        );
+        assert_eq!(targeted.passed, 1, "{targeted:?}");
+        assert_eq!(targeted.cached, 0, "{targeted:?}");
+
+        // The plain run must not pay for test_add again: either it fell out
+        // of selection (its refreshed region records match the current
+        // content it just ran on) or it was served from the pass cache. What
+        // it must never be is a fresh execution -- or, worse, a failure.
+        let plain = summary(
+            run_with(&dir, &state, RunOptions::default()).await,
+            "plain after targeted",
+        );
+        assert_eq!(plain.failed, 0, "{plain:?}");
+        let executed = plain.selected - plain.cached;
+        assert_eq!(
+            executed, 0,
+            "the targeted run already verified this content -- nothing should \
+             execute again: {plain:?}"
+        );
+    }
+
+    /// `-k` reaches pytest: only the matching subset of the targeted file runs.
+    #[tokio::test]
+    async fn a_k_expression_filters_within_the_targets() {
+        let dir = fixture(
+            "targeted-k",
+            &[(
+                "test_filter.py",
+                "def test_alpha():\n    assert True\n\n\ndef test_beta():\n    assert True\n",
+            )],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let filtered = summary(
+            run_with(
+                &dir,
+                &state,
+                RunOptions {
+                    targets: vec!["test_filter.py".to_string()],
+                    extra_args: vec!["-k".to_string(), "alpha".to_string()],
+                    ..Default::default()
+                },
+            )
+            .await,
+            "-k run",
+        );
+        assert_eq!(filtered.selected, 1, "{filtered:?}");
+        assert_eq!(filtered.passed, 1, "{filtered:?}");
+    }
+
+    /// A typo'd target must be named in the response, not silently absorbed
+    /// by the stale-ID self-heal into a clean-looking "0 selected".
+    #[tokio::test]
+    async fn a_missing_target_is_reported() {
+        let dir = fixture(
+            "targeted-missing",
+            &[("test_real.py", "def test_real():\n    assert True\n")],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let s = summary(
+            run_with(
+                &dir,
+                &state,
+                RunOptions {
+                    targets: vec![
+                        "test_real.py".to_string(),
+                        "test_nonexistant.py".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await,
+            "missing target",
+        );
+        assert_eq!(
+            s.missing_targets,
+            vec!["test_nonexistant.py".to_string()],
+            "{s:?}"
+        );
+        assert_eq!(s.passed, 1, "the real target still ran: {s:?}");
+    }
+
+    /// `nitro run --all`: full suite regardless of the (empty) diff, and each
+    /// clean confirmation increments the trust ledger.
+    #[tokio::test]
+    async fn run_all_forces_a_full_run_and_scores_the_trust_ledger() {
+        let dir = fixture(
+            "run-all-ledger",
+            &[
+                ("lib.py", "def add(a, b):\n    return a + b\n"),
+                (
+                    "test_add.py",
+                    "from lib import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+                ),
+            ],
+        );
+        let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
+        let all_opts = || RunOptions {
+            run_all: true,
+            ..Default::default()
+        };
+
+        let first = summary(run_with(&dir, &state, all_opts()).await, "first --all");
+        assert_eq!(first.passed, 1, "{first:?}");
+        assert!(
+            first
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("--all")),
+            "{first:?}"
+        );
+        assert_eq!(first.verified_full_runs, Some(1), "{first:?}");
+
+        // Unchanged tree, another --all: still a real full run (never "0
+        // selected"), and the ledger advances.
+        let second = summary(run_with(&dir, &state, all_opts()).await, "second --all");
+        assert_eq!(second.passed, 1, "{second:?}");
+        assert_eq!(second.verified_full_runs, Some(2), "{second:?}");
+
+        // A NEW failure blocks the increment. The edit touches the test file
+        // itself, so plain selection would have caught it -- no alarm.
+        let broken = fs::read_to_string(dir.join("test_add.py"))
+            .unwrap()
+            .replace("== 3", "== 4");
+        fs::write(dir.join("test_add.py"), broken).unwrap();
+        let third = summary(run_with(&dir, &state, all_opts()).await, "failing --all");
+        assert_eq!(third.failed, 1, "{third:?}");
+        assert_eq!(
+            third.verified_full_runs,
+            Some(2),
+            "a full run with a new failure must not count as verification: {third:?}"
+        );
+        assert!(third.selection_alarm.is_none(), "{third:?}");
     }
 }

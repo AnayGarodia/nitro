@@ -18,8 +18,15 @@ struct Cli {
 enum Commands {
     /// Run tests impacted by the current changes.
     Run {
-        #[arg(long)]
+        #[arg(short = 'v', long)]
         verbose: bool,
+        /// Accepted for pytest-habit compatibility and ignored -- nitro's
+        /// default output is already terse.
+        #[arg(short = 'q', hide = true)]
+        quiet: bool,
+        /// Stop at the first failure (passed through to pytest as `-x`).
+        #[arg(short = 'x')]
+        exitfirst: bool,
         /// Emit the complete run result as one JSON object on stdout instead
         /// of the human-oriented summary lines: selection counts, the
         /// fallback reason if any, cache accounting, and every failure with
@@ -51,6 +58,26 @@ enum Commands {
         /// full usage pattern and design rationale.
         #[arg(long)]
         no_daemon: bool,
+        /// Run the FULL suite regardless of what changed, and score it into
+        /// the trust ledger: a full run whose failures were all already known
+        /// increments the project's verified-full-run count -- direct,
+        /// accumulating evidence that selective runs haven't hidden a failure.
+        /// This is the end-of-task "make sure everything is healthy" run
+        /// agents already do, made first-class.
+        #[arg(long)]
+        all: bool,
+        /// Only run tests matching this pytest `-k` expression -- passed
+        /// through verbatim. Combines with TARGETS. Python projects only.
+        #[arg(short = 'k', value_name = "EXPR")]
+        keyword: Option<String>,
+        /// Test files, directories, or node IDs to run exactly as given
+        /// (e.g. `tests/test_cli.py` or `tests/test_cli.py::test_help`),
+        /// bypassing nitro's change-based selection, still on the warm
+        /// worker. nitro records what it learns from the run but does NOT
+        /// advance its change baseline, so the next plain `nitro run` still
+        /// covers everything the targeted run skipped.
+        #[arg(value_name = "TARGETS")]
+        targets: Vec<String>,
     },
     /// Set this project up for nitro in one idempotent command: install the
     /// Claude Code PreToolUse hook that reroutes pytest invocations through
@@ -91,15 +118,39 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Run {
             verbose,
+            quiet: _,
+            exitfirst,
             json,
             base_ref,
             no_daemon,
+            all,
+            keyword,
+            targets,
         } => {
             let project_path = PathBuf::from(".");
+            let mut extra_args = Vec::new();
+            if let Some(expr) = keyword {
+                extra_args.push("-k".to_string());
+                extra_args.push(expr);
+            }
+            if exitfirst {
+                extra_args.push("-x".to_string());
+            }
+            if all && (!targets.is_empty() || !extra_args.is_empty()) {
+                anyhow::bail!("--all runs the whole suite; drop the targets/-k arguments");
+            }
             let response = if no_daemon {
-                ci::run(&project_path, base_ref.as_deref()).await?
+                ci::run(&project_path, base_ref.as_deref(), targets, extra_args, all).await?
             } else {
-                daemon::run(&project_path, base_ref.as_deref(), verbose).await?
+                daemon::run(
+                    &project_path,
+                    base_ref.as_deref(),
+                    verbose,
+                    targets,
+                    extra_args,
+                    all,
+                )
+                .await?
             };
             if json {
                 print_response_json(response);
@@ -250,6 +301,22 @@ fn print_response(response: ClientResponse, verbose: bool) {
                 println!(
                     "  FLAKY {id} (failed, then passed alone in a fresh process -- \
                      not caused by your change)"
+                );
+            }
+            if !summary.missing_targets.is_empty() {
+                println!(
+                    "  {} requested target(s) not found: {}",
+                    summary.missing_targets.len(),
+                    summary.missing_targets.join(", ")
+                );
+            }
+            if let Some(alarm) = &summary.selection_alarm {
+                println!("  SELECTION ALARM: {alarm}");
+            }
+            if let Some(count) = summary.verified_full_runs {
+                println!(
+                    "  trust ledger: {count} full run(s) have confirmed selective results \
+                     on this project"
                 );
             }
             if summary.failed > 0 || verbose {

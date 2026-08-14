@@ -2806,3 +2806,61 @@ def test_monorepo_rootdir_above_cwd_keeps_ids_cwd_relative(tmp_path: Path):
 
     proc.stdin.close()
     proc.wait(timeout=60)
+
+
+def test_extra_args_k_expression_filters_within_targets(tmp_path: Path):
+    """Target passthrough (agent behavior study): a targeted `nitro run
+    tests/... -k EXPR` reaches the worker as test_ids (the targets) plus
+    extra_args (["-k", EXPR]), and the worker must run exactly the matching
+    subset -- never error on the extra arguments, never ignore the filter."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_filter.py").write_text(
+        textwrap.dedent(
+            """
+            def test_alpha_one():
+                assert True
+
+            def test_alpha_two():
+                assert True
+
+            def test_beta():
+                assert True
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {
+            "cmd": "run_tests",
+            "test_ids": ["test_filter.py"],
+            "extra_args": ["-k", "alpha"],
+        },
+    )
+
+    assert response["error"] is None, response
+    ids = sorted(r["id"] for r in response["results"])
+    assert ids == [
+        "test_filter.py::test_alpha_one",
+        "test_filter.py::test_alpha_two",
+    ], f"-k must filter within the targeted file: {ids}"
+    assert all(r["passed"] for r in response["results"])
+
+
+def test_extra_args_on_a_full_suite_run(tmp_path: Path):
+    """`nitro run -k EXPR` with no targets: test_ids is None (whole suite) and
+    the filter still applies across everything pytest discovers."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_one.py").write_text("def test_match_me():\n    assert True\n")
+    (project / "test_two.py").write_text("def test_other():\n    assert True\n")
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": None, "extra_args": ["-k", "match_me"]},
+    )
+
+    assert response["error"] is None, response
+    ids = [r["id"] for r in response["results"]]
+    assert ids == ["test_one.py::test_match_me"], ids

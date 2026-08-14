@@ -42,9 +42,12 @@ pub enum Slot {
     /// A speculative run is executing; subscribe to be woken when it stores.
     InFlight(tokio_watch::Receiver<bool>),
     /// An unclaimed result and the fingerprint of the tree it ran against.
+    /// Boxed: a `ClientResponse` is a couple hundred bytes of `RunSummary`
+    /// while `InFlight` is a 16-byte receiver, and this enum is stored per
+    /// project in a long-lived map (clippy: large_enum_variant).
     Done {
         fingerprint: String,
-        response: ClientResponse,
+        response: Box<ClientResponse>,
     },
 }
 
@@ -102,7 +105,7 @@ impl Speculation {
         match slots.get(project) {
             Some(Slot::Done { fingerprint, .. }) if fingerprint == current_fingerprint => {
                 match slots.remove(project) {
-                    Some(Slot::Done { response, .. }) => Some(response),
+                    Some(Slot::Done { response, .. }) => Some(*response),
                     _ => None,
                 }
             }
@@ -206,7 +209,7 @@ impl Speculation {
             project.to_path_buf(),
             Slot::Done {
                 fingerprint: fp,
-                response,
+                response: Box::new(response),
             },
         );
         let _ = done_tx.send(true);

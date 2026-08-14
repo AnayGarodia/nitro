@@ -192,6 +192,16 @@ pub struct DependencyGraph {
     /// (even one that collects zero tests) establishes the baseline.
     #[serde(default)]
     baseline_established: bool,
+    /// How many `nitro run --all` invocations have completed on this project
+    /// with every failure already known to the graph beforehand. Each such run
+    /// is direct evidence that selection has not silently skipped a breaking
+    /// test: the full suite agreed with everything the selective runs claimed.
+    /// This is the trust ledger an agent (or a skeptical human) reads to decide
+    /// how much weight nitro's selective verdicts deserve. A full run that
+    /// surfaces a NEW failure does not increment it -- see the daemon's
+    /// `--all` handling for how that case is reported instead.
+    #[serde(default)]
+    verified_full_runs: u64,
     /// True when in-memory state has diverged from what `to_json` last
     /// described at load/save time. Set by every mutator that actually
     /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
@@ -525,6 +535,18 @@ impl DependencyGraph {
     /// See the `baseline_established` field.
     pub fn baseline_established(&self) -> bool {
         self.baseline_established
+    }
+
+    /// See the `verified_full_runs` field. Returns the new count.
+    pub fn record_verified_full_run(&mut self) -> u64 {
+        self.dirty = true;
+        self.verified_full_runs += 1;
+        self.verified_full_runs
+    }
+
+    /// See the `verified_full_runs` field.
+    pub fn verified_full_runs(&self) -> u64 {
+        self.verified_full_runs
     }
 
     /// The still-failing set, filtered to tests that still exist. `pub` for one
