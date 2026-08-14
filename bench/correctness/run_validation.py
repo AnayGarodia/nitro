@@ -41,6 +41,21 @@ def full_suite_failures(repo_dir: Path, env: dict) -> set[str]:
     function -- silently the opposite direction of what a release gate must
     never be wrong in.)"""
     result = run(["python3", "-m", "pytest", "--tb=no", "-q", "-ra"], cwd=repo_dir, check=False, env=env)
+    # Exit 2/3/4 = interrupted collection / internal error / usage error: the
+    # suite never actually ran, so the summary lines below name only whatever
+    # pytest got through before dying -- NOT the commit's real failure set.
+    # Comparing any arm against that would certify nitro against a truth that
+    # does not exist (found live: click commits old enough that their conftest
+    # trips PytestRemovedIn10Warning under this venv's pytest -- plain pytest
+    # dies at collection with exit 2 before running anything). Exit 1 (tests
+    # failed) and 5 (no tests collected) are both COMPLETED truths and pass
+    # through. Raising -- rather than returning the partial set -- forces the
+    # caller to mark the commit uncertifiable instead of silently comparing.
+    if result.returncode in (2, 3, 4):
+        raise GroundTruthUnavailable(
+            f"plain pytest exited {result.returncode} without completing the suite; "
+            f"last output: {result.stdout.strip().splitlines()[-1] if result.stdout.strip() else result.stderr.strip()[:300]}"
+        )
     failures = set()
     for line in result.stdout.splitlines():
         line = line.strip()
@@ -59,6 +74,16 @@ def full_suite_failures(repo_dir: Path, env: dict) -> set[str]:
         elif line.startswith("ERROR "):
             failures.add(line[len("ERROR "):].split(" - ", 1)[0].strip())
     return failures
+
+
+class GroundTruthUnavailable(RuntimeError):
+    """The ground-truth arm itself (plain pytest, no nitro involvement) could
+    not complete at this commit -- the commit is uncertifiable in this
+    environment, for every arm equally. Distinct from `NitroRunError`: that
+    one means nitro failed where ground truth succeeded (release-blocking);
+    this one means there is no truth to compare anyone against (skipped,
+    loudly). A commit old enough to be incompatible with the corpus venv's
+    pytest is the observed cause."""
 
 
 class NitroRunError(RuntimeError):
@@ -279,7 +304,18 @@ def validate_repo(repo_url: str, corpus_dir: Path, num_commits: int, nitro_pytho
         run(["git", "checkout", "--quiet", head], cwd=repo_dir)
 
         t0 = time.monotonic()
-        full_failures = full_suite_failures(repo_dir, env)
+        try:
+            full_failures = full_suite_failures(repo_dir, env)
+        except GroundTruthUnavailable as e:
+            # No arm gets timed or compared at this commit: skipping ONLY the
+            # comparison while still adding this commit's time to one arm's
+            # total would skew the (diagnostic) wall-clock sums between arms.
+            print(
+                f"[{repo_name}] {head[:10]} (base {base[:10]}): GROUND TRUTH UNAVAILABLE -- {e} "
+                f"-- commit uncertifiable in this environment for every arm equally, skipped",
+                file=sys.stderr,
+            )
+            continue
         timings["plain pytest"] += time.monotonic() - t0
         try:
             t0 = time.monotonic()
