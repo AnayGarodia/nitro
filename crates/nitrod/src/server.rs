@@ -279,20 +279,35 @@ async fn handle_run(
                     if let ClientResponse::RunResult(summary) = &mut response {
                         summary.speculative = true;
                     }
+                    // Re-arm: the claim emptied the slot, and the agent's
+                    // likeliest next ask is a confirming re-run on this very
+                    // tree. Fire-and-forget; a wrong guess costs background
+                    // work only (see crate::watch's module doc).
+                    speculation.rearm(&project, state);
                     return response;
                 }
             }
         }
     }
-    handle_run_with_options(
+    let response = handle_run_with_options(
         project_path,
         base_ref,
-        options,
-        state,
+        options.clone(),
+        state.clone(),
         worker_run_timeout(),
         PoolConfig::from_env(),
     )
-    .await
+    .await;
+    // Speculate after inline plain runs too, not only after file events: a
+    // completed run leaves a known tree and a warm, idle pool, and the next
+    // request (standing-failure re-run, or "0 selected" confirmation) is
+    // computable right now. Non-plain shapes don't re-arm -- their post-run
+    // state is not what a plain speculation would have produced, and only
+    // plain requests can ever claim.
+    if base_ref.is_none() && options.is_plain() {
+        speculation.rearm(&project, state);
+    }
+    response
 }
 
 /// Entry point for `crate::watch`'s speculative pre-runs: the full production

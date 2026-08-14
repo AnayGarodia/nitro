@@ -169,7 +169,32 @@ impl Speculation {
         });
     }
 
+    /// Kick a speculation in the background, without awaiting it. Called
+    /// after the daemon serves any plain run -- claimed or executed inline --
+    /// because the moment after an answer is exactly when the next ask's
+    /// shape is known: the agent's likeliest next request is a confirming
+    /// re-run on this very tree (which selects the standing failures, or
+    /// nothing), and the pool is warm and idle. `run_speculative`'s own
+    /// dedup makes a redundant kick free: an unclaimed result for the same
+    /// fingerprint, or an in-flight run, returns immediately.
+    pub(crate) fn rearm(&self, project: &Path, state: crate::server::SharedProjectState) {
+        let speculation = self.clone();
+        let project = project.to_path_buf();
+        tokio::spawn(async move {
+            speculation.run_speculative(&project, state).await;
+        });
+    }
+
     async fn run_speculative(&self, project: &Path, state: crate::server::SharedProjectState) {
+        // The kill switch covers every speculation path, not only the
+        // watcher: `rearm` calls arrive here too, and NITRO_WATCH=off must
+        // mean "the daemon never runs anything I didn't ask for".
+        if matches!(
+            std::env::var("NITRO_WATCH").as_deref().map(str::trim),
+            Ok("off")
+        ) {
+            return;
+        }
         // Scan first: if the tree fingerprints identically to an existing
         // unclaimed result, there is nothing new to speculate about (this is
         // also what stops artifact-write feedback loops after one settle).
@@ -289,6 +314,60 @@ mod tests {
                 .is_none(),
             "claiming is single-shot -- a second identical request must fall through \
              to the normal path exactly as it would without speculation"
+        );
+    }
+
+    /// The re-arm contract (task #174, step 1): after a claim empties the
+    /// slot, a fresh speculation on the SAME tree must store the follow-up
+    /// answer -- the one a confirming no-edit re-run would compute inline
+    /// ("0 selected": the first run consumed the diff and advanced the
+    /// baseline at its own completion). The wrong-serve property is
+    /// untouched: the follow-up is claimable only by the exact same tree,
+    /// exactly once.
+    #[tokio::test]
+    async fn a_rearmed_speculation_precomputes_the_confirming_rerun() {
+        let dir =
+            std::env::temp_dir().join(format!("nitrod-watch-rearm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fixture(&dir);
+
+        let state: crate::server::SharedProjectState =
+            Arc::new(TokioMutex::new(std::collections::HashMap::new()));
+        let speculation = Speculation::default();
+
+        speculation.run_speculative(&dir, state.clone()).await;
+        let scan = crate::run::scan_changes(&dir, None).unwrap();
+        let fp = fingerprint(scan.scanned_hashes().unwrap());
+        let first = speculation.claim(&dir, &fp, Duration::from_secs(5)).await;
+        assert!(first.is_some(), "the initial speculation must be claimable");
+
+        // What `rearm` spawns, awaited directly so the test owns the timing.
+        speculation.run_speculative(&dir, state.clone()).await;
+
+        assert!(
+            speculation
+                .claim(&dir, "some-other-tree", Duration::from_secs(5))
+                .await
+                .is_none(),
+            "re-arming must not weaken the exact-fingerprint serve condition"
+        );
+        let followup = speculation.claim(&dir, &fp, Duration::from_secs(5)).await;
+        match followup {
+            Some(ClientResponse::RunResult(summary)) => {
+                assert_eq!(
+                    summary.selected, 0,
+                    "the confirming re-run's answer is '0 selected' -- the first \
+                     run consumed the diff: {summary:?}"
+                );
+            }
+            other => panic!("expected the re-armed RunResult, got {other:?}"),
+        }
+        assert!(
+            speculation
+                .claim(&dir, &fp, Duration::from_secs(5))
+                .await
+                .is_none(),
+            "the re-armed result is single-shot like any other"
         );
     }
 }
