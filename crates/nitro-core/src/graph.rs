@@ -779,9 +779,42 @@ impl DependencyGraph {
         // file in full (the path selects everything pytest collects in it),
         // alongside the normal selection for the known changed files. Any
         // other unknown in the same change set still runs everything.
+        //
+        // One more requirement before a new test file may run itself: its
+        // directory chain must already hold tests the graph knows. Dispatch
+        // is explicit-by-path, so it IGNORES the project's pytest collection
+        // config -- a `test_*.py` somewhere pytest would never collect
+        // (custom `testpaths`, an excluded examples/ dir, an agent's scratch
+        // directory) would run here where the old full-suite fallback's
+        // discovery would rightly have skipped it. If it then failed (a
+        // scratch file with missing deps), it would re-run as a standing
+        // failure on every later invocation, and even `nitro run --all`
+        // never collects it to clear it -- a permanent red loop created by a
+        // path the fallback never took. Known tests in an ancestor directory
+        // are the evidence that pytest actually collects tests there; a new
+        // test file anywhere else keeps the full fallback (slower, never
+        // wrong).
+        let known_test_dirs: HashSet<&str> = self
+            .all_tests
+            .iter()
+            .filter_map(|id| id.split("::").next())
+            .map(|file| file.rsplit_once('/').map_or("", |(dir, _)| dir))
+            .collect();
+        let collectable_here = |path: &str| {
+            let mut dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            loop {
+                if known_test_dirs.contains(dir) {
+                    return true;
+                }
+                match dir.rsplit_once('/') {
+                    Some((parent, _)) => dir = parent,
+                    None => return !dir.is_empty() && known_test_dirs.contains(""),
+                }
+            }
+        };
         let (new_test_files, never_seen): (Vec<&String>, Vec<&String>) = never_seen
             .into_iter()
-            .partition(|f| is_test_file_path(f));
+            .partition(|f| is_test_file_path(f) && collectable_here(f));
         if !import_changed.is_empty() || !never_seen.is_empty() {
             let mut ids: Vec<String> = self.all_tests.iter().cloned().collect();
             ids.sort();
@@ -1086,6 +1119,39 @@ mod tests {
             result.fallback_reason.is_some(),
             "a new conftest can reach into every test -- must fall back: {result:?}"
         );
+    }
+
+    #[test]
+    fn a_new_test_file_outside_every_known_test_directory_keeps_the_fallback() {
+        let mut g = DependencyGraph::new();
+        // Realistic ids: file path prefix, so the known test directory is
+        // "tests" -- NOT the repo root the synthetic bare ids above imply.
+        g.record_coverage("tests/test_basic.py::test_a", &["src/lib.py".to_string()]);
+
+        // Same directory as known tests: narrowed.
+        let result = g.impacted_tests_with_regions(&["tests/test_new.py".to_string()], None);
+        assert_eq!(result.fallback_reason, None, "{result:?}");
+        assert_eq!(result.test_ids, vec!["tests/test_new.py".to_string()]);
+
+        // Subdirectory OF a known test directory: still narrowed (pytest
+        // collecting tests/ collects tests/sub/ too).
+        let result = g.impacted_tests_with_regions(&["tests/sub/test_new.py".to_string()], None);
+        assert_eq!(result.fallback_reason, None, "{result:?}");
+        assert_eq!(result.test_ids, vec!["tests/sub/test_new.py".to_string()]);
+
+        // A directory pytest may never collect (custom testpaths, an excluded
+        // examples/ tree, an agent's scratch dir): explicit-by-path dispatch
+        // would run it where the fallback's discovery would skip it, and a
+        // failure there becomes a standing failure `--all` can never clear.
+        // Full fallback instead -- slower, never wrong.
+        let result = g.impacted_tests_with_regions(&["examples/test_new.py".to_string()], None);
+        assert!(
+            result.fallback_reason.is_some(),
+            "a test file outside every known test directory must keep the fallback: {result:?}"
+        );
+        // Repo root likewise (no known test file lives at the root here).
+        let result = g.impacted_tests_with_regions(&["test_scratch.py".to_string()], None);
+        assert!(result.fallback_reason.is_some(), "{result:?}");
     }
 
     #[test]
