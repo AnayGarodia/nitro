@@ -202,6 +202,18 @@ pub struct DependencyGraph {
     /// `--all` handling for how that case is reported instead.
     #[serde(default)]
     verified_full_runs: u64,
+    /// test ID -> wall-clock milliseconds of that test's most recent real
+    /// execution. Pure scheduling metadata: the pool's partitioner weighs
+    /// files by these instead of by test COUNT, so one 8-second integration
+    /// test no longer counts the same as eighty microtests when balancing
+    /// workers or printing CI shards. Deliberately outside every correctness
+    /// path -- nothing that decides WHICH tests run reads this map, so a
+    /// stale or missing duration can only ever mis-balance a partition,
+    /// never mis-select. Last observation wins (no averaging): an agent's
+    /// edit can legitimately change a test's cost, and the most recent run
+    /// is the best available estimate of the next one.
+    #[serde(default)]
+    test_durations: HashMap<String, u64>,
     /// True when in-memory state has diverged from what `to_json` last
     /// described at load/save time. Set by every mutator that actually
     /// changes state; cleared by `mark_saved`. Lets `persist::save` skip
@@ -563,6 +575,24 @@ impl DependencyGraph {
         self.baseline_established
     }
 
+    /// See the `test_durations` field: last observed execution time, for
+    /// partition balancing only.
+    pub fn record_duration(&mut self, test_id: &str, duration_ms: u64) {
+        // Only mark dirty on real change: durations are recorded for every
+        // executed test on every run, and a run that reproduced yesterday's
+        // timings to the millisecond should not force a multi-MB graph.json
+        // rewrite by itself.
+        if self.test_durations.get(test_id) != Some(&duration_ms) {
+            self.test_durations.insert(test_id.to_string(), duration_ms);
+            self.dirty = true;
+        }
+    }
+
+    /// See the `test_durations` field.
+    pub fn test_durations(&self) -> &HashMap<String, u64> {
+        &self.test_durations
+    }
+
     /// See the `verified_full_runs` field. Returns the new count.
     pub fn record_verified_full_run(&mut self) -> u64 {
         self.dirty = true;
@@ -759,6 +789,10 @@ impl DependencyGraph {
         // cache from ever answering for an ID the graph has otherwise forgotten,
         // and stops the entry leaking in `graph.json` forever.
         self.pass_fingerprints.remove(test_id);
+        // Same reasoning as the fingerprints: a duration for a test that no
+        // longer exists is dead weight in graph.json, and a resurrected ID
+        // deserves a fresh measurement, not the old body's cost.
+        self.test_durations.remove(test_id);
     }
 
     pub fn to_json(&self) -> String {
@@ -773,6 +807,38 @@ impl DependencyGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_persist_across_serialization_and_die_with_their_test() {
+        let mut g = DependencyGraph::new();
+        g.record_coverage("test_a", &["src/foo.py".to_string()]);
+        g.record_duration("test_a", 1234);
+
+        let reloaded = DependencyGraph::from_json(&g.to_json()).unwrap();
+        assert_eq!(reloaded.test_durations().get("test_a"), Some(&1234));
+
+        let mut pruned = reloaded;
+        pruned.prune_test("test_a");
+        assert!(
+            pruned.test_durations().is_empty(),
+            "a pruned test's duration must not leak in graph.json forever"
+        );
+    }
+
+    #[test]
+    fn recording_an_unchanged_duration_does_not_dirty_the_graph() {
+        let mut g = DependencyGraph::new();
+        g.record_duration("test_a", 50);
+        // Simulate a save so the dirty bit is clean.
+        g.mark_saved();
+        g.record_duration("test_a", 50);
+        assert!(
+            !g.is_dirty(),
+            "re-recording an identical duration must not force a graph.json rewrite"
+        );
+        g.record_duration("test_a", 51);
+        assert!(g.is_dirty());
+    }
 
     #[test]
     fn a_test_is_selected_when_its_covered_file_changed() {

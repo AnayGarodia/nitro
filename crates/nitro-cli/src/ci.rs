@@ -208,9 +208,15 @@ pub async fn run(
     // `nitro_worker` needs one at all). As in the daemon, it bounds the whole
     // batch whether that batch ran on one worker or several.
     let worker_timeout = nitrod::server::worker_run_timeout();
+    // Same duration snapshot the daemon takes (see `handle_run_with_options`):
+    // recorded per-test timings weigh the partitioner's packing, and CI is
+    // where balance pays most -- there is no warm-daemon advantage to hide an
+    // uneven split behind.
+    let mut pool_config = PoolConfig::from_env();
+    pool_config.durations = graph.test_durations().clone();
     let timeout_result = tokio::time::timeout(
         worker_timeout,
-        pool.run_tests_with_args(test_ids, &dispatch_args, &PoolConfig::from_env()),
+        pool.run_tests_with_args(test_ids, &dispatch_args, &pool_config),
     )
     .await;
 

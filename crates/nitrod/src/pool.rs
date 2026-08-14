@@ -129,7 +129,10 @@ const MIN_TESTS_PER_WORKER: usize = 6;
 
 /// How many workers a run may use, and when a run is big enough to be worth
 /// splitting at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// No longer `Copy` since the durations snapshot joined: callers that used to
+// rely on implicit copies now clone explicitly, which is the honest cost --
+// the map is real data, not a handful of integers.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
     pub max_workers: usize,
     pub min_tests_for_pool: usize,
@@ -138,6 +141,14 @@ pub struct PoolConfig {
     /// false: split at function granularity, xdist-`--dist load` semantics --
     /// see `partition_test_ids`'s doc for the measured reason.
     pub file_atomic_split: bool,
+    /// Recorded per-test durations (ms) from the project's graph, snapshotted
+    /// by the dispatch site that has the graph in scope. Consumed only by
+    /// `partition_test_ids` to weigh the packing; empty means "weigh by
+    /// count", the exact pre-duration behavior. Lives on the config rather
+    /// than as another `run_tests` parameter because every constructor of a
+    /// config already sits next to a loaded graph, and the pool itself must
+    /// never need graph access.
+    pub durations: HashMap<String, u64>,
 }
 
 impl PoolConfig {
@@ -168,6 +179,7 @@ impl PoolConfig {
                 std::env::var("NITRO_SPLIT").as_deref().map(str::trim),
                 Ok("file")
             ),
+            durations: HashMap::new(),
         }
     }
 
@@ -185,6 +197,7 @@ impl PoolConfig {
             min_tests_for_pool: MIN_TESTS_FOR_POOL,
             min_tests_per_worker: MIN_TESTS_PER_WORKER,
             file_atomic_split: false,
+            durations: HashMap::new(),
         }
     }
 
@@ -242,16 +255,28 @@ impl PoolConfig {
 /// selective running did not already carry. `NITRO_SPLIT=file` disables
 /// subdivision entirely for a repo that needs whole files atomic.
 ///
-/// Assignment is longest-group-first onto the least-loaded worker (the standard
+/// Assignment is heaviest-group-first onto the least-loaded worker (the standard
 /// LPT bin-packing heuristic), which balances the partitions far better than
-/// round-robin when one group holds most of the tests -- and the run's wall clock
+/// round-robin when one group holds most of the load -- and the run's wall clock
 /// is the slowest partition, so balance is the only thing that matters here.
 /// Ties break on the group's first-appearance index, so the output is fully
 /// deterministic for a given input.
+///
+/// `durations` is the graph's recorded per-test execution time in milliseconds
+/// (`DependencyGraph::test_durations`). When it has an entry for at least one
+/// of the batch's IDs, groups are weighed by the SUM of their tests' durations
+/// instead of by test count, so an 8-second integration test stops counting
+/// the same as eighty microtests. Estimation rules for the gaps: a test with
+/// no recorded duration takes its file's mean over the recorded ones; a file
+/// with none takes the batch-wide mean. Estimates only ever mis-balance a
+/// partition, never mis-select -- membership of the batch was decided before
+/// this function was called. An empty/irrelevant `durations` map degrades to
+/// weight 1 per test, which is byte-identical to the old count-based packing.
 pub fn partition_test_ids(
     test_ids: &[String],
     workers: usize,
     file_atomic: bool,
+    durations: &HashMap<String, u64>,
 ) -> Vec<Vec<String>> {
     if workers <= 1 || test_ids.len() <= 1 {
         return if test_ids.is_empty() {
@@ -273,21 +298,27 @@ pub fn partition_test_ids(
         by_file.entry(key).or_default().push(id.clone());
     }
 
-    // Subdivide any file bigger than one worker's fair share into consecutive
+    let weight_of = test_weights(test_ids, &file_order, &by_file, durations);
+    let total_weight: u64 = test_ids.iter().map(|id| weight_of[id]).sum();
+
+    // Subdivide any file heavier than one worker's fair share into consecutive
     // chunks of whole test functions. `group_order`/`groups` keep the same shape
     // the LPT pass below has always consumed; a file that needs no subdivision
-    // contributes itself as a single group, byte-identical to the old behavior.
-    let target = test_ids.len().div_ceil(workers);
+    // contributes itself as a single group -- and with uniform weights the
+    // arithmetic below is exactly the old count-based behavior.
+    let target = total_weight.div_ceil(workers as u64);
     let mut group_order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for file in file_order {
         let ids = by_file.remove(&file).unwrap_or_default();
-        if file_atomic || ids.len() <= target {
+        let file_weight: u64 = ids.iter().map(|id| weight_of[id]).sum();
+        if file_atomic || file_weight <= target {
             group_order.push(file.clone());
             groups.insert(file, ids);
             continue;
         }
         let mut chunk: Vec<String> = Vec::new();
+        let mut chunk_weight = 0u64;
         let mut chunk_index = 0usize;
         let mut i = 0usize;
         while i < ids.len() {
@@ -299,13 +330,16 @@ pub fn partition_test_ids(
             while j < ids.len() && partition_key(&ids[j], false) == function {
                 j += 1;
             }
-            if !chunk.is_empty() && chunk.len() + (j - i) > target {
+            let function_weight: u64 = ids[i..j].iter().map(|id| weight_of[id]).sum();
+            if !chunk.is_empty() && chunk_weight + function_weight > target {
                 let key = format!("{file}#chunk{chunk_index}");
                 group_order.push(key.clone());
                 groups.insert(key, std::mem::take(&mut chunk));
+                chunk_weight = 0;
                 chunk_index += 1;
             }
             chunk.extend_from_slice(&ids[i..j]);
+            chunk_weight += function_weight;
             i = j;
         }
         if !chunk.is_empty() {
@@ -315,30 +349,32 @@ pub fn partition_test_ids(
         }
     }
 
+    let group_weight =
+        |name: &str| -> u64 { groups[name].iter().map(|id| weight_of[id]).sum() };
     let mut indices: Vec<usize> = (0..group_order.len()).collect();
     indices.sort_by(|&a, &b| {
-        let len_a = groups[&group_order[a]].len();
-        let len_b = groups[&group_order[b]].len();
-        len_b.cmp(&len_a).then(a.cmp(&b))
+        let w_a = group_weight(&group_order[a]);
+        let w_b = group_weight(&group_order[b]);
+        w_b.cmp(&w_a).then(a.cmp(&b))
     });
 
     let bin_count = workers.min(group_order.len());
-    // (total tests assigned, group indices in first-appearance order)
-    let mut bins: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new()); bin_count];
+    // (total weight assigned, group indices in first-appearance order)
+    let mut bins: Vec<(u64, Vec<usize>)> = vec![(0, Vec::new()); bin_count];
     for group_index in indices {
-        let size = groups[&group_order[group_index]].len();
+        let weight = group_weight(&group_order[group_index]);
         let target = bins
             .iter()
             .enumerate()
             .min_by(|(i, (load_i, _)), (j, (load_j, _))| load_i.cmp(load_j).then(i.cmp(j)))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        bins[target].0 += size;
+        bins[target].0 += weight;
         bins[target].1.push(group_index);
     }
 
     bins.into_iter()
-        .filter(|(load, _)| *load > 0)
+        .filter(|(_, group_indices)| !group_indices.is_empty())
         .map(|(_, mut group_indices)| {
             group_indices.sort_unstable();
             group_indices
@@ -346,6 +382,118 @@ pub fn partition_test_ids(
                 .flat_map(|&g| groups[&group_order[g]].iter().cloned())
                 .collect()
         })
+        .collect()
+}
+
+/// The batch must contain at least one test this slow (recorded ms) before
+/// duration weighting turns on at all; below it, every test weighs 1 and the
+/// packing is byte-identical to the original count-based scheme.
+///
+/// This gate is a correctness lesson, not a tuning knob. On click (1965
+/// tests, max recorded 116ms), enabling weights moved a chunk boundary that
+/// count-based packing had kept stable for the whole project's history, and
+/// 61 pager tests failed: `test_echo_via_pager.py` silently depends on some
+/// EARLIER test having imported `click._termui_impl` (the file fails the
+/// same way under plain `pytest tests/test_utils/test_echo_via_pager.py`).
+/// That hazard class exists under any partitioning, but weights make it
+/// strictly worse in two ways a count split avoids: sub-second suites gain
+/// nothing from rebalancing (the per-partition fixed cost dominates any
+/// imbalance weights could fix), and recorded durations jitter run to run,
+/// so boundaries would MOVE between otherwise-identical runs -- converting a
+/// stable hidden dependency into an intermittent one, the most expensive
+/// kind of failure to debug. Weighting therefore stays off until the batch
+/// demonstrably has the problem weighting exists to solve: at least one
+/// test whose runtime dwarfs the fixed costs.
+const WEIGHTING_MIN_MAX_DURATION_MS: u64 = 500;
+
+/// Per-test weight for partition balancing: `duration_estimates` when the
+/// batch is heterogeneous enough to clear `WEIGHTING_MIN_MAX_DURATION_MS`
+/// (see its doc for why), uniform 1 -- the original count-based packing --
+/// otherwise.
+fn test_weights(
+    test_ids: &[String],
+    file_order: &[String],
+    by_file: &HashMap<String, Vec<String>>,
+    durations: &HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    let heterogeneous = test_ids
+        .iter()
+        .filter_map(|id| durations.get(id).copied())
+        .any(|ms| ms >= WEIGHTING_MIN_MAX_DURATION_MS);
+    if !heterogeneous {
+        return test_ids.iter().map(|id| (id.clone(), 1)).collect();
+    }
+    duration_estimates(test_ids, file_order, by_file, durations)
+}
+
+/// Best-guess milliseconds per test: recorded duration where the graph has
+/// one, the file's mean over recorded siblings where it doesn't, the
+/// batch-wide mean for files with no recorded test at all, uniform 1 when
+/// nothing is recorded anywhere. Every value is clamped to at least 1 so an
+/// instantaneous (0ms) test still counts as work and no group can weigh
+/// nothing. Ungated: `weighted_shards` uses this for its printed estimates
+/// even when the packing gate kept the split count-based.
+fn duration_estimates(
+    test_ids: &[String],
+    file_order: &[String],
+    by_file: &HashMap<String, Vec<String>>,
+    durations: &HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    let recorded: Vec<u64> = test_ids
+        .iter()
+        .filter_map(|id| durations.get(id).copied())
+        .collect();
+    if recorded.is_empty() {
+        return test_ids.iter().map(|id| (id.clone(), 1)).collect();
+    }
+    let global_mean = (recorded.iter().sum::<u64>() / recorded.len() as u64).max(1);
+
+    let mut weights = HashMap::with_capacity(test_ids.len());
+    for file in file_order {
+        let ids = &by_file[file];
+        let file_recorded: Vec<u64> = ids
+            .iter()
+            .filter_map(|id| durations.get(id).copied())
+            .collect();
+        let file_mean = if file_recorded.is_empty() {
+            global_mean
+        } else {
+            (file_recorded.iter().sum::<u64>() / file_recorded.len() as u64).max(1)
+        };
+        for id in ids {
+            let weight = durations.get(id).copied().unwrap_or(file_mean).max(1);
+            weights.insert(id.clone(), weight);
+        }
+    }
+    weights
+}
+
+/// `partition_test_ids` plus a per-shard cost estimate, for callers that print
+/// shard plans rather than dispatch them (`nitro impact --shards`). The
+/// estimate is the sum of the shard's per-test weights -- real milliseconds
+/// where the graph recorded them, the same file/batch-mean estimates as the
+/// packing where it didn't -- so the number printed is exactly the number the
+/// balancing optimized. Function-granularity chunking (not file-atomic) to
+/// match what the daemon's own pool would do with the same batch.
+pub fn weighted_shards(
+    test_ids: &[String],
+    shards: usize,
+    durations: &HashMap<String, u64>,
+) -> Vec<(u64, Vec<String>)> {
+    let partitions = partition_test_ids(test_ids, shards, false, durations);
+    let mut file_order: Vec<String> = Vec::new();
+    let mut by_file: HashMap<String, Vec<String>> = HashMap::new();
+    for id in test_ids {
+        let key = partition_key(id, true).to_string();
+        if !by_file.contains_key(&key) {
+            file_order.push(key.clone());
+        }
+        by_file.entry(key).or_default().push(id.clone());
+    }
+    let estimates = duration_estimates(test_ids, &file_order, &by_file, durations);
+    partitions
+        .into_iter()
+        .map(|shard| (shard.iter().map(|id| estimates[id]).sum(), shard))
         .collect()
 }
 
@@ -790,7 +938,8 @@ impl WorkerPool {
         }
 
         self.dispatched.clone_from(&ids);
-        let partitions = partition_test_ids(&ids, effective, config.file_atomic_split);
+        let partitions =
+            partition_test_ids(&ids, effective, config.file_atomic_split, &config.durations);
         for (worker, partition) in self.workers.iter_mut().zip(partitions.iter()) {
             worker.send_run_tests(Some(partition.clone())).await?;
         }
@@ -898,10 +1047,129 @@ mod tests {
         out
     }
 
+    /// The point of duration weighting: one slow integration test must not be
+    /// binned as if it were one microtest. heavy.py holds a single 9-second
+    /// test; a.py and b.py hold four 10ms tests each. Count-based LPT (sizes
+    /// 4, 4, 1) puts the heavy test alongside a 4-test file and produces a
+    /// ~9s-vs-~40ms split; duration-weighted LPT isolates it.
+    #[test]
+    fn a_slow_test_gets_a_worker_to_itself_when_durations_say_so() {
+        let mut input = vec!["heavy.py::test_slow".to_string()];
+        input.extend(ids(&[("a.py", 4), ("b.py", 4)]));
+        let mut durations = HashMap::new();
+        durations.insert("heavy.py::test_slow".to_string(), 9000u64);
+        for id in &input[1..] {
+            durations.insert(id.clone(), 10);
+        }
+
+        let partitions = partition_test_ids(&input, 2, false, &durations);
+
+        let heavy_partition = partitions
+            .iter()
+            .find(|p| p.iter().any(|id| id == "heavy.py::test_slow"))
+            .expect("the heavy test must land somewhere");
+        assert_eq!(
+            heavy_partition.len(),
+            1,
+            "9000ms vs 8x10ms: the heavy test should be alone, got {partitions:?}"
+        );
+
+        // And nothing was dropped or duplicated by the weighted path.
+        let mut seen: Vec<String> = partitions.iter().flatten().cloned().collect();
+        seen.sort();
+        let mut expected = input.clone();
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+
+    /// The heterogeneity gate, pinned by the click incident that created it:
+    /// a batch whose slowest recorded test is under
+    /// `WEIGHTING_MIN_MAX_DURATION_MS` must partition EXACTLY as the
+    /// count-based scheme always did, byte for byte -- otherwise recording
+    /// durations (which every run now does) would silently move chunk
+    /// boundaries on fast suites, and 61 order-dependent click pager tests
+    /// taught us what lives on the other side of a moved boundary.
+    #[test]
+    fn fast_suites_keep_the_exact_count_based_partitions() {
+        let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 1)]);
+        let mut durations = HashMap::new();
+        for (i, id) in input.iter().enumerate() {
+            // Realistic fast-suite spread, all below the 500ms gate.
+            durations.insert(id.clone(), (i as u64 * 7) % 116);
+        }
+
+        let weighted = partition_test_ids(&input, 3, false, &durations);
+        let count_based = partition_test_ids(&input, 3, false, &HashMap::new());
+        assert_eq!(weighted, count_based);
+    }
+
+    /// Tests without a recorded duration take their file's mean, and files
+    /// with no recorded test take the batch mean -- so a partially-recorded
+    /// batch still partitions completely and deterministically.
+    #[test]
+    fn missing_durations_are_estimated_not_fatal() {
+        let input = ids(&[("a.py", 4), ("b.py", 4), ("c.py", 4)]);
+        // Only one test in a.py has a recording; b.py and c.py have none.
+        let durations = HashMap::from([(input[0].clone(), 2000u64)]);
+
+        let partitions = partition_test_ids(&input, 3, false, &durations);
+
+        let mut seen: Vec<String> = partitions.iter().flatten().cloned().collect();
+        seen.sort();
+        let mut expected = input.clone();
+        expected.sort();
+        assert_eq!(seen, expected, "estimation must never drop or add a test");
+    }
+
+    /// An oversized file's chunk boundaries follow weight, not count: the one
+    /// expensive function in a big file is cleaved off on its own rather than
+    /// dragging half the file's cheap tests along with it.
+    #[test]
+    fn chunking_an_oversized_file_splits_at_the_expensive_function() {
+        let input = ids(&[("big.py", 10)]);
+        let mut durations = HashMap::new();
+        durations.insert("big.py::test_0".to_string(), 5000u64);
+        for id in &input[1..] {
+            durations.insert(id.clone(), 1);
+        }
+
+        let partitions = partition_test_ids(&input, 2, false, &durations);
+
+        assert_eq!(partitions.len(), 2, "{partitions:?}");
+        let heavy = partitions
+            .iter()
+            .find(|p| p.iter().any(|id| id == "big.py::test_0"))
+            .unwrap();
+        assert_eq!(
+            heavy,
+            &vec!["big.py::test_0".to_string()],
+            "the 5000ms function should be its own chunk, got {partitions:?}"
+        );
+    }
+
+    /// `weighted_shards` reports the same weights the packing used, so the
+    /// printed estimate and the balancing can never disagree.
+    #[test]
+    fn weighted_shards_estimates_sum_the_packed_weights() {
+        let mut input = vec!["heavy.py::test_slow".to_string()];
+        input.extend(ids(&[("a.py", 4)]));
+        let mut durations = HashMap::new();
+        durations.insert("heavy.py::test_slow".to_string(), 9000u64);
+        for id in &input[1..] {
+            durations.insert(id.clone(), 10);
+        }
+
+        let shards = weighted_shards(&input, 2, &durations);
+
+        let mut estimates: Vec<u64> = shards.iter().map(|(ms, _)| *ms).collect();
+        estimates.sort_unstable();
+        assert_eq!(estimates, vec![40, 9000], "{shards:?}");
+    }
+
     #[test]
     fn every_test_id_lands_in_exactly_one_partition() {
         let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 1)]);
-        let partitions = partition_test_ids(&input, 3, false);
+        let partitions = partition_test_ids(&input, 3, false, &HashMap::new());
 
         let mut seen: Vec<String> = partitions.iter().flatten().cloned().collect();
         let unique: HashSet<String> = seen.iter().cloned().collect();
@@ -923,7 +1191,7 @@ mod tests {
     #[test]
     fn file_atomic_mode_never_splits_a_test_file_across_workers() {
         let input = ids(&[("a.py", 7), ("b.py", 5), ("c.py", 9), ("d.py", 3)]);
-        let partitions = partition_test_ids(&input, 4, true);
+        let partitions = partition_test_ids(&input, 4, true, &HashMap::new());
 
         let mut file_home: HashMap<String, usize> = HashMap::new();
         for (index, partition) in partitions.iter().enumerate() {
@@ -947,7 +1215,7 @@ mod tests {
         // to pin the slowest partition at that file's full size, capping an
         // 8-worker pool at ~2x. Function-level groups must spread it out.
         let input = ids(&[("big.py", 60), ("b.py", 10), ("c.py", 10)]);
-        let partitions = partition_test_ids(&input, 4, false);
+        let partitions = partition_test_ids(&input, 4, false, &HashMap::new());
         assert_eq!(partitions.len(), 4);
         let largest = partitions.iter().map(|p| p.len()).max().unwrap();
         assert!(
@@ -965,7 +1233,7 @@ mod tests {
         for i in 0..30 {
             input.push(format!("b.py::test_{i}"));
         }
-        let partitions = partition_test_ids(&input, 4, false);
+        let partitions = partition_test_ids(&input, 4, false, &HashMap::new());
 
         let mut home: HashMap<&str, usize> = HashMap::new();
         for (index, partition) in partitions.iter().enumerate() {
@@ -982,8 +1250,8 @@ mod tests {
     #[test]
     fn partitioning_is_deterministic_and_balanced() {
         let input = ids(&[("a.py", 10), ("b.py", 2), ("c.py", 3), ("d.py", 5)]);
-        let first = partition_test_ids(&input, 3, true);
-        let second = partition_test_ids(&input, 3, true);
+        let first = partition_test_ids(&input, 3, true, &HashMap::new());
+        let second = partition_test_ids(&input, 3, true, &HashMap::new());
         assert_eq!(
             first, second,
             "the same input must always partition the same way"
@@ -1003,7 +1271,7 @@ mod tests {
     #[test]
     fn file_atomic_mode_keeps_a_one_file_batch_on_one_worker() {
         let input = ids(&[("a.py", 40)]);
-        let partitions = partition_test_ids(&input, 8, true);
+        let partitions = partition_test_ids(&input, 8, true, &HashMap::new());
         assert_eq!(
             partitions.len(),
             1,
@@ -1018,8 +1286,8 @@ mod tests {
     #[test]
     fn a_single_worker_partition_is_the_whole_batch_unchanged() {
         let input = ids(&[("a.py", 4), ("b.py", 4)]);
-        assert_eq!(partition_test_ids(&input, 1, false), vec![input.clone()]);
-        assert_eq!(partition_test_ids(&[], 4, false), Vec::<Vec<String>>::new());
+        assert_eq!(partition_test_ids(&input, 1, false, &HashMap::new()), vec![input.clone()]);
+        assert_eq!(partition_test_ids(&[], 4, false, &HashMap::new()), Vec::<Vec<String>>::new());
     }
 
     #[test]
@@ -1029,6 +1297,7 @@ mod tests {
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
             file_atomic_split: false,
+            durations: HashMap::new(),
         };
 
         // Too few tests to be worth any split at all.
@@ -1089,6 +1358,7 @@ mod tests {
             min_tests_for_pool: 12,
             min_tests_per_worker: 6,
             file_atomic_split: false,
+            durations: HashMap::new(),
         }
     }
 

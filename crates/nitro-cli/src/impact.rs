@@ -50,6 +50,15 @@ pub struct ImpactReport {
     /// `Some` when a real run would fall back to running everything, with the
     /// same reason string it would report.
     pub fallback_reason: Option<String>,
+    /// Present only when `--shards N` was asked for: the selection's
+    /// to-execute tests packed into N duration-balanced groups (LPT over the
+    /// graph's recorded per-test timings; see `nitrod::pool::weighted_shards`).
+    /// The intended consumer is a CI matrix -- each shard's `tests` list is a
+    /// ready-made `nitro run <ids>` argument set. Never present on a fallback
+    /// ("run everything" has no meaningful split to print) and never includes
+    /// cache-served tests (they cost nothing to "run" anywhere).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shards: Option<Vec<ShardPlan>>,
     /// Changed files that NO known test executes -- the test-gap signal. For
     /// an agent this is often the more important half of the impact answer:
     /// "which tests re-run" says what is protected, this says what is NOT.
@@ -62,7 +71,16 @@ pub struct ImpactReport {
     pub changed_files_without_coverage: Vec<String>,
 }
 
-pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport> {
+#[derive(Serialize)]
+pub struct ShardPlan {
+    /// Sum of the shard's per-test weights: recorded milliseconds where the
+    /// graph has them, the packing's own estimates where it doesn't. An
+    /// estimate of relative balance, not a promise of absolute wall clock.
+    pub estimated_ms: u64,
+    pub tests: Vec<String>,
+}
+
+pub fn query(project_path: &Path, base_ref: Option<&str>, shards: Option<usize>) -> Result<ImpactReport> {
     let graph = nitrod::persist::load(project_path);
     let scan = run::scan_changes(project_path, base_ref).context(run::CHANGED_FILES_SCAN_ERROR)?;
 
@@ -98,6 +116,7 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached: vec![],
             fallback_reason: None,
+            shards: None,
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::Fallback(reason) => ImpactReport {
@@ -110,6 +129,8 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached: vec![],
             fallback_reason: Some(reason),
+            // A fallback has no list to split; the reason line IS the answer.
+            shards: None,
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
         RunPlan::AllCached(cached) => ImpactReport {
@@ -119,17 +140,27 @@ pub fn query(project_path: &Path, base_ref: Option<&str>) -> Result<ImpactReport
             would_run: vec![],
             cached,
             fallback_reason: None,
+            shards: None,
             changed_files_without_coverage: changed_files_without_coverage.clone(),
         },
-        RunPlan::Selective { to_run, cached_ids } => ImpactReport {
-            changed_files,
-            selected: to_run.len() + cached_ids.len(),
-            total_known_tests: graph.test_count(),
-            would_run: to_run,
-            cached: cached_ids,
-            fallback_reason: None,
-            changed_files_without_coverage,
-        },
+        RunPlan::Selective { to_run, cached_ids } => {
+            let shard_plans = shards.filter(|&n| n > 1).map(|n| {
+                nitrod::pool::weighted_shards(&to_run, n, graph.test_durations())
+                    .into_iter()
+                    .map(|(estimated_ms, tests)| ShardPlan { estimated_ms, tests })
+                    .collect()
+            });
+            ImpactReport {
+                changed_files,
+                selected: to_run.len() + cached_ids.len(),
+                total_known_tests: graph.test_count(),
+                would_run: to_run,
+                cached: cached_ids,
+                fallback_reason: None,
+                shards: shard_plans,
+                changed_files_without_coverage,
+            }
+        }
     };
     Ok(report)
 }
@@ -161,8 +192,26 @@ pub fn print_human(report: &ImpactReport) {
         println!("  would run everything: {reason}");
         return;
     }
-    for id in &report.would_run {
-        println!("  WOULD RUN {id}");
+    match &report.shards {
+        Some(shard_plans) => {
+            for (index, shard) in shard_plans.iter().enumerate() {
+                println!(
+                    "  SHARD {}/{} -- {} test(s), est {:.1}s",
+                    index + 1,
+                    shard_plans.len(),
+                    shard.tests.len(),
+                    shard.estimated_ms as f64 / 1000.0
+                );
+                for id in &shard.tests {
+                    println!("    {id}");
+                }
+            }
+        }
+        None => {
+            for id in &report.would_run {
+                println!("  WOULD RUN {id}");
+            }
+        }
     }
     for id in &report.cached {
         println!("  CACHED    {id} (already known to pass on this exact content)");

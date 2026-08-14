@@ -101,6 +101,11 @@ enum Commands {
         json: bool,
         #[arg(long)]
         base_ref: Option<String>,
+        /// Pack the would-run tests into N duration-balanced shards for a CI
+        /// matrix (LPT over the graph's recorded per-test timings). Each
+        /// shard's test list is a ready-made `nitro run <ids>` argument set.
+        #[arg(long)]
+        shards: Option<usize>,
     },
     /// Stop this project's background daemon (and with it, its warm worker
     /// pool). The daemon also exits on its own after 30 idle minutes
@@ -172,8 +177,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Init => {
             init::run(&PathBuf::from("."))?;
         }
-        Commands::Impact { json, base_ref } => {
-            let report = impact::query(&PathBuf::from("."), base_ref.as_deref())?;
+        Commands::Impact {
+            json,
+            base_ref,
+            shards,
+        } => {
+            let report = impact::query(&PathBuf::from("."), base_ref.as_deref(), shards)?;
             if json {
                 println!("{}", serde_json::json!({ "impact": report }));
             } else {

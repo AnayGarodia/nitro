@@ -759,6 +759,12 @@ pub fn apply_run_result(
         // verdict either way (executed=false, passed=true reads as skipped).
         if result.executed {
             graph.record_verdict(&result.id, result.passed);
+            // Scheduling metadata only (see the graph field's doc): recorded
+            // unconditionally -- targeted runs and failures included -- because
+            // a duration can only ever influence how a future batch is
+            // BALANCED across workers, never what is selected, so there is no
+            // baseline-advancement hazard in keeping it fresh.
+            graph.record_duration(&result.id, result.duration_ms);
         }
     }
 
