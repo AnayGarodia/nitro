@@ -104,8 +104,13 @@ def nitro_selected_and_failed(repo_dir: Path, base_ref: str, env: dict) -> tuple
     failed = {line.split()[-1] for line in result.stdout.splitlines() if line.strip().startswith("FAIL")}
     selected_count = None
     for line in result.stdout.splitlines():
-        if "selected" in line:
-            selected_count = int(line.split()[0])
+        # Match ONLY the summary line ("N selected, P passed, F failed" or
+        # "N selected (M executed, K from cache), ..."), not the selection-
+        # explainability line ("  selected for changes in: ..."), which also
+        # contains the word "selected" but carries no count.
+        match = re.match(r"(\d+) selected", line.strip())
+        if match:
+            selected_count = int(match.group(1))
     if selected_count is None:
         raise NitroRunError(
             f"`nitro run --base-ref {base_ref}` produced no parseable RunResult summary "
