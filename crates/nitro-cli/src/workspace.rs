@@ -140,6 +140,36 @@ pub fn detect(root: &Path) -> Result<Option<Workspace>> {
             }
         }
     }
+    // Same rule for JS workspaces: a root package.json that visibly runs
+    // tests itself (a test script, a jest config, or a runner dependency)
+    // is a real test package, not a manifest shell. swr keeps its whole
+    // jest suite at the workspace root; skipping it would run ZERO of the
+    // repo's tests while reporting green -- the exact false-pass workspace
+    // mode exists to prevent. A shell root without runner evidence stays
+    // out, since with no runner configured there is nothing to under-run.
+    if !members.iter().any(|m| m.rel == ".") {
+        if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                let dep_on = |name: &str| {
+                    ["dependencies", "devDependencies"].iter().any(|k| {
+                        value.get(k).and_then(|d| d.get(name)).is_some()
+                    })
+                };
+                let runs_tests = value
+                    .get("scripts")
+                    .and_then(|s| s.get("test"))
+                    .is_some()
+                    || value.get("jest").is_some()
+                    || dep_on("jest")
+                    || dep_on("vitest");
+                if runs_tests {
+                    let mut root_member = member_manifest(root, ".");
+                    root_member.rel = ".".to_string();
+                    members.push(root_member);
+                }
+            }
+        }
+    }
     Ok(Some(Workspace {
         root: root.to_path_buf(),
         members,
@@ -678,6 +708,39 @@ mod tests {
         let text = "packages:\n  - \"packages/*\"\n  - 'tools/cli'\ncatalog:\n  react: ^18\n";
         let patterns = parse_pnpm_packages(text).unwrap().unwrap();
         assert_eq!(patterns, vec!["packages/*", "tools/cli"]);
+    }
+
+    #[test]
+    fn a_js_root_that_runs_tests_itself_is_an_implicit_member() {
+        // swr's shape: member packages hold source, the whole jest suite
+        // lives at the workspace root. Skipping the root ran zero tests.
+        let dir = std::env::temp_dir().join(format!("nitro-ws-jsroot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("core")).unwrap();
+        std::fs::write(dir.join("pnpm-workspace.yaml"), "packages:\n  - 'core'\n").unwrap();
+        std::fs::write(dir.join("core/package.json"), "{\"name\": \"core\"}").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\": \"swr\", \"scripts\": {\"test\": \"jest\"}}",
+        )
+        .unwrap();
+        let ws = detect(&dir).unwrap().unwrap();
+        assert!(ws.members.iter().any(|m| m.rel == "."));
+        assert!(ws.members.iter().any(|m| m.rel == "core"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_js_shell_root_without_runner_evidence_stays_out() {
+        let dir = std::env::temp_dir().join(format!("nitro-ws-jsshell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("core")).unwrap();
+        std::fs::write(dir.join("pnpm-workspace.yaml"), "packages:\n  - 'core'\n").unwrap();
+        std::fs::write(dir.join("core/package.json"), "{\"name\": \"core\"}").unwrap();
+        std::fs::write(dir.join("package.json"), "{\"name\": \"shell\", \"private\": true}").unwrap();
+        let ws = detect(&dir).unwrap().unwrap();
+        assert!(!ws.members.iter().any(|m| m.rel == "."));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,8 @@
+{"repo": "swr", "cycle": 1, "kind": "edit", "nitro": 15.57, "nitro_rc": 0, "jest": 9.416, "jest_rc": 0, "jest_o": 9.293, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 2, "kind": "edit", "nitro": 16.15, "nitro_rc": 0, "jest": 9.177, "jest_rc": 0, "jest_o": 9.041, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 3, "kind": "edit", "nitro": 14.516, "nitro_rc": 0, "jest": 9.882, "jest_rc": 0, "jest_o": 8.806, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 4, "kind": "no-op", "nitro": 0.461, "nitro_rc": 0, "jest": 8.855, "jest_rc": 0, "jest_o": 9.04, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 5, "kind": "edit", "nitro": 16.836, "nitro_rc": 0, "jest": 9.115, "jest_rc": 0, "jest_o": 9.127, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 6, "kind": "edit", "nitro": 17.998, "nitro_rc": 0, "jest": 10.174, "jest_rc": 0, "jest_o": 9.697, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 7, "kind": "edit", "nitro": 19.729, "nitro_rc": 0, "jest": 10.089, "jest_rc": 0, "jest_o": 9.516, "jest_o_rc": 0}
+{"repo": "swr", "cycle": 8, "kind": "no-op", "nitro": 0.559, "nitro_rc": 0, "jest": 10.893, "jest_rc": 0, "jest_o": 9.859, "jest_o_rc": 0}

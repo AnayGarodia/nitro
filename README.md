@@ -42,12 +42,15 @@ report, named, with causes.
 (vitest: 0.73-0.85s).
 
 **jest**: measured on repos that really run jest (ms, swr, luxon).
-**4.9x and 6.9x** cold `npx jest` on ms and swr in the edit loop, where
-jest's own `-o` impact mode gave almost no speedup. The honest loss and the
-reason it happens: luxon's suite is red at HEAD and nitro re-runs known
-failures every invocation, so it stays near full-suite time -- while
-`jest -o` ran 3.6x faster there by returning exit 0 on a failing suite.
-Requires jest >= 24 (`@jest/core`).
+**4.9x** cold `npx jest` on ms in the edit loop, where jest's own `-o`
+impact mode gave almost no speedup. Two honest losses with named causes:
+luxon's suite is red at HEAD and nitro re-runs known failures every
+invocation, so it stays near full-suite time -- while `jest -o` ran 3.6x
+faster there by returning exit 0 on a failing suite. swr keeps all source
+at the workspace root, which today trips workspace mode's conservative
+run-everything path (16.8s vs jest's 9.6s per edit; measuring this caught
+and fixed a worse bug where nitro ran zero tests there). Requires
+jest >= 24 (`@jest/core`).
 
 **Go**: measured on chi and gin -- honest parity. `go test ./...` already
 content-caches per package, so on real edits nitro is within a few percent
@@ -105,8 +108,8 @@ not built yet.
 ## Install
 
 Two binaries. That is the whole install -- the daemon embeds its own
-Python and vitest workers and materializes them per project, so there is no
-pip step and nothing to version-match.
+workers (Python, vitest, jest, Go) and materializes them per project, so
+there is no pip step and nothing to version-match.
 
 ```
 cargo install --path crates/nitro-cli

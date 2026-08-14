@@ -276,8 +276,9 @@ sub-5s fixed costs.
 The three previously-unmeasured surfaces, measured on real repos. Binary:
 main at 6f5fa75 (includes the pnpm-workspace fix this run itself surfaced),
 idle machine, one run per repo. Raw rows: bench/runs/run10-*.jsonl. Edit
-loop per repo: 10 cycles (8 real source edits + 2 no-ops), every arm timed
-on the same tree; verdict (exit code) recorded per arm per cycle.
+loops (jest, Go): 10 cycles per repo, 8 real source edits + 2 no-ops; tsc
+bench: 6 cycles, 4 edits + 2 no-ops. Every arm timed on the same tree;
+verdict (exit code) recorded per arm per cycle.
 
 ### jest (luxon, ms, swr -- verified to actually run jest at HEAD)
 
@@ -286,12 +287,30 @@ Seconds per invocation, edit cycles (no-ops in parens):
 | repo | nitro | `npx jest` | `npx jest -o` |
 |---|---|---|---|
 | ms | **0.26** (0.05) | 1.28 (1.11) | 1.15 (1.14) |
-| swr | **1.21** (0.38) | 8.40 (8.37) | 8.33 (8.30) |
+| swr | 16.80 (0.51) | 9.64 (9.87) | 9.25 (9.45) |
 | luxon | 2.73 (1.10) | 2.52 (2.03) | 0.75 (0.73) |
 
-- ms and swr: **4.9x and 6.9x** vs cold jest; `jest -o` (jest's own
-  impact mode) gave almost no speedup on either, so nitro beats it by the
-  same margins. Zero verdict mismatches.
+- ms: **4.9x** vs cold jest; `jest -o` (jest's own impact mode) gave
+  almost no speedup, so nitro beats it by the same margin. Zero verdict
+  mismatches on all three repos.
+- swr is a loss with a named mechanism, and the row that got here matters
+  more than the number. The FIRST swr measurement showed nitro at 1.21s
+  (a fake 6.9x): swr is a pnpm workspace whose members are publish shims
+  while the whole jest suite lives at the root, and workspace mode did not
+  include the root as a member -- nitro was running ZERO tests and
+  reporting green. That under-run bug is fixed (a JS root with runner
+  evidence is now an implicit member, like uv's root rule), plus a second
+  real-repo bug: pnpm's strict node_modules hides jest's transitive
+  machinery, so the worker now resolves jest-config/@jest/core from the
+  jest package itself. The corrected number is slow the honest way: swr's
+  source lives under root src/, every edit is a "root-level file change",
+  and workspace mode conservatively reruns every member's full suite
+  (16.8s vs jest's 9.6s). Routing attributable root-member changes through
+  the root member's selective graph instead is filed as the follow-up; the
+  no-op column (0.51s vs 9.9s) shows what selective serving already does.
+  Raw rows for both the invalid and corrected runs are in bench/runs/
+  (run10-jest-loops.jsonl swr rows = invalid; run10-jest-swr-fixed.jsonl =
+  corrected).
 - luxon is the honest loss, and an instructive one: luxon's suite is RED at
   HEAD (a pre-existing failure both jest and nitro report on every cycle,
   rc=1 = rc=1, 10/10 agreement). nitro re-runs known-failing tests every

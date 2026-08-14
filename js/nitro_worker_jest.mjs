@@ -52,6 +52,21 @@ const ROOT = process.cwd();
 // whose behavior its suite is written against.
 const projectRequire = createRequire(path.join(ROOT, "package.json"));
 
+// pnpm's strict node_modules only exposes DIRECT dependencies at the
+// project root; jest's own machinery (jest-config, jest-runtime, ...) are
+// transitive and live under .pnpm. Resolve them from the jest package's own
+// directory, where they are declared dependencies -- falling back to the
+// project root for flat (npm/yarn) layouts where the root resolves fine and
+// pathological setups where jest itself is not resolvable but its pieces are.
+function jestRequire(name) {
+  try {
+    const jestEntry = projectRequire.resolve("jest");
+    return createRequire(jestEntry)(name);
+  } catch {
+    return projectRequire(name);
+  }
+}
+
 function relative(file) {
   return path.relative(ROOT, file);
 }
@@ -71,13 +86,13 @@ let jestModulesPromise = null;
 function getJestModules() {
   if (!jestModulesPromise) {
     jestModulesPromise = (async () => {
-      const { runCLI } = projectRequire("jest");
-      const { readConfigs } = projectRequire("jest-config");
-      const Runtime = projectRequire("jest-runtime").default
-        ?? projectRequire("jest-runtime");
-      const { DependencyResolver } = projectRequire("jest-resolve-dependencies");
-      const { buildSnapshotResolver } = projectRequire("jest-snapshot");
-      const { SearchSource } = projectRequire("@jest/core");
+      const { runCLI } = jestRequire("jest");
+      const { readConfigs } = jestRequire("jest-config");
+      const Runtime = jestRequire("jest-runtime").default
+        ?? jestRequire("jest-runtime");
+      const { DependencyResolver } = jestRequire("jest-resolve-dependencies");
+      const { buildSnapshotResolver } = jestRequire("jest-snapshot");
+      const { SearchSource } = jestRequire("@jest/core");
       return { runCLI, readConfigs, Runtime, DependencyResolver, buildSnapshotResolver, SearchSource };
     })();
   }
