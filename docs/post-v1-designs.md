@@ -110,3 +110,37 @@ reactions requested afterward; transcript is the artifact. Rules learned:
 advisory before blocking (agent findings are judgment, not determinism),
 and never let the prompt hint at expected findings -- framing contaminates.
 Build as a small standalone GitHub Action later; nitro stays a test runner.
+
+## 6. Duration-aware sharding (task #173)
+
+`partition_test_ids` balances by COUNT with file-atomic grouping (#157
+proved function-granularity LPT is a regression: it destroys per-worker
+import/collection locality). The upgrade keeps file atomicity and changes
+only the packing objective: files are bins weighted by the sum of their
+tests' recorded `duration_ms` (graph already stores it; unknown durations
+get the per-file mean, unknown files get the global mean -- estimates only
+ever mis-balance speed, never correctness). LPT over those weights, both in
+the daemon pool and as printable shard lists for CI matrices
+(`nitro impact --shards N` is the natural surface). Acceptance: measured
+before/after wall clock on click's pooled fallback and one fleet subset; no
+selection change whatsoever.
+
+## 7. Speculation widening (task #174)
+
+Today: one slot per project, serves only an exact whole-tree fingerprint
+match on a plain run, consumed on claim. The wrong-serve-impossible property
+(exact content match or nothing) is non-negotiable; widening only adds
+OPPORTUNITIES, never loosens the match:
+
+- Re-arm after claim: the claimed response's post-run tree is the likeliest
+  next ask (agent reruns to confirm); immediately speculate again instead of
+  waiting for the next edit event.
+- Speculate after inline runs too: today only file events trigger pre-runs;
+  a completed inline run leaves a known tree state with a warm pool idle.
+- Serve targeted subsets from a completed plain speculation: if the stored
+  run executed a superset of the requested targets on the identical tree,
+  the subset answer is derivable and equally true. Requires filtering the
+  stored summary to the targets and keeping the speculative label.
+
+Each step lands separately with the existing wrong-serve regression tests
+extended first.
