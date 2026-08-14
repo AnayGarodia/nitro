@@ -113,6 +113,81 @@ impl Speculation {
         }
     }
 
+    /// Try to serve a TARGETED request (`nitro run <ids>`) from a stored
+    /// plain speculation (task #174, step 3). The serve condition is
+    /// deliberately narrower than `claim`'s, because this is the one place
+    /// the stored answer and the request's shape differ:
+    ///
+    /// - The tree fingerprint must match exactly, as always.
+    /// - Every requested target must be a FULL test id (`file::test`). A
+    ///   path target means "whatever pytest collects in that file", and the
+    ///   stored run cannot prove it executed all of that -- it only ran its
+    ///   selection. Unverifiable completeness = no serve.
+    /// - Every requested id must appear in the stored run's
+    ///   `executed_test_ids` -- really executed, not cached, not collected.
+    ///   A real targeted run executes everything it is handed, so only
+    ///   executed results are shape-faithful. One absent id = no serve at
+    ///   all; there are no partial serves.
+    /// - `-k`/`-x`/`--all`/`--base-ref` requests never reach this function
+    ///   (gated at `server::handle_run`): `-k` would need pytest's match
+    ///   semantics reimplemented here to filter honestly, `-x` changes
+    ///   early-stop semantics, `--all` must never credit the trust ledger
+    ///   from a run that wasn't full, and `--base-ref` asks a different
+    ///   question entirely.
+    ///
+    /// A refusal leaves the slot INTACT -- the stored plain result is still
+    /// exactly what the next plain request wants. A serve consumes it
+    /// (single-shot, like `claim`), and the daemon's re-arm refills it.
+    pub async fn claim_targeted(
+        &self,
+        project: &Path,
+        current_fingerprint: &str,
+        targets: &[String],
+        timeout: Duration,
+    ) -> Option<ClientResponse> {
+        if targets.is_empty() || targets.iter().any(|t| !t.contains("::")) {
+            return None;
+        }
+        let waiter = {
+            let slots = self.slots.lock().await;
+            match slots.get(project) {
+                Some(Slot::InFlight(rx)) => Some(rx.clone()),
+                _ => None,
+            }
+        };
+        if let Some(mut rx) = waiter {
+            let _ = tokio::time::timeout(timeout, rx.wait_for(|done| *done)).await;
+        }
+        let mut slots = self.slots.lock().await;
+        let servable = match slots.get(project) {
+            Some(Slot::Done {
+                fingerprint,
+                response,
+            }) if fingerprint == current_fingerprint => match response.as_ref() {
+                ClientResponse::RunResult(summary) => targets
+                    .iter()
+                    .all(|t| summary.executed_test_ids.iter().any(|id| id == t)),
+                // A stored error is faithful to serve for a PLAIN request
+                // (identical shape), but a targeted run might not have hit
+                // the same error at all. Fall through.
+                _ => false,
+            },
+            _ => false,
+        };
+        if !servable {
+            return None;
+        }
+        match slots.remove(project) {
+            Some(Slot::Done { response, .. }) => match *response {
+                ClientResponse::RunResult(summary) => {
+                    Some(ClientResponse::RunResult(filter_to_targets(summary, targets)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Start watching `project` if it isn't watched yet. Called from the
     /// request path, so the first `nitro run` against a project arms
     /// speculation for every later edit.
@@ -185,7 +260,13 @@ impl Speculation {
         });
     }
 
-    async fn run_speculative(&self, project: &Path, state: crate::server::SharedProjectState) {
+    // pub(crate) so server-level tests can seed a slot deterministically
+    // (production callers go through the watcher loop or `rearm`).
+    pub(crate) async fn run_speculative(
+        &self,
+        project: &Path,
+        state: crate::server::SharedProjectState,
+    ) {
         // The kill switch covers every speculation path, not only the
         // watcher: `rearm` calls arrive here too, and NITRO_WATCH=off must
         // mean "the daemon never runs anything I didn't ask for".
@@ -238,6 +319,49 @@ impl Speculation {
             },
         );
         let _ = done_tx.send(true);
+    }
+}
+
+/// The filtered view a targeted claim serves: the stored plain run's summary
+/// cut down to exactly the requested ids. Every requested id is known to be
+/// in `executed_test_ids` (the caller verified before consuming the slot),
+/// so the arithmetic is a pure projection: counts recount the subset,
+/// failures/flakes filter to it, and everything that only makes sense for
+/// the run-as-a-whole (cached ids, changed files, fallback) is dropped to
+/// the shape a real targeted run reports. `speculative` is set by the same
+/// server code that labels plain claims.
+fn filter_to_targets(
+    summary: nitro_core::protocol::RunSummary,
+    targets: &[String],
+) -> nitro_core::protocol::RunSummary {
+    let wanted: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let failures: Vec<_> = summary
+        .failures
+        .into_iter()
+        .filter(|f| wanted.contains(f.id.as_str()))
+        .collect();
+    let flaky_test_ids: Vec<String> = summary
+        .flaky_test_ids
+        .into_iter()
+        .filter(|id| wanted.contains(id.as_str()))
+        .collect();
+    let failed = failures.len();
+    nitro_core::protocol::RunSummary {
+        selected: targets.len(),
+        total: summary.total,
+        passed: targets.len() - failed,
+        failed,
+        failures,
+        fallback_reason: None,
+        cached: 0,
+        cached_test_ids: vec![],
+        flaky_test_ids,
+        verified_full_runs: None,
+        selection_alarm: None,
+        missing_targets: vec![],
+        changed_files: vec![],
+        speculative: summary.speculative,
+        executed_test_ids: targets.to_vec(),
     }
 }
 
@@ -368,6 +492,86 @@ mod tests {
                 .await
                 .is_none(),
             "the re-armed result is single-shot like any other"
+        );
+    }
+
+    /// The targeted-claim serve condition (task #174, step 3), all four
+    /// rules against a real stored speculation whose one executed test is
+    /// `test_foo.py::test_add`:
+    ///
+    /// 1. a path-form target is refused (completeness unverifiable),
+    /// 2. an id the stored run did not execute refuses the WHOLE request,
+    /// 3. both refusals leave the slot intact for the next plain claim,
+    /// 4. a fully-verifiable request is served as a filtered view and
+    ///    consumes the slot.
+    #[tokio::test]
+    async fn a_targeted_claim_serves_only_fully_verifiable_full_id_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-watch-targeted-claim-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fixture(&dir);
+
+        let state: crate::server::SharedProjectState =
+            Arc::new(TokioMutex::new(std::collections::HashMap::new()));
+        let speculation = Speculation::default();
+        speculation.run_speculative(&dir, state.clone()).await;
+
+        let scan = crate::run::scan_changes(&dir, None).unwrap();
+        let fp = fingerprint(scan.scanned_hashes().unwrap());
+        let five = Duration::from_secs(5);
+
+        assert!(
+            speculation
+                .claim_targeted(&dir, &fp, &["test_foo.py".to_string()], five)
+                .await
+                .is_none(),
+            "a path target's collection contents are unverifiable from a stored run"
+        );
+        assert!(
+            speculation
+                .claim_targeted(
+                    &dir,
+                    &fp,
+                    &[
+                        "test_foo.py::test_add".to_string(),
+                        "test_foo.py::test_absent".to_string()
+                    ],
+                    five
+                )
+                .await
+                .is_none(),
+            "one unexecuted id refuses the whole request -- no partial serves"
+        );
+        assert!(
+            speculation
+                .claim_targeted(&dir, "some-other-tree", &["test_foo.py::test_add".to_string()], five)
+                .await
+                .is_none(),
+            "the exact-fingerprint rule applies to targeted claims unchanged"
+        );
+
+        let served = speculation
+            .claim_targeted(&dir, &fp, &["test_foo.py::test_add".to_string()], five)
+            .await;
+        match served {
+            Some(ClientResponse::RunResult(summary)) => {
+                assert_eq!(summary.selected, 1, "{summary:?}");
+                assert_eq!(summary.passed, 1, "{summary:?}");
+                assert_eq!(summary.failed, 0, "{summary:?}");
+                assert_eq!(summary.cached, 0, "a targeted serve reports no cache");
+            }
+            other => panic!("expected the filtered RunResult, got {other:?}"),
+        }
+        assert!(
+            speculation
+                .claim(&dir, &fp, five)
+                .await
+                .is_none(),
+            "a targeted serve consumes the slot like any claim -- the refusals \
+             above must NOT have consumed it, or this assertion would have been \
+             unreachable via the serve"
         );
     }
 }

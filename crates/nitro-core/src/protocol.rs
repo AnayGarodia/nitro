@@ -296,6 +296,16 @@ pub struct RunSummary {
     /// the same moment into the feature working as designed.
     #[serde(default)]
     pub speculative: bool,
+    /// Daemon-internal only, never serialized: the IDs of the tests this run
+    /// actually EXECUTED (verdict produced by running, not served from
+    /// cache). Exists for one consumer -- `nitrod::watch`'s targeted-subset
+    /// claim, which must verify that every requested target was really
+    /// executed by a stored speculative run before serving a filtered view
+    /// of it. Skipped in serde so the wire format and graph.json stay
+    /// unchanged; a deserialized summary simply has it empty, which reads as
+    /// "nothing verifiable" and correctly refuses every targeted claim.
+    #[serde(skip)]
+    pub executed_test_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +416,7 @@ mod tests {
             missing_targets: vec![],
             changed_files: vec![],
             speculative: false,
+            executed_test_ids: vec![],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();

@@ -420,6 +420,7 @@ pub fn nothing_to_run(
         missing_targets: vec![],
         changed_files: vec![],
         speculative: false,
+        executed_test_ids: vec![],
     })
 }
 
@@ -459,6 +460,7 @@ pub fn all_cached(
         missing_targets: vec![],
         changed_files: vec![],
         speculative: false,
+        executed_test_ids: vec![],
     })
 }
 
@@ -939,6 +941,17 @@ pub fn apply_run_result(
     let cached = cached_ids.len();
     let selected = worker_response.results.len() + cached;
 
+    // For the speculation store only (see the field's doc in protocol.rs):
+    // which IDs this run REALLY executed, verdict and all. Skips and
+    // collect-only results stay out -- a targeted claim served for a test
+    // that was merely collected would report a verdict nobody produced.
+    let executed_test_ids: Vec<String> = worker_response
+        .results
+        .iter()
+        .filter(|r| r.executed)
+        .map(|r| r.id.clone())
+        .collect();
+
     ClientResponse::RunResult(RunSummary {
         selected,
         total: selected.max(graph.known_files().len()),
@@ -954,6 +967,7 @@ pub fn apply_run_result(
         missing_targets: vec![],
         changed_files: vec![],
         speculative: false,
+        executed_test_ids,
     })
 }
 
@@ -1183,6 +1197,7 @@ mod score_full_run_tests {
             missing_targets: vec![],
             changed_files: vec![],
             speculative: false,
+            executed_test_ids: vec![],
         })
     }
 

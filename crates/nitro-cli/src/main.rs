@@ -138,6 +138,15 @@ async fn main() -> anyhow::Result<()> {
             targets,
         } => {
             let project_path = PathBuf::from(".");
+            // An empty-string target (a shell variable that expanded to
+            // nothing: `nitro run "$TID"`) would reach pytest as a bare ""
+            // argument and silently run the WHOLE suite in targeted mode --
+            // observed live. Dropping it degrades to the plain selective
+            // run, which is the safe reading of "no target named".
+            let targets: Vec<String> = targets
+                .into_iter()
+                .filter(|t| !t.trim().is_empty())
+                .collect();
             let mut extra_args = Vec::new();
             if let Some(expr) = keyword {
                 extra_args.push("-k".to_string());

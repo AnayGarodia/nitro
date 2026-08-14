@@ -289,6 +289,33 @@ async fn handle_run(
             }
         }
     }
+    // Targeted requests can be served as a filtered view of a stored PLAIN
+    // speculation -- but only bare full-id targets, and only when the stored
+    // run executed every one of them on this exact tree. `-k` and `-x` stay
+    // out (different semantics a filter can't reproduce), as do `--all`
+    // (is_targeted() is already false for it) and `--base-ref`. See
+    // `Speculation::claim_targeted` for the full serve condition.
+    if base_ref.is_none()
+        && options.is_targeted()
+        && options.extra_args.is_empty()
+        && !options.exit_first
+    {
+        if let Ok(scan) = run::scan_changes(&project, None) {
+            if let Some(hashes) = scan.scanned_hashes() {
+                let fp = crate::watch::fingerprint(hashes);
+                if let Some(mut response) = speculation
+                    .claim_targeted(&project, &fp, &options.targets, worker_run_timeout())
+                    .await
+                {
+                    if let ClientResponse::RunResult(summary) = &mut response {
+                        summary.speculative = true;
+                    }
+                    speculation.rearm(&project, state);
+                    return response;
+                }
+            }
+        }
+    }
     let response = handle_run_with_options(
         project_path,
         base_ref,
@@ -3106,6 +3133,74 @@ mod tests {
                 panic!("expected a RunResult for {label}, got error: {message}")
             }
         }
+    }
+
+    /// The `handle_run` wiring for targeted claims (task #174, step 3),
+    /// end to end through the production entry point: a stored plain
+    /// speculation serves a bare full-id targeted request as a filtered,
+    /// speculative-labeled view -- and the same request shape carrying a
+    /// `-k` filter never claims, because a stored run cannot reproduce
+    /// pytest's match semantics.
+    #[tokio::test]
+    async fn a_targeted_request_is_served_from_a_stored_speculation_through_handle_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "nitrod-targeted-claim-e2e-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture_project_with_two_tests(&dir);
+        let project_path = dir.to_string_lossy().to_string();
+        let state: SharedProjectState =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let speculation = crate::watch::Speculation::default();
+
+        // Seed the slot exactly as the watcher would: the fixture leaves a
+        // pending edit to `sub`, so the speculative run executes test_sub.
+        speculation.run_speculative(&dir, state.clone()).await;
+
+        // A `-k`-carrying request must run for real, never claim. It goes
+        // FIRST: a claim here would consume the slot and turn the assertion
+        // below into a vacuous pass.
+        let with_filter = handle_run(
+            &project_path,
+            None,
+            RunOptions {
+                targets: vec!["test_foo.py::test_sub".to_string()],
+                extra_args: vec!["-k".to_string(), "sub".to_string()],
+                run_all: false,
+                exit_first: false,
+            },
+            state.clone(),
+            speculation.clone(),
+        )
+        .await;
+        let filtered = expect_run_result(with_filter, "the -k run");
+        assert!(
+            !filtered.speculative,
+            "a -k request must never be served from a stored speculation: {filtered:?}"
+        );
+
+        let served = handle_run(
+            &project_path,
+            None,
+            RunOptions {
+                targets: vec!["test_foo.py::test_sub".to_string()],
+                extra_args: vec![],
+                run_all: false,
+                exit_first: false,
+            },
+            state.clone(),
+            speculation.clone(),
+        )
+        .await;
+        let summary = expect_run_result(served, "the targeted claim");
+        assert!(
+            summary.speculative,
+            "the stored speculation executed exactly this id on exactly this \
+             tree, so the targeted request must be served from it: {summary:?}"
+        );
+        assert_eq!(summary.selected, 1, "{summary:?}");
+        assert_eq!(summary.passed, 1, "{summary:?}");
     }
 
     /// THE FEATURE, end to end: an agent applies an edit, runs, reverts it, and runs
