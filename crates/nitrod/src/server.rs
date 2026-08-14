@@ -253,7 +253,14 @@ async fn handle_run(
         if let Ok(scan) = run::scan_changes(&project, None) {
             if let Some(hashes) = scan.scanned_hashes() {
                 let fp = crate::watch::fingerprint(hashes);
-                if let Some(response) = speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await {
+                if let Some(mut response) =
+                    speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await
+                {
+                    // Label it -- see `RunSummary::speculative`. The one
+                    // place a claimed response leaves the daemon.
+                    if let ClientResponse::RunResult(summary) = &mut response {
+                        summary.speculative = true;
+                    }
                     return response;
                 }
             }

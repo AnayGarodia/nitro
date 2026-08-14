@@ -705,12 +705,9 @@ fn no_daemon_mode_reports_a_known_pass_from_cache_without_re_executing_the_test(
         let out = stdout(&third);
         assert!(third.status.success(), "job 3 failed: {out}");
         assert!(
-            out.contains("1 selected, 1 passed, 0 failed"),
-            "a cache-skipped test must still be reported as selected and passing: {out}"
-        );
-        assert!(
-            out.contains("1 of those not re-executed"),
-            "the CI path must say so when it reports a result it did not just produce: {out}"
+            out.contains("1 selected (0 executed, 1 from cache), 1 passed, 0 failed"),
+            "a cache-skipped test must be reported as selected, passing, AND visibly \
+             not re-executed -- the top line carries the split: {out}"
         );
         assert!(
             out.contains("CACHED test_foo.py::test_add"),

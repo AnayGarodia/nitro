@@ -287,10 +287,30 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
             if let Some(reason) = &summary.fallback_reason {
                 println!("nitro: {reason}");
             }
-            println!(
-                "{} selected, {} passed, {} failed",
-                summary.selected, summary.passed, summary.failed
-            );
+            // De-blended when the cache served anything (blind-session
+            // finding: a top line that counts cache replays as bare "passed"
+            // reads as overstating what got exercised).
+            if summary.cached > 0 {
+                println!(
+                    "{} selected ({} executed, {} from cache), {} passed, {} failed",
+                    summary.selected,
+                    summary.selected - summary.cached,
+                    summary.cached,
+                    summary.passed,
+                    summary.failed
+                );
+            } else {
+                println!(
+                    "{} selected, {} passed, {} failed",
+                    summary.selected, summary.passed, summary.failed
+                );
+            }
+            if summary.speculative {
+                println!(
+                    "  pre-run in the background when the tree last changed -- \
+                     results are for exactly this content"
+                );
+            }
             // The "why" line the feedback sessions asked for, kept to ONE
             // line: which changed files drove this selection. Only present on
             // selective runs (the daemon leaves it empty everywhere else).
@@ -318,15 +338,9 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
             // printed (not only under --verbose) when any test was served this way;
             // --verbose additionally names them. Identical on both paths, since
             // `nitro run` and `nitro run --no-daemon` both print through here.
-            if summary.cached > 0 {
-                println!(
-                    "  {} of those not re-executed: unchanged since a recorded pass, reported from cache",
-                    summary.cached
-                );
-                if verbose {
-                    for id in &summary.cached_test_ids {
-                        println!("  CACHED {id} (last known result: pass, dependencies byte-identical since)");
-                    }
+            if verbose && summary.cached > 0 {
+                for id in &summary.cached_test_ids {
+                    println!("  CACHED {id} (last known result: pass, dependencies byte-identical since)");
                 }
             }
             for id in &summary.flaky_test_ids {

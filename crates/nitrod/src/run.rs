@@ -419,6 +419,7 @@ pub fn nothing_to_run(
         selection_alarm: None,
         missing_targets: vec![],
         changed_files: vec![],
+        speculative: false,
     })
 }
 
@@ -457,6 +458,7 @@ pub fn all_cached(
         selection_alarm: None,
         missing_targets: vec![],
         changed_files: vec![],
+        speculative: false,
     })
 }
 
@@ -945,6 +947,7 @@ pub fn apply_run_result(
         selection_alarm: None,
         missing_targets: vec![],
         changed_files: vec![],
+        speculative: false,
     })
 }
 
@@ -1173,6 +1176,7 @@ mod score_full_run_tests {
             selection_alarm: None,
             missing_targets: vec![],
             changed_files: vec![],
+            speculative: false,
         })
     }
 

@@ -286,10 +286,26 @@ pub struct RunSummary {
     /// caller chose the tests), and `--all`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
+    /// True when this response was NOT produced by the request that received
+    /// it: a speculative pre-run executed these exact tests in the background
+    /// when the tree last changed, and the request was answered from that
+    /// completed run on an exact whole-tree fingerprint match. The results
+    /// are real and describe exactly this content -- but a full-suite run
+    /// "finishing" in 0.1s without this label reads as physically impossible
+    /// and was called a lie by a blind evaluation session. Labeling it turns
+    /// the same moment into the feature working as designed.
+    #[serde(default)]
+    pub speculative: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+// RunSummary has grown well past Error's size, which clippy flags. Boxing it
+// would touch every construction and match site in three crates for a type
+// that exists a handful of times per REQUEST (never in a hot loop or a
+// long-lived collection -- the one long-lived holder, watch::Slot, already
+// boxes it). Accepted as-is.
+#[allow(clippy::large_enum_variant)]
 pub enum ClientResponse {
     RunResult(RunSummary),
     // A newtype variant wrapping a bare `String` (`Error(String)`) cannot be
@@ -389,6 +405,7 @@ mod tests {
             selection_alarm: None,
             missing_targets: vec![],
             changed_files: vec![],
+            speculative: false,
         });
         let json = serde_json::to_string(&resp).unwrap();
         let back: ClientResponse = serde_json::from_str(&json).unwrap();
