@@ -1641,24 +1641,31 @@ def _prune_orphaned_pycs():
     the set of live source paths instead of growing monotonically forever.
 
     The realistic growth vector is agent churn: an agent that scaffolds and deletes
-    scratch modules and test files daily leaves one orphaned pyc per deleted file,
-    and nothing else ever reclaims them (`cache_from_source` is deterministic per
-    source path, so EDITS overwrite in place -- only deletions leak). Measured on a
-    heavily-exercised real corpus checkout the whole cache was 128 files / 3.2MB
-    with 2 orphans, so this is a slow leak, not an emergency -- which is why one
-    best-effort sweep per worker spawn (not per run) is the right cadence.
+    scratch source modules daily leaves one orphaned pyc per deleted file, and
+    nothing else ever reclaims them (`cache_from_source` is deterministic per
+    source path, so EDITS overwrite in place -- only deletions leak). Deleted TEST
+    files are not part of that vector: test files never get pycs in this tree at
+    all (`sys.dont_write_bytecode` stays True and pytest's assertion rewriter
+    honors it -- pinned by
+    `test_worker_writes_bytecode_cache_under_dot_nitro_not_the_target_tree`), so
+    `_precompile_if_stale`'s `py_compile` calls are this tree's only writer.
+    Measured on a heavily-exercised real corpus checkout the whole cache was 128
+    files / 3.2MB with 1 true orphan, so this is a slow leak, not an emergency --
+    which is why one best-effort sweep per worker spawn (not per run, 3.2ms on
+    that cache) is the right cadence.
 
     `source_from_cache` (which honors `sys.pycache_prefix`, set above) is the only
     orphan test used. Deliberately NOT pruned:
 
-    - pycs whose cache tag differs from this interpreter's: pytest's
-      assertion-rewrite cache writes into this same tree under its OWN tag
-      (`cpython-XXX-pytest-N.N.N` -- see `_pytest.assertion.rewrite`), so a
-      tag-mismatch rule would delete every rewritten test pyc on every spawn and
-      silently re-pay assertion rewriting for the whole suite each time. Stale
-      tags from interpreter upgrades therefore linger; their sources still exist,
-      they are just never read again. Accepted: an upgrade is rare and bounded
-      (one extra mirror), agent churn is daily and unbounded.
+    - pycs whose cache tag differs from this interpreter's. The growth they cause
+      is bounded (one extra mirror per interpreter upgrade, sources still extant)
+      where agent churn is daily and unbounded -- not worth a rule that has to
+      enumerate every tag another tool could legitimately own. Concretely: pytest
+      DOES resolve its rewrite-cache location through `sys.pycache_prefix` (see
+      `_pytest.assertion.rewrite.get_cache_dir`), so the day the
+      dont-write-bytecode invariant above ever changes, rewritten test pycs with
+      pytest's own `cpython-XXX-pytest-N.N.N` tag land in this tree, and a
+      tag-mismatch rule would silently delete them all on every spawn.
     - anything `source_from_cache` cannot map back (foreign layout, the
       `.gitignore` this worker writes at the cache root): not ours to judge.
 
