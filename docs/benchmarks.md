@@ -223,3 +223,49 @@ are activated explicitly via PATH; resolution order change is a no-op
 there), plus CLI/init/impact message changes. As with addendum 2: no
 selection or dispatch semantics changed; repos measured before/after this
 commit are comparable and the split is disclosed here.
+
+## RESULTS (runs 8+9, completed 2026-08-14)
+
+Binary: 45126896fcd0 = commit 38614f0, the gate-certified launch candidate
+(zero false negatives across 38 compared commits, click+jinja, 20 each).
+Run 8 (overnight, all 79 fleet repos + loops + TS) ran while dev builds
+shared the machine and is PROVISIONAL by construction. Run 9 (idle machine,
+same binary) re-measured the 5 worst repos + 5 representative repos + all
+three Python loops as the confirmation pass; every per-repo nitro total
+agreed with run 8 within ~5-10% (idle slightly faster), so run 8's
+aggregates stand.
+
+### Python, real-commit walks -- 50 repos completed, 29 skipped (ground truth won't collect; named in fleet-results-run8.jsonl)
+
+- Totals: pytest 1568s / testmon 2035s / nitro 778s = **2.02x vs pytest,
+  2.61x vs testmon** on total wall clock.
+- Per-repo wins: 45/50 vs pytest, 35/50 vs testmon. Best: requests 7.52x,
+  cachetools 5.97x, arrow 4.83x, boltons 4.38x (all vs pytest).
+- Honest losses vs pytest (5): python-colorlog 0.36x, apipkg 0.55x,
+  schedule 0.60x, inflect 0.75x (all sub-5s suites where fixed costs
+  dominate) and jmespath.py 0.84x (a 293s suite where selection stays broad).
+
+### Python, agent edit loop (the product workload)
+
+Run-9 idle-machine numbers (run-8 shared-machine values in parens):
+boltons **0.14s** (0.24) / click **0.47s** (0.50) / jinja **0.31s** (0.44)
+per invocation, vs pytest 2.05/3.76/1.50s and testmon 0.42/8.75/1.50s.
+Zero fallbacks, zero verdict mismatches across all loop cycles.
+
+### TypeScript (run 8)
+
+Walks won everywhere measured (destr 8.68s -> 0.44s, pathe 14.66 -> 1.85,
+scule 6.2 -> 0.42, zustand 35.98 -> 15.67). Edit loops: es-toolkit 0.31s /
+ky 0.26s per invocation vs vitest 0.81-0.83s.
+
+### Verdict integrity (run 8, all 350 walk commits)
+
+Zero false passes: no commit anywhere had pytest failing while nitro
+reported green (the pytest-exit-5 rows on inflect/keyring are "nothing
+collected", a harness artifact, not verdicts). In the OTHER direction, 4
+repos fail under nitro on every commit while pytest passes
+(python-sortedcontainers, python-colorlog, alive-progress,
+reorder-python-imports; intermittently toolz/humanize/orjson) -- the safe
+direction, but those repos are effectively unsupported until diagnosed
+(tracked as task #199); colorlog/apipkg/schedule losses above are partly
+this failure-path overhead.
