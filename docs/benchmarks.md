@@ -90,3 +90,13 @@ executed/cached split in the CLI summary line -- verified by `git diff
 9446b5d..58c4cb3 --stat`: no selection, dispatch, worker, or timing-path
 code changed. Re-measuring 23 repos over a print-format change would have
 cost hours for zero informational value; disclosed here instead.
+
+## Run 7 provenance addendum 3
+
+User-report fix batch ee0de3b (binary e1bc5bb4de4a) landed mid-fleet:
+timeout ceiling 120s -> 900s + NITRO_TIMEOUT (no fleet repo approaches
+either bound; fleet arm timings unaffected), venv discovery (fleet venvs
+are activated explicitly via PATH; resolution order change is a no-op
+there), plus CLI/init/impact message changes. As with addendum 2: no
+selection or dispatch semantics changed; repos measured before/after this
+commit are comparable and the split is disclosed here.
