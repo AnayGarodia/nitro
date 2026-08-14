@@ -1,9 +1,9 @@
 # nitro
 
 Fast tests for AI coding agents. A warm Rust daemon keeps your test
-environment alive between invocations (Python/pytest and JS/TS via vitest),
-combined with test-impact analysis: only run what a change could actually
-affect, and when in doubt, run more.
+environment alive between invocations (Python/pytest, JS/TS via vitest or
+jest, and Go), combined with test-impact analysis: only run what a change
+could actually affect, and when in doubt, run more.
 
 ```
 nitro run
@@ -20,9 +20,9 @@ nitro exists for), seconds per invocation:
 
 | repo (tests) | nitro | pytest | pytest-testmon |
 |---|---|---|---|
-| click (1965) | **0.77** | 3.93 | 8.85 |
-| jinja (909) | **0.67** | 1.63 | 1.64 |
-| boltons (468) | **0.23** | 2.48 | 0.47 |
+| click (1965) | **0.47** | 3.76 | 8.75 |
+| jinja (909) | **0.31** | 1.50 | 1.50 |
+| boltons (468) | **0.14** | 2.05 | 0.42 |
 | no-op re-run (click) | **0.08** | 3.74 | 8.67 |
 
 With speculation on (the daemon pre-runs the likely selection while the
@@ -31,11 +31,11 @@ time is a sub-100ms cache lookup; measured speculation-arm means were
 0.09s (boltons), 0.17s (jinja), 0.88s (click).
 
 **Real-commit walks** (replaying actual git history commit by commit -- the
-workload most hostile to selection): across 50 Python repos and 329 valid
-commits, nitro is **1.87x** plain pytest on total wall clock (median 1.57x
-per commit, 42 repos won, 6 lost -- every loss a sub-3-second suite), and
-**2.42x** pytest-testmon (median 1.64x, 33 won, 10 lost). The losses are in
-the report, named, with causes.
+workload most hostile to selection): across 50 Python repos and 350
+commits, nitro is **2.02x** plain pytest on total wall clock (45 repos won,
+5 lost -- every loss but one a sub-5-second suite where fixed costs
+dominate), and **2.61x** pytest-testmon (35 won). The losses are in the
+report, named, with causes.
 
 **TypeScript**: 9/9 repos won. **4.42x** cold `vitest run`, **3.69x**
 `vitest run --changed`, and 0.27-0.29s per invocation in the edit loop

@@ -267,5 +267,6 @@ repos fail under nitro on every commit while pytest passes
 (python-sortedcontainers, python-colorlog, alive-progress,
 reorder-python-imports; intermittently toolz/humanize/orjson) -- the safe
 direction, but those repos are effectively unsupported until diagnosed
-(tracked as task #199); colorlog/apipkg/schedule losses above are partly
-this failure-path overhead.
+(tracked as task #199). Of the walk losses above, only python-colorlog is
+in this set; apipkg/schedule/inflect had zero mismatches and lose purely on
+sub-5s fixed costs.
