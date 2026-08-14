@@ -106,6 +106,28 @@ use nitrod::pool::{PoolConfig, WorkerPool};
 use nitrod::run::{self, RunPlan};
 use std::path::Path;
 
+/// The one-shot path's client boundary: a `--no-daemon` response goes
+/// straight to a client too, so it gets the same finalize step
+/// `nitrod::server::handle_run` applies (background-resolved announcement,
+/// reported-failing update, background-note delivery -- see
+/// `run::finalize_client_summary`). Without it, this path would label a
+/// standing failure NEW on every repeat run (the label keys off "shown to
+/// the client", which would never be recorded) -- and in a graph shared with
+/// a local daemon session, background resolutions would never be announced.
+/// The extra save persists the update; `persist::save` skips the write when
+/// nothing changed.
+fn finalize(
+    project_path: &Path,
+    graph: &mut nitro_core::graph::DependencyGraph,
+    mut response: ClientResponse,
+) -> ClientResponse {
+    if let ClientResponse::RunResult(summary) = &mut response {
+        run::finalize_client_summary(graph, summary);
+        let _ = nitrod::persist::save(project_path, graph);
+    }
+    response
+}
+
 /// `targets`/`extra_args`/`run_all` mirror the daemon's `RunOptions` exactly --
 /// see `nitrod::server`'s doc on that struct. The one-shot path honors them the
 /// same way: targets/extra args bypass selection and do NOT advance the
@@ -166,11 +188,9 @@ pub async fn run(
     } else {
         match run::plan(selection, &graph, scan.scanned_hashes()) {
             RunPlan::NothingToRun => {
-                return Ok(run::nothing_to_run(
-                    project_path,
-                    &mut graph,
-                    scan.scanned_hashes(),
-                ))
+                let response =
+                    run::nothing_to_run(project_path, &mut graph, scan.scanned_hashes());
+                return Ok(finalize(project_path, &mut graph, response));
             }
             // Nothing left to execute, so no pool is ever spawned -- the one-shot
             // path's version of "no worker round trip at all".
@@ -180,7 +200,7 @@ pub async fn run(
                 if let ClientResponse::RunResult(summary) = &mut response {
                     summary.changed_files = changed_for_explanation;
                 }
-                return Ok(response);
+                return Ok(finalize(project_path, &mut graph, response));
             }
             RunPlan::Fallback(reason) => (None, Some(reason), Vec::new()),
             RunPlan::Selective { to_run, cached_ids } => (Some(to_run), None, cached_ids),
@@ -309,5 +329,5 @@ pub async fn run(
             summary.changed_files = changed_for_explanation;
         }
     }
-    Ok(response)
+    Ok(finalize(project_path, &mut graph, response))
 }

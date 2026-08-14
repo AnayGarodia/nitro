@@ -93,3 +93,32 @@ its "impact preview" reported "0 file(s) changed" for real edits more often
 than it reported them correctly. Pin every nitro call to `--base-ref` and
 verify periodically with `--all` -- used any other way, it will
 occasionally tell you your broken code is fine.
+
+## Postscript (2026-08-14, same day)
+
+All three trust findings above are fixed on main (commits 374b685 and the
+follow-up wiring the same client boundary into `nitro run --no-daemon`), and
+each was re-probed live on the same click clone with the fixed binary,
+reproducing the eval's exact sequences:
+
+1. False green: the 61 pager-subset failures, cleared by a background idle
+   verification, now produce `RESOLVED: 61 previously-reported failure(s)
+   now pass, verified by a background run` (with a `nitro bisect-order`
+   hint) on the next bare run -- announced exactly once, never a silent
+   0/0/0.
+2. Consumable delta: after a real consumed edit, bare `nitro impact` now
+   prints what the background run already did ("the daemon already reacted
+   to your last edit in the background (src/click/_textwrap.py): 254
+   test(s), 0 failed") plus the delta-semantics explainer and the
+   `--base-ref HEAD` pointer; run/impact `--help` documents the semantics.
+3. testmon coexistence: `.testmondata-shm`/`-wal` no longer trip the
+   fallback (the scan exclusion is now a prefix match), and the
+   "(already failing before this change)" label now keys off what the
+   CLIENT was shown, not what the daemon learned in the background -- a
+   brand-new failure a speculative pre-run discovered first is labeled NEW
+   with full attribution ("appeared with your change to ...; reverting this
+   change provably fixes it"), verified with the WAL files present.
+
+The mechanism: the daemon's knowledge (`failing_tests`) and what the client
+has been shown (`reported_failing`, new, persisted) are now separate state,
+reconciled only at the client boundary.
