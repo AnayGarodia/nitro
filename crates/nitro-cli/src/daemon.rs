@@ -109,13 +109,35 @@ async fn ensure_daemon(project_path: &Path) -> Result<()> {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    let mut child = Command::new("nitrod")
+    // Resolution order: NITRO_NITROD (explicit override, also what tests use
+    // to substitute a fake daemon), then the sibling next to this CLI binary,
+    // then bare PATH. The sibling comes before PATH because the two binaries
+    // ship together (same cargo-install dir, same release tarball) while
+    // PATH alone breaks the moment something spawns `nitro` with a minimal
+    // environment -- found live via `nitro mcp`: MCP clients exec the server
+    // with their own stripped PATH, and every nitro_run answered "is nitrod
+    // installed?" while both binaries sat installed side by side.
+    let nitrod = std::env::var_os("NITRO_NITROD")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("nitrod")))
+                .filter(|candidate| candidate.exists())
+        })
+        .unwrap_or_else(|| PathBuf::from("nitrod"));
+    let mut child = Command::new(&nitrod)
         .current_dir(project_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_target)
         .spawn()
-        .context("failed to start nitrod -- is it installed and on PATH?")?;
+        .with_context(|| {
+            format!(
+                "failed to start nitrod (tried {}) -- is it installed next to nitro or on PATH?",
+                nitrod.display()
+            )
+        })?;
 
     for _ in 0..50 {
         if UnixStream::connect(&sock).await.is_ok() {

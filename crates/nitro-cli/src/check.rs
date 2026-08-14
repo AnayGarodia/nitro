@@ -61,7 +61,9 @@ pub struct CheckReport {
 /// states the real total.
 const DETAIL_CAP: usize = 40;
 
-pub fn run(project: &Path, json: bool) -> Result<i32> {
+/// Run every configured checker and gather the combined report -- the
+/// presentation-free core `nitro check` and the MCP server both call.
+pub fn collect(project: &Path) -> CheckReport {
     let mut checkers = Vec::new();
     if ruff_configured(project) {
         checkers.push(run_ruff(project));
@@ -69,11 +71,14 @@ pub fn run(project: &Path, json: bool) -> Result<i32> {
     if mypy_configured(project) {
         checkers.push(run_mypy(project));
     }
-
-    let report = CheckReport {
+    CheckReport {
         issues_total: checkers.iter().map(|c| c.issues).sum(),
         checkers,
-    };
+    }
+}
+
+pub fn run(project: &Path, json: bool) -> Result<i32> {
+    let report = collect(project);
 
     if json {
         println!("{}", serde_json::json!({ "check": report }));

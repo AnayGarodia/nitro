@@ -353,18 +353,16 @@ fn a_daemon_that_exits_immediately_for_any_reason_surfaces_its_real_stderr() {
         std::fs::set_permissions(&fake_nitrod, perms).unwrap();
     }
 
-    // The fake bin directory goes FIRST on PATH, ahead of the real nitrod --
-    // it must be the one `Command::new("nitrod")` actually resolves to.
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![fake_bin_dir.clone()];
-    paths.extend(std::env::split_paths(&existing));
-    let path = std::env::join_paths(paths).unwrap();
-
+    // NITRO_NITROD is the resolution order's first stop, ahead of the real
+    // nitrod sitting next to the test binary (sibling resolution would win
+    // over any PATH manipulation -- that priority is the point of the
+    // sibling rule, and this override exists exactly so a test can still
+    // substitute a fake daemon).
     let start = Instant::now();
     let output = Command::new(nitro_bin())
         .arg("run")
         .current_dir(&dir)
-        .env("PATH", path)
+        .env("NITRO_NITROD", &fake_nitrod)
         .output()
         .expect("nitro run should execute");
     let elapsed = start.elapsed();

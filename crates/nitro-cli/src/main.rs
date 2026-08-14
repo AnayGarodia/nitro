@@ -3,6 +3,7 @@ mod ci;
 mod daemon;
 mod impact;
 mod init;
+mod mcp;
 
 use clap::{Parser, Subcommand};
 use nitro_core::protocol::ClientResponse;
@@ -121,6 +122,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Serve nitro as an MCP server over stdio, so any MCP-speaking agent
+    /// harness (Codex, Cursor, OpenHands, SDK agents -- not just Claude
+    /// Code's hook) gets `nitro_run`/`nitro_impact`/`nitro_check`/
+    /// `nitro_status` as first-class tools. Project-scoped: answers for the
+    /// directory it is started in. Register e.g.:
+    /// `claude mcp add nitro -- nitro mcp`
+    Mcp {
+        /// Print per-harness registration snippets and exit.
+        #[arg(long)]
+        help_install: bool,
+    },
     /// Stop this project's background daemon (and with it, its warm worker
     /// pool). The daemon also exits on its own after 30 idle minutes
     /// (`NITRO_IDLE` overrides, `NITRO_IDLE=0` keeps it forever); this is the
@@ -214,6 +226,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Check { json } => {
             check::check_command(&PathBuf::from("."), json)?;
+        }
+        Commands::Mcp { help_install } => {
+            if help_install {
+                println!("{}", mcp::INSTALL_HINT);
+            } else {
+                mcp::serve(&PathBuf::from(".")).await?;
+            }
         }
         Commands::Stop => {
             stop_daemon(&PathBuf::from("."));
