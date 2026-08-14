@@ -1,0 +1,64 @@
+# Audited selective CI with nitro — copy into .github/workflows/ and adjust
+# the three ADJUST markers. The pattern:
+#
+#   PR pushes  -> selective run against the PR base (impact-selected subset;
+#                 anything uncertain falls back to the full suite on its own)
+#   main merges -> `nitro run --all`: a forced full run scored into the trust
+#                 ledger. Every merge either confirms the selective results
+#                 (verified_full_runs increments) or prints a SELECTION ALARM
+#                 naming the test selection would have missed. That audit
+#                 trail is what makes selective CI defensible.
+#
+# The dependency graph (.nitro/graph.json) rides the actions cache. The key
+# MUST be unique per run with a shared restore-keys prefix: actions/cache
+# never re-saves on an exact-key hit, so a static key would freeze the graph
+# at its first version forever.
+
+name: tests (nitro)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # --base-ref needs real history, not a shallow clone
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # ADJUST
+
+      - name: Install project + test deps
+        run: pip install -e ".[test]" # ADJUST to your project's extras
+
+      - name: Install nitro
+        # ADJUST: pin a released tarball once you publish one; building from
+        # a tag also works. Both binaries land on PATH.
+        run: |
+          cargo install --git https://github.com/YOUR_ORG/nitro nitro-cli nitrod --locked
+
+      - name: Restore dependency graph
+        uses: actions/cache@v4
+        with:
+          path: .nitro/graph.json
+          key: nitro-graph-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: nitro-graph-${{ runner.os }}-
+
+      - name: Selective run (PR)
+        if: github.event_name == 'pull_request'
+        # Cold cache = empty graph = every file unknown = full-suite fallback,
+        # exactly once, which seeds the graph the cache carries forward. No
+        # special first-run handling needed.
+        run: nitro run --no-daemon --base-ref "origin/${{ github.base_ref }}"
+
+      - name: Full verified run (merge to main)
+        if: github.event_name == 'push'
+        # The trust ledger's input. If this ever prints "SELECTION ALARM",
+        # treat it as a nitro bug report, not a flaky merge: it means a test
+        # failed here that PR-time selection would not have run.
+        run: nitro run --no-daemon --all
