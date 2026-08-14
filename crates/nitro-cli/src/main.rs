@@ -413,6 +413,13 @@ fn print_response(response: ClientResponse, verbose: bool, exitfirst: bool) {
                     );
                 }
             }
+            if summary.fallback_reason.is_some() && summary.failed > 0 {
+                println!(
+                    "  note: failures on a parallel full-suite run can be test-order \
+                     dependence in the suite itself -- verify with \
+                     NITRO_MAX_WORKERS=1 nitro run --all"
+                );
+            }
             if exitfirst && summary.failed > 0 {
                 // -x stops pytest at the first failure: any target past it was
                 // never attempted and has NO verdict above. Without this line

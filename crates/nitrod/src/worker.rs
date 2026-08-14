@@ -130,6 +130,56 @@ fn materialize_embedded_worker(project_path: &Path) -> Option<std::path::PathBuf
 /// Keeps one `python -m nitro_worker` subprocess alive across many `run_tests`
 /// calls -- this is the entire point of the daemon: pay interpreter startup and
 /// import cost once, not on every invocation.
+/// Which Python runs this project's tests. Bare `python3` off PATH was a
+/// real onboarding failure: in a uv-workspace layout (venv at the repo root,
+/// package under `packages/*`) the ambient interpreter can't import the
+/// project, and the resulting exit-4 was reported with causes that were all
+/// wrong. Resolution order, most explicit first:
+///
+/// 1. `NITRO_PYTHON` -- the escape hatch, used verbatim.
+/// 2. `$VIRTUAL_ENV/bin/python` -- an activated venv is the user saying
+///    "this one".
+/// 3. `<project>/.venv/bin/python`, then `<git toplevel>/.venv/bin/python`
+///    -- where `uv`/`python -m venv` conventionally put it; the second is
+///    what makes monorepo subdirectories work.
+/// 4. `python3` from PATH -- the previous behavior, now the last resort.
+fn python_interpreter(project_path: &Path) -> std::path::PathBuf {
+    if let Ok(explicit) = std::env::var("NITRO_PYTHON") {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            return std::path::PathBuf::from(explicit);
+        }
+    }
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let candidate = Path::new(&venv).join("bin").join("python");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    let mut roots = vec![project_path.to_path_buf()];
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(project_path)
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(top) = String::from_utf8(out.stdout) {
+                let top = std::path::PathBuf::from(top.trim());
+                if !roots.contains(&top) {
+                    roots.push(top);
+                }
+            }
+        }
+    }
+    for root in roots {
+        let candidate = root.join(".venv").join("bin").join("python");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("python3")
+}
+
 pub struct WarmWorker {
     // Held, not read (outside `pid`, which only tests call): dropping the `Child`
     // is what tears the subprocess down, and with `kill_on_drop(true)` set in
@@ -145,7 +195,7 @@ impl WarmWorker {
         let kind = detect_worker_kind(project_path);
         let mut command = match kind {
             WorkerKind::Python => {
-                let mut c = Command::new("python3");
+                let mut c = Command::new(python_interpreter(project_path));
                 c.args(["-m", "nitro_worker"]);
                 c
             }

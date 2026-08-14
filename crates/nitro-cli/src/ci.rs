@@ -204,11 +204,12 @@ pub async fn run(
         .context(run::WORKER_START_ERROR)?;
 
     // Same ceiling the daemon applies to its own worker calls (see
-    // `nitrod::server::WORKER_RUN_TIMEOUT`'s doc for why a wedged
+    // `nitrod::server::worker_run_timeout`'s doc for why a wedged
     // `nitro_worker` needs one at all). As in the daemon, it bounds the whole
     // batch whether that batch ran on one worker or several.
+    let worker_timeout = nitrod::server::worker_run_timeout();
     let timeout_result = tokio::time::timeout(
-        nitrod::server::WORKER_RUN_TIMEOUT,
+        worker_timeout,
         pool.run_tests_with_args(test_ids, &dispatch_args, &PoolConfig::from_env()),
     )
     .await;
@@ -255,7 +256,7 @@ pub async fn run(
             return Ok(ClientResponse::Error {
                 message: format!(
                     "worker run timed out after {}s -- the nitro_worker process may be wedged",
-                    nitrod::server::WORKER_RUN_TIMEOUT.as_secs()
+                    worker_timeout.as_secs()
                 ),
             });
         }

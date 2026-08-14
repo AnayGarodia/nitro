@@ -141,6 +141,16 @@ pub fn print_human(report: &ImpactReport) {
         report.selected,
         report.total_known_tests
     );
+    // "0 changed, 61 impacted" read as a contradiction to a real user. With
+    // no changed files, everything selected is the standing-failure set --
+    // failures re-run every invocation until they pass, by contract. Say so.
+    if report.changed_files.is_empty() && report.selected > 0 {
+        println!(
+            "  (all {} are previously-failing tests -- a failure stays selected on \
+             every run until it passes)",
+            report.selected
+        );
+    }
     // The test-gap signal prints in every state, including fallback: "this
     // change is invisible to the suite" matters MORE when the response is
     // running everything in the hope something sees it.

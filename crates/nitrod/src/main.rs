@@ -3,6 +3,12 @@ use nitrod::server;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The one flag people try on a bare daemon binary. Without this,
+    // `nitrod --version` silently STARTED a daemon in the cwd (user report).
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("nitrod {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let socket_path = std::env::current_dir()?.join(".nitro").join("nitrod.sock");
 
     // Checked here too, not only in `nitro-cli`'s preflight before it spawns

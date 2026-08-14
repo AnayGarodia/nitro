@@ -1584,8 +1584,10 @@ def _run_tests(test_ids, extra_args=None):
     if int(exit_code) in (2, 3, 4):
         error = (
             f"pytest exited with code {int(exit_code)} without completing a normal "
-            "run -- collection likely failed (e.g. a SyntaxError in a file under "
-            "test, or a requested test ID that no longer exists)"
+            "run -- collection likely failed (a SyntaxError in a file under test, "
+            "a requested test ID that no longer exists, or imports failing because "
+            f"this worker's interpreter is the wrong environment: {sys.executable}; "
+            "set NITRO_PYTHON to override)"
         )
     return {
         "results": plugin.results,

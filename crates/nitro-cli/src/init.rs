@@ -22,8 +22,18 @@ pub fn run(project_path: &Path) -> Result<()> {
     // Sanity, not gatekeeping: nitro needs a git repo (change detection asks
     // git) and pytest (the worker drives it). Say so now, in plain words,
     // rather than letting the first `nitro run` fail with something colder.
-    if !project_path.join(".git").exists() {
-        println!("note: this directory is not a git repository -- nitro's change detection needs one (git init)");
+    let in_git_worktree = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(project_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !in_git_worktree {
+        // `rev-parse`, not a `.git` existence check: a monorepo subdirectory
+        // has no `.git` of its own and is still a perfectly good place to
+        // run nitro (user report: init said "not a git repository" from
+        // anywhere below the repo root).
+        println!("note: this directory is not inside a git repository -- nitro's change detection needs one (git init)");
     }
     let worker_kind = nitrod::worker::detect_worker_kind(project_path);
     match worker_kind {

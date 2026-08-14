@@ -32,7 +32,25 @@ pub type SharedProjectState = ProjectState;
 ///
 /// `pub` so `nitro-cli`'s one-shot CI path (`nitro run --no-daemon`) applies
 /// the same ceiling to its own worker call instead of picking its own number.
-pub const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The run-call ceiling, resolved per invocation: `NITRO_TIMEOUT` (seconds)
+/// overrides, otherwise 15 minutes. The old hardcoded 120s was a REAL user
+/// blocker, and backwards: this timeout exists to detect a wedged worker,
+/// but any suite slower than the constant could never even establish its
+/// baseline -- and slow suites are exactly where impact analysis matters
+/// most (a 279s suite timed out twice and could not onboard at all, with
+/// pool width unable to help because the ceiling bounds the whole batch).
+/// A wedge now costs at most 15 idle minutes before eviction, which is
+/// cheap next to locking those suites out entirely.
+pub fn worker_run_timeout() -> Duration {
+    std::env::var("NITRO_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_WORKER_RUN_TIMEOUT)
+}
 
 /// How long the daemon may sit with no client activity and no in-flight work
 /// before it exits on its own. The dogfood finding this answers: an
@@ -230,7 +248,7 @@ impl RunOptions {
     }
 }
 
-/// Production entry point -- always uses the real `WORKER_RUN_TIMEOUT`.
+/// Production entry point -- always uses the real `worker_run_timeout()`.
 /// Delegates to `handle_run_with_options`, which takes the timeout as a
 /// parameter so tests can override it with something far shorter than 120s
 /// to exercise the timeout-eviction path without actually waiting 120s.
@@ -254,7 +272,7 @@ async fn handle_run(
             if let Some(hashes) = scan.scanned_hashes() {
                 let fp = crate::watch::fingerprint(hashes);
                 if let Some(mut response) =
-                    speculation.claim(&project, &fp, WORKER_RUN_TIMEOUT).await
+                    speculation.claim(&project, &fp, worker_run_timeout()).await
                 {
                     // Label it -- see `RunSummary::speculative`. The one
                     // place a claimed response leaves the daemon.
@@ -271,7 +289,7 @@ async fn handle_run(
         base_ref,
         options,
         state,
-        WORKER_RUN_TIMEOUT,
+        worker_run_timeout(),
         PoolConfig::from_env(),
     )
     .await
@@ -285,7 +303,7 @@ pub(crate) async fn handle_run_for_speculation(
     project_path: &str,
     state: SharedProjectState,
 ) -> ClientResponse {
-    handle_run_with_timeout(project_path, None, state, WORKER_RUN_TIMEOUT).await
+    handle_run_with_timeout(project_path, None, state, worker_run_timeout()).await
 }
 
 /// At most this many failures are retried; past it, the edit is just broken
@@ -365,7 +383,7 @@ pub async fn run_once_for_interop_testing(
     base_ref: Option<&str>,
 ) -> ClientResponse {
     let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
-    handle_run_with_timeout(project_path, base_ref, state, WORKER_RUN_TIMEOUT).await
+    handle_run_with_timeout(project_path, base_ref, state, worker_run_timeout()).await
 }
 
 /// Kept at its original signature so every existing caller and test is unchanged;
@@ -4652,24 +4670,33 @@ mod targeted_and_all_run_tests {
             "-x must not have bypassed selection into a full-suite run: {stopped:?}"
         );
 
-        // The early stop means test_zzz never ran on this content: the next
-        // plain run must still see lib.py as changed and execute it.
+        // pytest may run the two selected tests in either order, and -x stops
+        // at the first failure -- so either omega already ran (and passed)
+        // before alpha's failure stopped the run, or it never ran and the
+        // held-back baseline must make the next plain run execute it. What
+        // must NEVER happen is the third combination: omega unexecuted in
+        // both runs (dumped graph evidence from the flaky version of this
+        // test confirmed both orders occur in practice).
+        let omega_ran_under_x = stopped.passed >= 1;
         let plain = summary(
             run_with(&dir, &state, RunOptions::default()).await,
             "plain after -x",
         );
-        let zzz_ran = plain.selected
-            > plain
-                .failures
-                .iter()
-                .filter(|f| f.previously_failing)
-                .count()
-                + plain.cached;
-        assert!(
-            zzz_ran,
-            "the baseline must not have advanced past the early stop: {plain:?}"
-        );
         assert_eq!(plain.failed, 1, "only alpha is genuinely broken: {plain:?}");
+        if !omega_ran_under_x {
+            let executed_beyond_standing = plain.selected
+                > plain
+                    .failures
+                    .iter()
+                    .filter(|f| f.previously_failing)
+                    .count()
+                    + plain.cached;
+            assert!(
+                executed_beyond_standing,
+                "omega got no verdict under -x, so the baseline must not have \
+                 advanced past the early stop -- the plain run has to execute it: {plain:?}"
+            );
+        }
 
         // Fix alpha; a clean `-x` run did not stop early, so it MAY advance
         // the baseline: the plain run after it selects nothing new.
