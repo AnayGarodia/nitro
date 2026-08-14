@@ -71,6 +71,9 @@ pub fn collect(project: &Path) -> CheckReport {
     if mypy_configured(project) {
         checkers.push(run_mypy(project));
     }
+    if tsc_configured(project) {
+        checkers.push(run_tsc(project));
+    }
     CheckReport {
         issues_total: checkers.iter().map(|c| c.issues).sum(),
         checkers,
@@ -205,6 +208,70 @@ fn run_ruff(project: &Path) -> CheckerReport {
                     .collect(),
             ),
         },
+    }
+}
+
+fn tsc_configured(project: &Path) -> bool {
+    project.join("tsconfig.json").exists()
+}
+
+/// TypeScript's own warm path: `--incremental` keeps a build-info file (under
+/// `.nitro/`, never the target tree) so a recheck after an edit re-types only
+/// what the edit reaches -- tsc's dmypy equivalent, no daemon needed.
+/// `--noEmit` because this is a checker, not a build. The project's own
+/// `node_modules/.bin/tsc` is preferred over any global for the same reason
+/// as the Python tools: its findings are the ones the project's CI sees.
+fn run_tsc(project: &Path) -> CheckerReport {
+    let started = Instant::now();
+    let local = project.join("node_modules/.bin/tsc");
+    let tsc = if local.exists() {
+        local
+    } else {
+        PathBuf::from("tsc")
+    };
+    let _ = std::fs::create_dir_all(project.join(".nitro"));
+    let output = match Command::new(&tsc)
+        .args([
+            "--noEmit",
+            "--incremental",
+            "--tsBuildInfoFile",
+            ".nitro/tsbuildinfo",
+            "--pretty",
+            "false",
+        ])
+        .current_dir(project)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return tool_missing_report("tsc", started),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // --pretty false gives one machine-shaped line per finding:
+    // "path(line,col): error TSxxxx: message".
+    let error_lines: Vec<String> = stdout
+        .lines()
+        .filter(|l| l.contains(": error TS"))
+        .map(str::to_string)
+        .collect();
+    let (status, issues) = match (output.status.code(), error_lines.is_empty()) {
+        (Some(0), _) => ("ok", 0),
+        (_, false) => ("issues", error_lines.len()),
+        // Nonzero with no parseable error lines: a config problem, not type
+        // findings -- hand over whatever tsc said.
+        _ => ("error", 0),
+    };
+    let detail = if status == "error" {
+        capped(stdout.lines().map(str::to_string).collect())
+    } else {
+        capped(error_lines)
+    };
+    CheckerReport {
+        name: "tsc".into(),
+        status: status.into(),
+        issues,
+        millis: started.elapsed().as_millis(),
+        via: "tsc --incremental (build info under .nitro/)".into(),
+        detail,
     }
 }
 
