@@ -26,7 +26,7 @@ JSON
   fi
   if echo "$COMMAND" | grep -qE '(^|[; &])(npx vitest|vitest|pnpm vitest|yarn vitest)([ ]|$)' && ! echo "$COMMAND" | grep -qE 'vitest[^;&]*(watch|--ui|bench)'; then
     cat <<'JSON'
-{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Use nitro instead of vitest directly -- it keeps a warm vitest instance and only runs test files impacted by your changes, which is much faster. File targeting carries over: `vitest run src/foo.test.ts` becomes `nitro run src/foo.test.ts`. Plain `nitro run` selects impacted test files from your diff automatically, and `nitro run --all` does the full-suite confirmation run."}}
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Use nitro instead of vitest directly -- it keeps a warm vitest instance and only runs test files impacted by your changes, which is much faster. File targeting carries over: `vitest run src/foo.test.ts` becomes `nitro run src/foo.test.ts`. Plain `nitro run` selects impacted test files from your diff automatically (use `nitro impact` to preview that selection without running), and `nitro run --all` does the full-suite confirmation run."}}
 JSON
     exit 0
   fi
