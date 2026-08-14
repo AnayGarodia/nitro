@@ -30,6 +30,15 @@ JSON
 JSON
     exit 0
   fi
+  # Same shape for jest; watch/--watchAll pass through (interactive modes
+  # nitro deliberately does not own), as does `jest --coverage` (the caller
+  # asked for istanbul output nitro does not produce).
+  if echo "$COMMAND" | grep -qE '(^|[; &])(npx jest|jest|pnpm jest|yarn jest)([ ]|$)' && ! echo "$COMMAND" | grep -qE 'jest[^;&]*(--watch|--coverage)'; then
+    cat <<'JSON'
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Use nitro instead of jest directly -- it keeps a warm worker and only runs test files impacted by your changes, which is much faster. File targeting carries over: `jest src/foo.test.js` becomes `nitro run src/foo.test.js`. Plain `nitro run` selects impacted test files from your diff automatically (use `nitro impact` to preview that selection without running), and `nitro run --all` does the full-suite confirmation run."}}
+JSON
+    exit 0
+  fi
 fi
 
 # Not a test-runner command, or nitro isn't installed -- let it through unchanged.

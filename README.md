@@ -131,8 +131,11 @@ result caching, speculation, `-k`/`-x` passthrough.
 
 JS/TS via vitest is newer but fully measured (see above): same daemon, same
 protocol, same agent surface, with test-file-level selection driven by
-vitest's own module graph. A project is detected as a vitest project when
-it has a vitest config or dependency and no Python markers; `NITRO_LANG`
+vitest's own module graph. jest is supported the same way (selection driven
+by jest's own resolver -- the machinery behind `--findRelatedTests` -- and
+verified against a warm-worker edit/revert probe), but has no published
+benchmark numbers yet. Runtime detection: Python markers win, then vitest
+config/dependency, then a jest config or package.json mention; `NITRO_LANG`
 overrides for mixed repos.
 
 Slow suites work: the per-run timeout defaults to 15 minutes and

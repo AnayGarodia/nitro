@@ -44,10 +44,14 @@ const EMBEDDED_WORKER_FILES: &[(&str, &str)] = &[
         include_str!("../../../python/nitro_worker/_module_cache.py"),
     ),
     (
-        // The vitest worker rides in the same directory (see the constant's
-        // doc below): one materialization, either runtime.
+        // The JS workers ride in the same directory (see the constant docs
+        // below): one materialization, any runtime.
         EMBEDDED_JS_WORKER_PATH,
         include_str!("../../../js/nitro_worker.mjs"),
+    ),
+    (
+        EMBEDDED_JEST_WORKER_PATH,
+        include_str!("../../../js/nitro_worker_jest.mjs"),
     ),
 ];
 
@@ -56,6 +60,9 @@ const EMBEDDED_WORKER_FILES: &[(&str, &str)] = &[
 /// the TARGET project's own node_modules (Node resolution walks up from
 /// `.nitro/`, so materializing it inside the project is what makes that work).
 const EMBEDDED_JS_WORKER_PATH: &str = "nitro_worker.mjs";
+/// The jest counterpart -- same protocol, same in-project materialization,
+/// jest resolved from the target's own node_modules via createRequire.
+const EMBEDDED_JEST_WORKER_PATH: &str = "nitro_worker_jest.mjs";
 
 /// Which runtime runs this project's tests. Decided per spawn from on-disk
 /// markers -- no config file, consistent with the rest of nitro.
@@ -63,15 +70,19 @@ const EMBEDDED_JS_WORKER_PATH: &str = "nitro_worker.mjs";
 pub enum WorkerKind {
     Python,
     Vitest,
+    Jest,
 }
 
 /// Python markers win outright: nitro's Python support is the mature path,
 /// and a repo with both ecosystems (a Python service with a JS frontend)
 /// keeps today's behavior rather than silently switching runtimes. `NITRO_LANG`
-/// (`python` | `js`) overrides for exactly that mixed-repo case.
+/// (`python` | `js`) overrides for exactly that mixed-repo case; `js` then
+/// still picks between vitest and jest from the project's own markers
+/// (vitest first -- it is the mature JS path here, and a repo carrying both
+/// keeps the existing behavior).
 pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
     match std::env::var("NITRO_LANG").as_deref().map(str::trim) {
-        Ok("js") => return WorkerKind::Vitest,
+        Ok("js") => return detect_js_kind(project_path).unwrap_or(WorkerKind::Vitest),
         Ok("python") => return WorkerKind::Python,
         _ => {}
     }
@@ -86,6 +97,11 @@ pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
     if python_markers.iter().any(|m| project_path.join(m).exists()) {
         return WorkerKind::Python;
     }
+    detect_js_kind(project_path).unwrap_or(WorkerKind::Python)
+}
+
+/// vitest vs jest from on-disk markers; `None` when neither is present.
+fn detect_js_kind(project_path: &Path) -> Option<WorkerKind> {
     let vitest_configs = [
         "vitest.config.ts",
         "vitest.config.js",
@@ -95,16 +111,31 @@ pub fn detect_worker_kind(project_path: &Path) -> WorkerKind {
         "vitest.config.cjs",
     ];
     if vitest_configs.iter().any(|m| project_path.join(m).exists()) {
-        return WorkerKind::Vitest;
+        return Some(WorkerKind::Vitest);
     }
-    // No dedicated vitest config: vitest is commonly configured inside
-    // vite.config.* or run bare, so the dependency declaration is the marker.
+    let jest_configs = [
+        "jest.config.js",
+        "jest.config.ts",
+        "jest.config.mjs",
+        "jest.config.cjs",
+        "jest.config.json",
+    ];
+    let jest_config_file = jest_configs.iter().any(|m| project_path.join(m).exists());
+    // No dedicated config file: both runners are commonly declared only in
+    // package.json (vitest inside vite.config.* or bare; jest under a
+    // "jest" key or as a dependency). vitest's marker is checked first --
+    // see `detect_worker_kind`'s doc for why it wins a tie.
     if let Ok(package_json) = std::fs::read_to_string(project_path.join("package.json")) {
         if package_json.contains("\"vitest\"") {
-            return WorkerKind::Vitest;
+            return Some(WorkerKind::Vitest);
         }
+        if jest_config_file || package_json.contains("\"jest\"") {
+            return Some(WorkerKind::Jest);
+        }
+    } else if jest_config_file {
+        return Some(WorkerKind::Jest);
     }
-    WorkerKind::Python
+    None
 }
 
 /// Writes the embedded worker package under `.nitro/embedded-worker/` and
@@ -199,16 +230,20 @@ impl WarmWorker {
                 c.args(["-m", "nitro_worker"]);
                 c
             }
-            WorkerKind::Vitest => {
+            WorkerKind::Vitest | WorkerKind::Jest => {
                 // Same materialize-then-run shape as the Python worker, but a
                 // single file, and it MUST live inside the project: Node
-                // resolves `import("vitest/node")` by walking up from the
-                // importing file, so `.nitro/embedded-worker/` finding the
-                // project's own node_modules is the entire dependency story.
+                // resolves the runner import by walking up from the importing
+                // file, so `.nitro/embedded-worker/` finding the project's
+                // own node_modules is the entire dependency story.
                 let root = materialize_embedded_worker(project_path)
-                    .context("could not materialize the embedded vitest worker under .nitro/")?;
+                    .context("could not materialize the embedded JS worker under .nitro/")?;
+                let worker_file = match kind {
+                    WorkerKind::Jest => EMBEDDED_JEST_WORKER_PATH,
+                    _ => EMBEDDED_JS_WORKER_PATH,
+                };
                 let mut c = Command::new("node");
-                c.arg(root.join(EMBEDDED_JS_WORKER_PATH));
+                c.arg(root.join(worker_file));
                 c
             }
         };
@@ -277,6 +312,7 @@ impl WarmWorker {
         let mut child = command.spawn().context(match kind {
             WorkerKind::Python => "failed to spawn nitro_worker (python3 not found on PATH?)",
             WorkerKind::Vitest => "failed to spawn the vitest worker (node not found on PATH?)",
+            WorkerKind::Jest => "failed to spawn the jest worker (node not found on PATH?)",
         })?;
 
         let stdin = child.stdin.take().context("worker stdin was not piped")?;
@@ -450,6 +486,59 @@ mod tests {
             "from foo import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
         )
         .unwrap();
+    }
+
+    /// Runtime detection across the three workers, pinned: python markers
+    /// beat everything; vitest beats jest on a tie (the mature JS path keeps
+    /// its projects); jest is picked from a config file or a package.json
+    /// mention; no markers at all stays python (today's default).
+    #[test]
+    fn worker_kind_detection_orders_python_then_vitest_then_jest() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let fresh = || {
+            let dir = std::env::temp_dir().join(format!(
+                "nitrod-detect-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+
+        let dir = fresh();
+        fs::write(dir.join("package.json"), r#"{"jest": {}}"#).unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Jest);
+
+        let dir = fresh();
+        fs::write(dir.join("jest.config.js"), "module.exports = {};").unwrap();
+        fs::write(dir.join("package.json"), r#"{"name": "x"}"#).unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Jest);
+
+        // jest config file, no package.json at all (workspace subdir).
+        let dir = fresh();
+        fs::write(dir.join("jest.config.js"), "module.exports = {};").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Jest);
+
+        // Tie: a repo mentioning both runners keeps vitest.
+        let dir = fresh();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"devDependencies": {"vitest": "^4", "jest": "^30"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Vitest);
+
+        // Python markers beat any JS marker.
+        let dir = fresh();
+        fs::write(dir.join("package.json"), r#"{"jest": {}}"#).unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
+
+        // Nothing at all: python, today's default.
+        let dir = fresh();
+        assert_eq!(detect_worker_kind(&dir), WorkerKind::Python);
     }
 
     #[tokio::test]

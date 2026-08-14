@@ -54,6 +54,12 @@ pub fn run(project_path: &Path) -> Result<()> {
                 println!("note: node_modules is missing -- run your package manager's install before running tests");
             }
         }
+        nitrod::worker::WorkerKind::Jest => {
+            println!("detected a jest project (JS/TS)");
+            if !project_path.join("node_modules").exists() {
+                println!("note: node_modules is missing -- run your package manager's install before running tests");
+            }
+        }
     }
 
     let hook_path = project_path.join(HOOK_RELATIVE_PATH);
@@ -125,7 +131,11 @@ fn ensure_claude_md(project_path: &Path, kind: nitrod::worker::WorkerKind) -> Re
     }
     let subset_line = match kind {
         nitrod::worker::WorkerKind::Python => CLAUDE_MD_SUBSET_PYTHON,
-        nitrod::worker::WorkerKind::Vitest => CLAUDE_MD_SUBSET_VITEST,
+        // jest and vitest share the block: both take file targets, neither
+        // takes pytest's -k/-x.
+        nitrod::worker::WorkerKind::Vitest | nitrod::worker::WorkerKind::Jest => {
+            CLAUDE_MD_SUBSET_VITEST
+        }
     };
     let mut content = existing;
     if !content.is_empty() && !content.ends_with("\n\n") {
