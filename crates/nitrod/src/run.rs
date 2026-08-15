@@ -718,8 +718,23 @@ fn attribute_failures(
         // dependencies is provably fixed by reverting this run's changes.
         // Independent of the suspect heuristics below -- this is evidence,
         // not inference -- and false only ever means "no proof available".
-        result.reverting_would_fix =
-            graph.has_cached_pass(&result.id, &pre_edit_index, graph.file_hashes());
+        //
+        // The cached pass is the same evidence either way; what it MEANS
+        // depends on whether a change happened at all. When this run scanned
+        // the tree and found nothing changed, "reverting this change fixes
+        // it" names a change that does not exist -- the test is failing on
+        // content it has already passed on, which is the signature of
+        // test-order dependence, not of an edit. A blind evaluation was told
+        // exactly that on click's pager subset (zero changes, 61 failures,
+        // "reverting this change provably fixes it"), and a false causal
+        // claim costs more trust than a missing one. A run with no scan
+        // (`--base-ref`) knows its changed files through git instead, so
+        // absence of a scan is not evidence of an unchanged tree and the
+        // ordinary claim still stands there.
+        let cached_pass = graph.has_cached_pass(&result.id, &pre_edit_index, graph.file_hashes());
+        let nothing_changed = scan.is_some() && changed_files.is_empty();
+        result.reverting_would_fix = cached_pass && !nothing_changed;
+        result.passed_on_this_content = cached_pass && nothing_changed;
         let Some(scan) = scan else {
             continue;
         };
@@ -1330,6 +1345,7 @@ mod score_full_run_tests {
             known_failing_before: already_failing,
             suspect_changes: vec![],
             reverting_would_fix: false,
+            passed_on_this_content: false,
             same_failure_as: None,
             executed: true,
         }
@@ -1440,6 +1456,64 @@ mod score_full_run_tests {
             response.results[2].previously_failing && !response.results[2].reverting_would_fix,
             "a standing failure predates the edit -- never claim reverting fixes it: {:?}",
             response.results[2]
+        );
+    }
+
+    /// A cached pass proves the test ran green on this dependency content --
+    /// but "reverting this change fixes it" is only true if there IS a
+    /// change. On a scanned tree with an empty diff (the click pager subset
+    /// a blind evaluation ran: zero edits, 61 failures) the same evidence
+    /// means order dependence, and claiming a revert would help names a
+    /// change that does not exist.
+    #[test]
+    fn a_run_that_scanned_no_changes_claims_order_dependence_not_a_revert() {
+        let mut graph = DependencyGraph::new();
+        let deps = vec!["src/a.py".to_string()];
+        graph.record_coverage("t.py::flaky_by_order", &deps);
+        let hashes: HashMap<String, String> =
+            [("src/a.py".to_string(), "hash-same".to_string())].into();
+        graph.record_file_hashes(hashes.clone());
+        let index = graph.dependency_index();
+        graph.record_pass("t.py::flaky_by_order", &index, &hashes);
+
+        // A real scan of a tree whose content matches the recorded baseline:
+        // nothing changed.
+        let unchanged = WorkingTreeScan {
+            hashes,
+            blocks: HashMap::new(),
+        };
+        let mut response = WorkerResponse {
+            results: vec![failure("t.py::flaky_by_order", false)],
+            ..Default::default()
+        };
+        attribute_failures(&graph, &mut response, Some(&unchanged));
+        assert!(
+            !response.results[0].reverting_would_fix,
+            "there is no change to revert: {:?}",
+            response.results[0]
+        );
+        assert!(
+            response.results[0].passed_on_this_content,
+            "the cached pass still means something -- order dependence: {:?}",
+            response.results[0]
+        );
+
+        // The same test on a tree that DID change keeps the revert claim.
+        let changed_hashes: HashMap<String, String> =
+            [("src/a.py".to_string(), "hash-edited".to_string())].into();
+        let edited = WorkingTreeScan {
+            hashes: changed_hashes,
+            blocks: HashMap::new(),
+        };
+        let mut response = WorkerResponse {
+            results: vec![failure("t.py::flaky_by_order", false)],
+            ..Default::default()
+        };
+        attribute_failures(&graph, &mut response, Some(&edited));
+        assert!(
+            response.results[0].reverting_would_fix && !response.results[0].passed_on_this_content,
+            "a real edit gets the real claim: {:?}",
+            response.results[0]
         );
     }
 
@@ -1558,6 +1632,7 @@ mod client_boundary_tests {
             known_failing_before: false,
             suspect_changes: vec![],
             reverting_would_fix: false,
+            passed_on_this_content: false,
             same_failure_as: None,
             executed: true,
         }

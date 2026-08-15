@@ -65,6 +65,15 @@ pub struct TestResult {
     /// run has no pre-edit passes to point at.
     #[serde(default)]
     pub reverting_would_fix: bool,
+    /// The same cached-pass evidence as `reverting_would_fix`, on a run that
+    /// scanned the tree and found NOTHING changed: this test is failing on
+    /// content it has already been observed to pass on. No edit to revert,
+    /// so no revert claim -- what this points at is test-order dependence
+    /// (the test passes in one arrangement and fails in another), which
+    /// `nitro bisect-order <id>` can name. Mutually exclusive with
+    /// `reverting_would_fix` by construction.
+    #[serde(default)]
+    pub passed_on_this_content: bool,
     /// Set by the DAEMON when this failure's detail was byte-duplicate of
     /// another failure in the same run (identical normalized traceback
     /// tail): names the representative test whose `failure_detail` carries

@@ -660,6 +660,14 @@ fn render_response(response: ClientResponse, verbose: bool, exitfirst: bool) -> 
                              passed on exactly the pre-edit content of all its dependencies"
                         );
                     }
+                    if failure.passed_on_this_content {
+                        println!(
+                            "       nothing changed, and this test has already passed on \
+                             exactly this content -- likely test-order dependence; \
+                             `nitro bisect-order {}` names what it depends on",
+                            failure.id
+                        );
+                    }
                     if verbose {
                         if let Some(detail) = &failure.failure_detail {
                             println!("{detail}");

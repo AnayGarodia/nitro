@@ -1377,6 +1377,7 @@ mod tests {
             known_failing_before: false,
             suspect_changes: vec![],
             reverting_would_fix: false,
+            passed_on_this_content: false,
             same_failure_as: None,
             // These are merge/partition tests: `executed` plays no part in either,
             // but a result that really ran is the honest default for a fixture
