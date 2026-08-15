@@ -2925,3 +2925,86 @@ def test_extra_args_on_a_full_suite_run(tmp_path: Path):
     assert response["error"] is None, response
     ids = [r["id"] for r in response["results"]]
     assert ids == ["test_one.py::test_match_me"], ids
+
+
+def test_a_test_that_walks_its_own_call_stack_still_runs(tmp_path: Path):
+    """A test is entitled to introspect its own frames.
+
+    `inspect.stack()` reaches `inspect.getmodule`, which reads
+    `sys.modules["__main__"]` with no guard. The worker materializes itself
+    INSIDE the project it tests (`.nitro/embedded-worker/`), so the
+    "evict every module living under the project directory" pass used to
+    delete nitro's own `__main__` -- and every stack-walking test in the
+    target repo died on `KeyError: '__main__'` instead of running. colorlog
+    reported 13 such failures on a suite plain pytest passes clean; its
+    conftest names each logger after `inspect.stack()[1][3]`.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_stack.py").write_text(
+        textwrap.dedent(
+            """
+            import inspect
+
+            def test_names_itself_from_the_stack():
+                # Exactly colorlog's conftest shape.
+                caller = inspect.stack()[0][3]
+                assert caller == "test_names_itself_from_the_stack"
+
+            def test_getmodule_on_every_frame():
+                for frame in inspect.stack():
+                    inspect.getmodule(frame[0])
+            """
+        )
+    )
+
+    response = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+
+    assert response["error"] is None, response
+    failed = [r for r in response["results"] if not r["passed"]]
+    assert not failed, f"stack introspection must survive the module purge: {failed}"
+    assert len(response["results"]) == 2, response["results"]
+
+
+def test_nitro_does_not_leave_itself_on_the_pythonpath_tests_observe(tmp_path: Path):
+    """Nitro's own PYTHONPATH entry is startup scaffolding, not part of the
+    environment under test.
+
+    `sys.path` is built from it before any test runs, so removing it changes
+    nothing about what the worker can import -- but a test (or a subprocess it
+    spawns) sees a clean environment. reorder-python-imports prints
+    "$PYTHONPATH set, import order may be unexpected" to stderr whenever the
+    variable is set and asserts on its own exact stderr, so nitro's presence
+    alone turned a passing test red. A PYTHONPATH the user set is theirs and
+    survives verbatim.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_env.py").write_text(
+        textwrap.dedent(
+            """
+            import os
+
+            def test_worker_dir_is_not_on_pythonpath():
+                entries = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                assert not any(e.endswith("/python") and "nitro" in e for e in entries), entries
+
+            def test_a_user_set_entry_survives():
+                assert "/tmp/user-put-this-here" in os.environ.get("PYTHONPATH", "")
+
+            def test_imports_still_work_without_the_variable():
+                import nitro_worker  # the worker's own sys.path is already built
+                assert nitro_worker is not None
+            """
+        )
+    )
+
+    response = _run_worker(
+        project,
+        {"cmd": "run_tests", "test_ids": None},
+        PYTHONPATH="/tmp/user-put-this-here",
+    )
+
+    assert response["error"] is None, response
+    failed = [(r["id"], r["failure_detail"]) for r in response["results"] if not r["passed"]]
+    assert not failed, failed

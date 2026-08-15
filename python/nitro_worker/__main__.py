@@ -1308,9 +1308,30 @@ def _purge_project_modules():
     """
     cwd = os.getcwd()
     prefix = cwd + os.sep
+    # This worker materializes itself INSIDE the project it is testing
+    # (`<project>/.nitro/embedded-worker/`), so every module of nitro's own
+    # answers the "lives under the project directory" test above. Purging
+    # them is never right -- they are not the code under test, and this
+    # module is the running entry point: `sys.modules["__main__"]`.
+    #
+    # Deleting that key is not a harmless bookkeeping detail. CPython's
+    # `inspect.getmodule` reads `sys.modules['__main__']` unguarded, so ANY
+    # test that walks its own call stack -- `inspect.stack()`,
+    # `traceback.extract_stack()`, a logging helper naming a logger after its
+    # caller -- raises `KeyError: '__main__'` instead of running. That is what
+    # made colorlog report 13 failures under nitro on a suite plain pytest
+    # passes clean: its conftest names each logger `inspect.stack()[1][3]`.
+    # A test that inspects frames is testing ITS code, not nitro's, and must
+    # see an interpreter nitro has not quietly taken pieces out of.
+    self_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    self_prefix = self_dir + os.sep
     to_delete = []
     for name, module in sys.modules.items():
+        if name == "__main__" or name == "nitro_worker" or name.startswith("nitro_worker."):
+            continue
         file = getattr(module, "__file__", None)
+        if file and (file == self_dir or file.startswith(self_prefix)):
+            continue
         if file and (file == cwd or file.startswith(prefix)):
             to_delete.append(name)
             continue
@@ -1698,9 +1719,54 @@ def _prune_orphaned_pycs():
         pass
 
 
+def _strip_nitro_from_pythonpath():
+    """Remove nitro's own worker directory from `PYTHONPATH` (see `main`).
+
+    `sys.path` is already built from it, so this cannot affect what this
+    process imports; it only stops nitro leaking into the environment the
+    tests -- and any subprocess they spawn -- observe.
+    """
+    existing = os.environ.get("PYTHONPATH")
+    if not existing:
+        return
+    self_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    kept = [
+        entry
+        for entry in existing.split(os.pathsep)
+        if entry and os.path.abspath(entry) != self_dir
+    ]
+    if len(kept) == len(existing.split(os.pathsep)):
+        return
+    if kept:
+        os.environ["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        # The user had no PYTHONPATH of their own; leaving an empty string
+        # behind is not the same as unset (an empty entry means "cwd" to the
+        # interpreter, and the warning reorder-python-imports prints keys off
+        # the variable being present at all).
+        del os.environ["PYTHONPATH"]
+
+
 def main():
     _ensure_pycache_dir()
     _prune_orphaned_pycs()
+    # The daemon passes nitro's worker directory on PYTHONPATH so this module
+    # can be imported at all (see `worker.rs`). The interpreter reads that
+    # variable exactly once, at startup, to build `sys.path` -- which is
+    # already built by the time this line runs -- so dropping nitro's entry
+    # from the environment now changes nothing about what this process can
+    # import, and everything about what the TESTS see.
+    #
+    # They are entitled to see the environment they would have under plain
+    # pytest. reorder-python-imports prints "$PYTHONPATH set, import order may
+    # be unexpected" on stderr whenever the variable is set, and asserts on its
+    # own exact stderr, so nitro's presence in the environment turned a passing
+    # test red without touching a line of its code. The same leak would reach
+    # any subprocess a test spawns, which is a subtler version of the same bug.
+    #
+    # Only nitro's own entry is removed; a PYTHONPATH the user set themselves
+    # is part of their environment and is restored verbatim.
+    _strip_nitro_from_pythonpath()
     # Keep any OTHER coverage.py instance in this process -- a target repo's
     # own pytest-cov, most commonly -- off the sys.monitoring backend. On
     # CPython 3.14+ coverage.py defaults to core=sysmon, and sys.monitoring
