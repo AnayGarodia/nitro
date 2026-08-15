@@ -88,6 +88,18 @@ affected tests run unconditionally.
   not faith.
 - `nitro impact` shows exactly what would run and why before running it.
 
+## Known incompatibility
+
+A test that asserts on interpreter-global object accounting -- comparing
+`len(gc.get_objects())` or a `sys.getrefcount` before and after -- can fail
+under nitro while passing under plain pytest, because measuring per-test
+coverage allocates. Found on sortedcontainers, whose `test_ref_counts`
+asserts the object count returns to an exact baseline and sees two extra
+objects. It is the honest limit of measuring anything: the measurement is
+part of the process. `NITRO_TRACER=off` is not a workaround yet, and until
+one exists these tests belong in a plain `pytest` run. This is the only
+class of false failure known on the 50-repo corpus.
+
 ## Not just tests: `nitro check`
 
 The same warm-verdict treatment for the project's own static checkers.
