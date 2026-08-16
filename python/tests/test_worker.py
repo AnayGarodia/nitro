@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from nitro_worker import _sysmon_tracer
 
 _THIS_CHECKOUT_PYTHON = str(Path(__file__).resolve().parents[1])
 
@@ -1317,13 +1318,16 @@ def test_worker_aborts_cleanly_rather_than_silently_reporting_incomplete_coverag
 
     # Under the default sys.monitoring tracer this shape simply coexists:
     # nitro is not on coverage.py's collector stack at all, so the target's
-    # collector cannot pause it, and the run completes with full data.
-    fast = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
-    assert fast["error"] is None, (
-        f"the sys.monitoring tracer must coexist with a late-starting external "
-        f"collector rather than conflict with it: {fast}"
-    )
-    assert fast["coverage"]["test_iso.py::test_passes"], fast["coverage"]
+    # collector cannot pause it, and the run completes with full data. Only
+    # true when the interpreter has sys.monitoring at all (3.12+) -- below
+    # that, "default" already means the ctrace fallback exercised below.
+    if _sysmon_tracer.available():
+        fast = _run_worker(project, {"cmd": "run_tests", "test_ids": None})
+        assert fast["error"] is None, (
+            f"the sys.monitoring tracer must coexist with a late-starting external "
+            f"collector rather than conflict with it: {fast}"
+        )
+        assert fast["coverage"]["test_iso.py::test_passes"], fast["coverage"]
 
     # The coverage.py fallback path IS on that stack, and a later-starting
     # collector pauses it for the whole run -- there the clean abort is the
