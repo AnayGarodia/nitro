@@ -176,7 +176,10 @@ pub fn query(
             let shard_plans = shards.filter(|&n| n > 1).map(|n| {
                 nitrod::pool::weighted_shards(&to_run, n, graph.test_durations())
                     .into_iter()
-                    .map(|(estimated_ms, tests)| ShardPlan { estimated_ms, tests })
+                    .map(|(estimated_ms, tests)| ShardPlan {
+                        estimated_ms,
+                        tests,
+                    })
                     .collect()
             });
             ImpactReport {

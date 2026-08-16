@@ -349,8 +349,7 @@ pub fn partition_test_ids(
         }
     }
 
-    let group_weight =
-        |name: &str| -> u64 { groups[name].iter().map(|id| weight_of[id]).sum() };
+    let group_weight = |name: &str| -> u64 { groups[name].iter().map(|id| weight_of[id]).sum() };
     let mut indices: Vec<usize> = (0..group_order.len()).collect();
     indices.sort_by(|&a, &b| {
         let w_a = group_weight(&group_order[a]);
@@ -1327,8 +1326,14 @@ mod tests {
     #[test]
     fn a_single_worker_partition_is_the_whole_batch_unchanged() {
         let input = ids(&[("a.py", 4), ("b.py", 4)]);
-        assert_eq!(partition_test_ids(&input, 1, false, &HashMap::new()), vec![input.clone()]);
-        assert_eq!(partition_test_ids(&[], 4, false, &HashMap::new()), Vec::<Vec<String>>::new());
+        assert_eq!(
+            partition_test_ids(&input, 1, false, &HashMap::new()),
+            vec![input.clone()]
+        );
+        assert_eq!(
+            partition_test_ids(&[], 4, false, &HashMap::new()),
+            Vec::<Vec<String>>::new()
+        );
     }
 
     #[test]

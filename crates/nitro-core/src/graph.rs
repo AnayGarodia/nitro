@@ -1125,10 +1125,8 @@ mod tests {
             "src/pkg/__init__.py".to_string(),
             HashSet::from(["preamble-p1".to_string(), "region-r1".to_string()]),
         )]);
-        let result = g.impacted_tests_with_regions(
-            &["src/pkg/__init__.py".to_string()],
-            Some(&intact),
-        );
+        let result =
+            g.impacted_tests_with_regions(&["src/pkg/__init__.py".to_string()], Some(&intact));
         assert_eq!(result.fallback_reason, None, "{result:?}");
         assert!(
             result.test_ids.is_empty(),
@@ -1147,7 +1145,9 @@ mod tests {
             &["src/pkg/__init__.py".to_string()],
             Some(&preamble_changed),
         );
-        let reason = result.fallback_reason.expect("a module-level edit must fall back");
+        let reason = result
+            .fallback_reason
+            .expect("a module-level edit must fall back");
         assert!(
             reason.contains("import-time code changed"),
             "the reason must name the real cause, not claim missing data: {reason}"
@@ -1170,10 +1170,8 @@ mod tests {
             "src/pkg/__init__.py".to_string(),
             HashSet::from(["preamble-p1".to_string(), "region-r1".to_string()]),
         )]);
-        let result = g.impacted_tests_with_regions(
-            &["src/pkg/__init__.py".to_string()],
-            Some(&intact),
-        );
+        let result =
+            g.impacted_tests_with_regions(&["src/pkg/__init__.py".to_string()], Some(&intact));
         assert!(
             result.fallback_reason.is_some(),
             "no recorded preamble = never measured under this scheme = fall back: {result:?}"
@@ -1203,7 +1201,10 @@ mod tests {
         let result =
             g.impacted_tests_with_regions(&["tests/test_new_feature.py".to_string()], None);
         assert_eq!(result.fallback_reason, None, "{result:?}");
-        assert_eq!(result.test_ids, vec!["tests/test_new_feature.py".to_string()]);
+        assert_eq!(
+            result.test_ids,
+            vec!["tests/test_new_feature.py".to_string()]
+        );
 
         // Alongside a known changed file: normal selection for the known
         // file, the path for the new one.

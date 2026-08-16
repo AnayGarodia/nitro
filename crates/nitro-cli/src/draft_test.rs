@@ -28,8 +28,8 @@ pub struct Draft {
 
 pub fn draft(project: &Path, source_file: &str) -> Result<Draft> {
     let absolute = project.join(source_file);
-    let bytes = std::fs::read(&absolute)
-        .with_context(|| format!("could not read {source_file}"))?;
+    let bytes =
+        std::fs::read(&absolute).with_context(|| format!("could not read {source_file}"))?;
     if !nitro_core::pyblocks::is_python_path(source_file) {
         bail!("--draft-test currently drafts Python tests only (got {source_file})");
     }
@@ -171,10 +171,7 @@ mod tests {
 
     #[test]
     fn drafts_follow_repo_conventions_and_stub_public_defs_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "nitro-draft-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nitro-draft-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

@@ -1379,7 +1379,10 @@ mod score_full_run_tests {
         cluster_identical_failures(&mut response);
 
         assert!(response.results[0].same_failure_as.is_none());
-        assert!(response.results[0].failure_detail.is_some(), "representative keeps detail");
+        assert!(
+            response.results[0].failure_detail.is_some(),
+            "representative keeps detail"
+        );
         assert_eq!(
             response.results[1].same_failure_as.as_deref(),
             Some("t1"),
@@ -1390,8 +1393,14 @@ mod score_full_run_tests {
             response.results[1].failure_detail.is_none(),
             "member's duplicate detail is dropped"
         );
-        assert!(response.results[2].same_failure_as.is_none(), "different tail");
-        assert!(response.results[3].same_failure_as.is_none(), "no detail, no cluster");
+        assert!(
+            response.results[2].same_failure_as.is_none(),
+            "different tail"
+        );
+        assert!(
+            response.results[3].same_failure_as.is_none(),
+            "no detail, no cluster"
+        );
         assert!(
             response.results.iter().all(|r| !r.passed),
             "clustering never changes a verdict"
@@ -1664,7 +1673,11 @@ mod client_boundary_tests {
         };
         attribute_failures(&graph, &mut response, None);
 
-        assert!(response.results[0].previously_failing, "{:?}", response.results[0]);
+        assert!(
+            response.results[0].previously_failing,
+            "{:?}",
+            response.results[0]
+        );
         assert!(
             !response.results[1].previously_failing,
             "the client never saw this failure -- it is NEWS: {:?}",
@@ -1784,9 +1797,14 @@ mod client_boundary_tests {
 
         let mut summary = RunSummary::default();
         finalize_client_summary(&mut graph, &mut summary);
-        let note = summary.background_note.expect("a 0-selected response carries the note");
+        let note = summary
+            .background_note
+            .expect("a 0-selected response carries the note");
         assert_eq!(note.selected, 254);
-        assert!(graph.last_background_run().is_none(), "consumed at the boundary");
+        assert!(
+            graph.last_background_run().is_none(),
+            "consumed at the boundary"
+        );
 
         // A response with real work of its own consumes the note silently.
         graph.record_background_run(BackgroundRunNote {

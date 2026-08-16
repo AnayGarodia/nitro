@@ -43,9 +43,7 @@ pub struct Workspace {
 /// PEP 503 normalization, which also happens to be harmless for npm names:
 /// lowercase, `_`/`.` fold to `-`.
 fn normalize(name: &str) -> String {
-    name.trim()
-        .to_ascii_lowercase()
-        .replace(['_', '.'], "-")
+    name.trim().to_ascii_lowercase().replace(['_', '.'], "-")
 }
 
 /// The workspace manifest is looked for in `root` ITSELF -- an agent inside
@@ -104,7 +102,11 @@ pub fn detect(root: &Path) -> Result<Option<Workspace>> {
     // `exclude` array. Fold both into one exclusion list.
     let (includes, negated): (Vec<String>, Vec<String>) =
         patterns.into_iter().partition(|p| !p.starts_with('!'));
-    excludes.extend(negated.iter().map(|p| p.trim_start_matches('!').to_string()));
+    excludes.extend(
+        negated
+            .iter()
+            .map(|p| p.trim_start_matches('!').to_string()),
+    );
 
     let mut dirs: Vec<String> = Vec::new();
     for pattern in &includes {
@@ -151,14 +153,11 @@ pub fn detect(root: &Path) -> Result<Option<Workspace>> {
         if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                 let dep_on = |name: &str| {
-                    ["dependencies", "devDependencies"].iter().any(|k| {
-                        value.get(k).and_then(|d| d.get(name)).is_some()
-                    })
+                    ["dependencies", "devDependencies"]
+                        .iter()
+                        .any(|k| value.get(k).and_then(|d| d.get(name)).is_some())
                 };
-                let runs_tests = value
-                    .get("scripts")
-                    .and_then(|s| s.get("test"))
-                    .is_some()
+                let runs_tests = value.get("scripts").and_then(|s| s.get("test")).is_some()
                     || value.get("jest").is_some()
                     || dep_on("jest")
                     || dep_on("vitest");
@@ -241,7 +240,9 @@ fn resolve_pattern(root: &Path, pattern: &str) -> Result<Vec<String>> {
     }
     if let Some(prefix) = body.strip_suffix("/*") {
         if prefix.contains('*') {
-            bail!("workspace member pattern {pattern:?}: `*` is only supported as the final segment");
+            bail!(
+                "workspace member pattern {pattern:?}: `*` is only supported as the final segment"
+            );
         }
         let dir = root.join(prefix);
         let mut out = Vec::new();
@@ -379,10 +380,7 @@ pub fn dependents_of(members: &[Member], changed_rels: &HashSet<String>) -> Hash
         queue.push(rel.as_str());
         // An opaque member changing may affect anyone (nobody can declare a
         // dep on a nameless package): everything is a dependent.
-        if members
-            .iter()
-            .any(|m| m.rel == *rel && m.name.is_none())
-        {
+        if members.iter().any(|m| m.rel == *rel && m.name.is_none()) {
             for m in members {
                 if !changed_rels.contains(&m.rel) {
                     affected.insert(m.rel.clone());
@@ -484,7 +482,9 @@ pub async fn run(ws: &Workspace, verbose: bool, json: bool, all: bool) -> Result
             } else {
                 "root-level files changed"
             };
-            println!("workspace: {n} member package(s); {why} -- running every package's full suite");
+            println!(
+                "workspace: {n} member package(s); {why} -- running every package's full suite"
+            );
         } else {
             println!("workspace: {n} member package(s)");
         }
@@ -737,7 +737,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("core")).unwrap();
         std::fs::write(dir.join("pnpm-workspace.yaml"), "packages:\n  - 'core'\n").unwrap();
         std::fs::write(dir.join("core/package.json"), "{\"name\": \"core\"}").unwrap();
-        std::fs::write(dir.join("package.json"), "{\"name\": \"shell\", \"private\": true}").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\": \"shell\", \"private\": true}",
+        )
+        .unwrap();
         let ws = detect(&dir).unwrap().unwrap();
         assert!(!ws.members.iter().any(|m| m.rel == "."));
         let _ = std::fs::remove_dir_all(&dir);

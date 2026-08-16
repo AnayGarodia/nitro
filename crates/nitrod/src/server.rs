@@ -2295,7 +2295,14 @@ mod tests {
             // this step already differs between the two arms -- which is fine and
             // in fact useful here: the selective run compared below therefore starts
             // from a graph each arm built its own way.
-            match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await
+            match handle_run_with_config(
+                &project_path,
+                None,
+                state.clone(),
+                timeout,
+                config.clone(),
+            )
+            .await
             {
                 ClientResponse::RunResult(r) => {
                     assert!(
@@ -2320,7 +2327,14 @@ mod tests {
             )
             .unwrap();
 
-            match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await
+            match handle_run_with_config(
+                &project_path,
+                None,
+                state.clone(),
+                timeout,
+                config.clone(),
+            )
+            .await
             {
                 ClientResponse::RunResult(r) => {
                     assert_eq!(
@@ -2447,7 +2461,14 @@ mod tests {
             // The first run for a project has no recorded coverage at all, so every
             // file reads as unknown and the safety invariant fires: this IS the
             // fallback path, reached the way real runs reach it.
-            match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await
+            match handle_run_with_config(
+                &project_path,
+                None,
+                state.clone(),
+                timeout,
+                config.clone(),
+            )
+            .await
             {
                 ClientResponse::RunResult(r) => {
                     assert!(
@@ -2542,7 +2563,9 @@ mod tests {
         let timeout = std::time::Duration::from_secs(120);
         let config = forced_pool_config();
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => assert_eq!(r.selected, 36, "{r:?}"),
             ClientResponse::Error { message: e } => panic!("expected a RunResult, got error: {e}"),
         }
@@ -2569,7 +2592,9 @@ mod tests {
         existing.push_str("def test_appended_later():\n    assert step(1) == 2\n\n");
         fs::write(dir.join("test_mod0.py"), existing).unwrap();
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => {
                 assert!(
                     r.fallback_reason.is_some(),
@@ -2740,7 +2765,14 @@ mod tests {
             let project_path = project.to_string_lossy().to_string();
             let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
 
-            match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await
+            match handle_run_with_config(
+                &project_path,
+                None,
+                state.clone(),
+                timeout,
+                config.clone(),
+            )
+            .await
             {
                 ClientResponse::RunResult(r) => {
                     assert!(
@@ -2924,7 +2956,9 @@ mod tests {
         let timeout = std::time::Duration::from_secs(60);
         let config = PoolConfig::from_env();
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => {
                 assert!(
                     r.fallback_reason.is_some(),
@@ -2942,7 +2976,9 @@ mod tests {
         )
         .unwrap();
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => {
                 assert_eq!(r.fallback_reason, None, "expected a selective run: {r:?}");
                 assert_eq!(
@@ -3016,7 +3052,9 @@ mod tests {
         let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
         let timeout = Duration::from_secs(600);
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => {
                 assert!(
                     r.fallback_reason.is_some(),
@@ -3035,7 +3073,8 @@ mod tests {
             .unwrap();
             let started = std::time::Instant::now();
             let response =
-                handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await;
+                handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+                    .await;
             timings.push(started.elapsed());
             match response {
                 ClientResponse::RunResult(r) => {
@@ -3129,8 +3168,10 @@ mod tests {
         write_cpu_bound_fixture(&trivial_single, 6, 2, 1);
         write_cpu_bound_fixture(&trivial_pooled, 6, 2, 1);
 
-        let trivial_single_times = time_selective_runs(&trivial_single, single_config.clone(), 3).await;
-        let trivial_pooled_times = time_selective_runs(&trivial_pooled, pooled_config.clone(), 3).await;
+        let trivial_single_times =
+            time_selective_runs(&trivial_single, single_config.clone(), 3).await;
+        let trivial_pooled_times =
+            time_selective_runs(&trivial_pooled, pooled_config.clone(), 3).await;
 
         println!("== 12 near-instant tests over 6 files (at the pool floor) ==");
         for (run, (s, p)) in trivial_single_times
@@ -3205,7 +3246,9 @@ mod tests {
         let state: ProjectState = Arc::new(Mutex::new(HashMap::new()));
         let timeout = Duration::from_secs(600);
 
-        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await {
+        match handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+            .await
+        {
             ClientResponse::RunResult(r) => {
                 assert_eq!(r.selected, expected_total, "warm-up run: {r:?}")
             }
@@ -3221,7 +3264,8 @@ mod tests {
             .unwrap();
             let started = std::time::Instant::now();
             let response =
-                handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone()).await;
+                handle_run_with_config(&project_path, None, state.clone(), timeout, config.clone())
+                    .await;
             timings.push(started.elapsed());
             match response {
                 ClientResponse::RunResult(r) => {
@@ -3327,8 +3371,10 @@ mod tests {
             write_package_fixture(&pooled_dir, files, per_file, burn);
 
             let (first_probe, steady_probe) = time_collection_probe(&pooled_dir, total).await;
-            let single_times = time_fallback_runs(&single_dir, single_config.clone(), 3, total).await;
-            let pooled_times = time_fallback_runs(&pooled_dir, pooled_config.clone(), 3, total).await;
+            let single_times =
+                time_fallback_runs(&single_dir, single_config.clone(), 3, total).await;
+            let pooled_times =
+                time_fallback_runs(&pooled_dir, pooled_config.clone(), 3, total).await;
 
             println!(
                 "\n== {total} tests over {files} files, {label}: full-suite fallback (touch pkg/__init__.py) =="

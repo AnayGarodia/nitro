@@ -162,7 +162,13 @@ fn run_ruff(project: &Path) -> CheckerReport {
         // must never surface as the project's lint findings, and .nitro is
         // not in ruff's default exclude set. mypy needs no equivalent -- it
         // skips dot-directories during discovery on its own.
-        .args(["check", "--output-format=concise", "--extend-exclude", ".nitro", "."])
+        .args([
+            "check",
+            "--output-format=concise",
+            "--extend-exclude",
+            ".nitro",
+            ".",
+        ])
         .current_dir(project)
         .output()
     {
@@ -353,12 +359,7 @@ fn mypy_fallback(
     ))
 }
 
-fn mypy_report(
-    stdout: &str,
-    code: Option<i32>,
-    via: String,
-    started: Instant,
-) -> CheckerReport {
+fn mypy_report(stdout: &str, code: Option<i32>, via: String, started: Instant) -> CheckerReport {
     let error_lines: Vec<String> = stdout
         .lines()
         .filter(|l| l.contains(": error:"))
@@ -629,6 +630,10 @@ mod tests {
         let mypy = run_mypy(dir.path());
         assert_eq!(mypy.status, "issues", "{:?}", mypy.detail);
         assert!(mypy.issues >= 1);
-        assert!(mypy.detail.iter().any(|l| l.contains("error:")), "{:?}", mypy.detail);
+        assert!(
+            mypy.detail.iter().any(|l| l.contains("error:")),
+            "{:?}",
+            mypy.detail
+        );
     }
 }

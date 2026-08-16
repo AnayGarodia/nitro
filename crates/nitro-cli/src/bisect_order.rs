@@ -187,7 +187,15 @@ fn pytest_passes_with_prefix(
     failing: &str,
 ) -> Result<bool> {
     let output = Command::new(python)
-        .args(["-m", "pytest", "-q", "--tb=no", "-rA", "-p", "no:cacheprovider"])
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=no",
+            "-rA",
+            "-p",
+            "no:cacheprovider",
+        ])
         .args(prefix)
         .arg(failing)
         .current_dir(project)

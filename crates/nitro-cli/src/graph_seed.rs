@@ -84,9 +84,7 @@ pub fn import(project: &Path, seed_path: &Path, force: bool) -> Result<()> {
         ),
         None => bail!("not a nitro graph seed (missing nitro_graph_seed marker)"),
     }
-    let graph = seed
-        .get("graph")
-        .context("seed carries no graph payload")?;
+    let graph = seed.get("graph").context("seed carries no graph payload")?;
     // Round-trip through the real deserializer: an import that written bytes
     // the daemon then can't load would be worse than no import.
     let parsed = nitro_core::graph::DependencyGraph::from_json(&graph.to_string())
@@ -145,10 +143,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nitro-graph-seed-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nitro-graph-seed-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

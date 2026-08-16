@@ -179,9 +179,9 @@ impl Speculation {
         }
         match slots.remove(project) {
             Some(Slot::Done { response, .. }) => match *response {
-                ClientResponse::RunResult(summary) => {
-                    Some(ClientResponse::RunResult(filter_to_targets(summary, targets)))
-                }
+                ClientResponse::RunResult(summary) => Some(ClientResponse::RunResult(
+                    filter_to_targets(summary, targets),
+                )),
                 _ => None,
             },
             _ => None,
@@ -594,7 +594,12 @@ mod tests {
         );
         assert!(
             speculation
-                .claim_targeted(&dir, "some-other-tree", &["test_foo.py::test_add".to_string()], five)
+                .claim_targeted(
+                    &dir,
+                    "some-other-tree",
+                    &["test_foo.py::test_add".to_string()],
+                    five
+                )
                 .await
                 .is_none(),
             "the exact-fingerprint rule applies to targeted claims unchanged"
@@ -613,10 +618,7 @@ mod tests {
             other => panic!("expected the filtered RunResult, got {other:?}"),
         }
         assert!(
-            speculation
-                .claim(&dir, &fp, five)
-                .await
-                .is_none(),
+            speculation.claim(&dir, &fp, five).await.is_none(),
             "a targeted serve consumes the slot like any claim -- the refusals \
              above must NOT have consumed it, or this assertion would have been \
              unreachable via the serve"

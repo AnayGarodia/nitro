@@ -188,8 +188,7 @@ pub async fn run(
     } else {
         match run::plan(selection, &graph, scan.scanned_hashes()) {
             RunPlan::NothingToRun => {
-                let response =
-                    run::nothing_to_run(project_path, &mut graph, scan.scanned_hashes());
+                let response = run::nothing_to_run(project_path, &mut graph, scan.scanned_hashes());
                 return Ok(finalize(project_path, &mut graph, response));
             }
             // Nothing left to execute, so no pool is ever spawned -- the one-shot

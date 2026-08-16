@@ -1,6 +1,5 @@
 mod bisect_order;
 mod check;
-mod workspace;
 mod ci;
 mod daemon;
 mod draft_test;
@@ -9,6 +8,7 @@ mod impact;
 mod init;
 mod mcp;
 mod verify;
+mod workspace;
 
 use clap::{Parser, Subcommand};
 use nitro_core::protocol::ClientResponse;

@@ -90,8 +90,8 @@ pub async fn collect(project: &Path, base_ref: Option<&str>) -> (VerifyReport, S
         }
     };
 
-    let checks_ok = check_report.issues_total == 0
-        && check_report.checkers.iter().all(|c| c.status != "error");
+    let checks_ok =
+        check_report.issues_total == 0 && check_report.checkers.iter().all(|c| c.status != "error");
     (
         VerifyReport {
             safe: tests_ok && checks_ok,

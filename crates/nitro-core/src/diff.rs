@@ -706,10 +706,8 @@ mod tests {
     #[test]
     fn scan_cache_serves_stat_matches_and_refuses_racy_entries() {
         use std::time::{Duration, SystemTime};
-        let dir = std::env::temp_dir().join(format!(
-            "nitro-scan-cache-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nitro-scan-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.py");
@@ -762,10 +760,7 @@ mod tests {
     /// with an uncached scan, and an edit between cached scans is seen.
     #[test]
     fn cached_scans_match_uncached_and_see_edits() {
-        let dir = std::env::temp_dir().join(format!(
-            "nitro-scan-cache-e2e-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nitro-scan-cache-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, body) in [("a.py", "def f():\n    return 1\n"), ("b.txt", "data\n")] {

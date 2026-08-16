@@ -183,15 +183,14 @@ async fn call_tool(project: &Path, message: &Value) -> Result<Value, (i64, Strin
                 .get("base_ref")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let (report, _test_line) =
-                crate::verify::collect(project, base_ref.as_deref()).await;
+            let (report, _test_line) = crate::verify::collect(project, base_ref.as_deref()).await;
             let is_error = !report.safe;
             Ok((json!({ "verify": report }), is_error))
         }
         "nitro_check" => {
             let report = check::collect(project);
-            let failed = report.issues_total > 0
-                || report.checkers.iter().any(|c| c.status == "error");
+            let failed =
+                report.issues_total > 0 || report.checkers.iter().any(|c| c.status == "error");
             Ok((json!({ "check": report }), failed))
         }
         "nitro_status" => Ok((status_tool(project), false)),
