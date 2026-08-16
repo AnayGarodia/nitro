@@ -8,6 +8,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # The Rust integration tests (crates/nitro-cli/tests/ci_mode.rs) run
+      # nitro against fixture Python projects that never install their own
+      # deps -- they rely on the ambient interpreter nitro resolves to
+      # already having pytest/coverage, same as any real target project
+      # would. macOS dev boxes tend to have these globally; ubuntu-latest's
+      # bare python3 does not.
+      - run: pip install "pytest>=7" "coverage>=7.9"
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - run: cargo build
