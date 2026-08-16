@@ -121,11 +121,17 @@ not built yet.
 
 Two binaries. That is the whole install -- the daemon embeds its own
 workers (Python, vitest, jest, Go) and materializes them per project, so
-there is no pip step and nothing to version-match.
+there is no pip step and nothing to version-match. macOS and Linux
+(x86_64/arm64); no Windows build yet.
 
 ```
-cargo install --path crates/nitro-cli
-cargo install --path crates/nitrod
+curl -fsSL https://raw.githubusercontent.com/AnayGarodia/nitro/main/scripts/install.sh | sh
+```
+
+Or build from source:
+
+```
+cargo install --git https://github.com/AnayGarodia/nitro nitro-cli nitrod
 ```
 
 Then, in any project (optional, one time):
