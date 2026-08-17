@@ -18,7 +18,12 @@ jobs:
         include:
           - os: macos-14
             target: aarch64-apple-darwin
-          - os: macos-13
+          # Cross-compiled from the arm64 runner: GitHub retired the macos-13
+          # Intel runners, and a matrix entry that can never be scheduled hangs
+          # the whole release (v0.1.0's publish never ran because this job
+          # waited 24h for a runner that no longer exists). Apple's toolchain
+          # cross-builds x86_64 from arm64 with just the added rustup target.
+          - os: macos-14
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
