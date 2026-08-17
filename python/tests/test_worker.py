@@ -3012,3 +3012,120 @@ def test_nitro_does_not_leave_itself_on_the_pythonpath_tests_observe(tmp_path: P
     assert response["error"] is None, response
     failed = [(r["id"], r["failure_detail"]) for r in response["results"] if not r["passed"]]
     assert not failed, failed
+
+
+def test_purge_never_evicts_interpreter_environment_modules(tmp_path: Path):
+    """A virtualenv that lives INSIDE the project directory (`<project>/.venv`,
+    the layout `python -m venv .venv` produces) puts every installed package --
+    pytest and pluggy included -- under the project directory, where the blanket
+    purge used to evict them. Evicting pytest mid-worker-lifetime splits it into
+    two generations of class objects, so a `UsageError` raised by the fresh
+    import escapes the captured `pytest.main`'s own handler and kills the worker
+    (reproduced end to end on marshmallow). Installed packages are never the
+    code under test, so the purge must skip them.
+
+    Runs in a separate subprocess for the same reason as
+    `test_worker_precompile_helper_never_trusts_a_same_second_mtime_collision`:
+    importing `nitro_worker.__main__` has process-global side effects.
+    """
+    project = tmp_path / "proj"
+    site = project / ".venv" / "lib" / "python3.x" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "fake_installed_pkg.py").write_text("MARKER = object()\n")
+    (project / "projmod.py").write_text("VALUE = 1\n")
+
+    script = textwrap.dedent(
+        """
+        import os, sys
+        sys.path.insert(0, os.path.join(os.getcwd(), ".venv", "lib", "python3.x", "site-packages"))
+        from nitro_worker import __main__ as worker_main
+
+        import fake_installed_pkg
+        import projmod
+        assert "fake_installed_pkg" in sys.modules and "projmod" in sys.modules
+
+        # pytest is imported by worker_main itself; on a machine whose venv is
+        # the project dir this is the module whose eviction crashed the worker.
+        assert "pytest" in sys.modules
+
+        worker_main._purge_project_modules()
+
+        assert "projmod" not in sys.modules, "project modules must still be purged"
+        assert "fake_installed_pkg" in sys.modules, (
+            "an installed package under an in-project site-packages must survive the purge"
+        )
+        assert "pytest" in sys.modules, "the interpreter's own pytest must survive the purge"
+
+        # And the direct predicate, both directions:
+        assert worker_main._is_interpreter_environment_file(
+            os.path.join(os.getcwd(), ".venv", "lib", "python3.x", "site-packages", "x.py")
+        )
+        assert worker_main._is_interpreter_environment_file(sys.prefix + os.sep + "lib" + os.sep + "x.py")
+        assert not worker_main._is_interpreter_environment_file(
+            os.path.join(os.getcwd(), "projmod.py")
+        )
+        print("OK")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        env=_worker_env(),
+        timeout=30,
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, (
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+
+def test_worker_self_heals_even_when_pytest_main_raises_instead_of_returning(tmp_path: Path):
+    """`pytest.main` is documented to return an exit code, but an exception can
+    still escape it (observed in the wild: a stale-ID `UsageError` raised as a
+    different class generation after the module purge evicted an in-project
+    venv's pytest). A raise on the run path must be treated exactly like exit 4
+    -- the stale-ID self-heal still runs -- never allowed to kill the worker.
+
+    Same subprocess pattern as the precompile-helper test above.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+
+    script = textwrap.dedent(
+        """
+        import json
+        from nitro_worker import __main__ as worker_main
+
+        real_main = worker_main.pytest.main
+        state = {"raised": False}
+
+        def raising_main(args, plugins=None):
+            if not state["raised"]:
+                state["raised"] = True
+                raise worker_main.pytest.UsageError("not found: test_ok.py::test_gone")
+            return real_main(args, plugins=plugins)
+
+        worker_main.pytest.main = raising_main
+        response = worker_main._run_tests(["test_ok.py::test_ok", "test_ok.py::test_gone"])
+        worker_main.pytest.main = real_main
+
+        assert response["error"] is None, response
+        assert response["missing_test_ids"] == ["test_ok.py::test_gone"], response
+        assert [r["id"] for r in response["results"]] == ["test_ok.py::test_ok"], response
+        assert response["results"][0]["passed"] is True
+        print("OK")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        env=_worker_env(),
+        timeout=60,
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, (
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )

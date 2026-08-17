@@ -700,7 +700,8 @@ fn render_response(response: ClientResponse, verbose: bool, exitfirst: bool) -> 
                 println!(
                     "  note: failures on a parallel full-suite run can be test-order \
                      dependence in the suite itself -- verify with \
-                     NITRO_MAX_WORKERS=1 nitro run --all"
+                     NITRO_MAX_WORKERS=1 nitro run --all (the daemon also \
+                     re-verifies serially when idle and announces failures that pass)"
                 );
             }
             if exitfirst && summary.failed > 0 {
