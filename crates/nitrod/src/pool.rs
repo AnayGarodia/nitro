@@ -183,14 +183,15 @@ impl PoolConfig {
         }
     }
 
-    /// The single-worker configuration -- exactly today's behaviour: one warm
-    /// process, one `pytest.main()`, no partitioning, no warm-up ping.
+    /// The single-worker configuration -- exactly the pre-pooling behaviour: one
+    /// warm process, one `pytest.main()`, no partitioning, no warm-up ping.
     ///
-    /// Test-only because the production way to disable pooling in the field is
-    /// `NITRO_MAX_WORKERS=1`; this exists so a test can pin the single-worker
-    /// path explicitly without touching a process-wide environment variable that
-    /// concurrently-running tests would race on.
-    #[cfg(test)]
+    /// Two callers: tests that pin the single-worker path without touching a
+    /// process-wide environment variable that concurrently-running tests would
+    /// race on, and the daemon's idle verification -- the trust anchor must run
+    /// in the suite's own order, immune to failures manufactured by nitro's own
+    /// partitioning (click's pager tests fail in a parallel split and pass
+    /// serially). Users disable pooling in the field with `NITRO_MAX_WORKERS=1`.
     pub fn single() -> Self {
         Self {
             max_workers: 1,

@@ -133,6 +133,17 @@ async fn idle_verify_candidate(
 /// standing failures refresh, and the next request's summary line carries
 /// the higher count. Failures here are logged, never raised: a broken idle
 /// verification must not take the daemon down.
+///
+/// Single worker, deliberately: this run is the trust anchor, so it must
+/// reproduce what plain `pytest` says, not what nitro's own partitioning
+/// says. A suite with hidden test-order dependence (click: 57-61 pager
+/// tests that need imports earlier tests perform) fails under a parallel
+/// split and passes serially -- verifying in parallel would re-manufacture
+/// exactly the failures this run exists to adjudicate, while the serial
+/// result lets the next request announce them RESOLVED with the
+/// bisect-order hint. Nobody is watching an idle run, so serial costs
+/// nothing anyone feels; the suite-size cap in `idle_verify_candidate`
+/// already bounds the lock hold.
 async fn run_idle_verification(project: &Path, state: ProjectState) {
     let options = RunOptions {
         targets: Vec::new(),
@@ -147,7 +158,7 @@ async fn run_idle_verification(project: &Path, state: ProjectState) {
         options,
         state.clone(),
         worker_run_timeout(),
-        PoolConfig::from_env(),
+        PoolConfig::single(),
     )
     .await;
     match response {

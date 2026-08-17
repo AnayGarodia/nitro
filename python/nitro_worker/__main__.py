@@ -1293,6 +1293,51 @@ def _purge_stale_project_modules():
     _module_cache.purge_stale(os.getcwd(), _purge_project_modules)
 
 
+_ENV_PREFIXES = tuple(
+    {
+        os.path.abspath(p) + os.sep
+        for p in (
+            sys.prefix,
+            sys.exec_prefix,
+            sys.base_prefix,
+            sys.base_exec_prefix,
+        )
+        if p
+    }
+)
+
+
+def _is_interpreter_environment_file(file):
+    """True when `file` belongs to the running interpreter's own environment --
+    the stdlib, or an installed package in site-/dist-packages -- rather than to
+    the project's own source tree.
+
+    Load-bearing for a project whose virtualenv lives INSIDE the project
+    directory (`<project>/.venv`, the layout `python -m venv .venv` produces and
+    the one most real repos use): every installed package, pytest and pluggy
+    included, then passes the "lives under the project directory" test in
+    `_purge_project_modules` and gets evicted between commands. Evicting
+    pytest's own modules mid-worker-lifetime splits pytest into two generations
+    of class objects: the worker's captured `pytest.main` catches the OLD
+    `UsageError` class, while the fresh re-import raised the NEW one -- so an
+    ordinary exit-4 condition (e.g. a stale parametrized test ID) escaped
+    `pytest.main` entirely and killed the worker process instead of returning
+    an exit code the self-heal path handles. Reproduced end to end on a real
+    repo (marshmallow, whose datetime-based parametrize IDs go stale between
+    collection and dispatch) and pinned by
+    `test_worker_survives_a_stale_id_when_the_venv_lives_inside_the_project`.
+
+    Installed packages are also never the code under test in the sense the
+    purge exists for -- the agent edits project source, not site-packages -- so
+    skipping them here loses nothing the module cache needed and avoids paying
+    a full re-import of every third-party dependency on every command.
+    """
+    if file.startswith(_ENV_PREFIXES):
+        return True
+    normalized = file.replace(os.sep, "/")
+    return "/site-packages/" in normalized or "/dist-packages/" in normalized
+
+
 def _purge_project_modules():
     """Evict every already-imported module that lives under the project directory.
 
@@ -1332,6 +1377,8 @@ def _purge_project_modules():
         file = getattr(module, "__file__", None)
         if file and (file == self_dir or file.startswith(self_prefix)):
             continue
+        if file and _is_interpreter_environment_file(file):
+            continue
         if file and (file == cwd or file.startswith(prefix)):
             to_delete.append(name)
             continue
@@ -1341,7 +1388,11 @@ def _purge_project_modules():
                 paths = list(path)
             except TypeError:
                 paths = []
-            if any(p == cwd or p.startswith(prefix) for p in paths):
+            if any(
+                (p == cwd or p.startswith(prefix))
+                and not _is_interpreter_environment_file(p)
+                for p in paths
+            ):
                 to_delete.append(name)
     for name in to_delete:
         del sys.modules[name]
@@ -1370,7 +1421,19 @@ def _run_pytest_with_coverage(args):
     plugin = _CoverageCollectorPlugin()
     try:
         with _pytest_stdout_silenced():
-            exit_code = pytest.main(args, plugins=[plugin])
+            try:
+                exit_code = pytest.main(args, plugins=[plugin])
+            except Exception:
+                # `pytest.main` is documented to return an exit code, but an
+                # exception can still escape it (observed in the wild: a
+                # `UsageError` raised as a different class generation than the
+                # one `_main`'s own handler catches, after this persistent
+                # process's module purge evicted an in-project venv's pytest).
+                # A raise here must never kill this long-lived worker -- map it
+                # to USAGE_ERROR (4), the same exit pytest itself would have
+                # returned, so `_run_tests`' error reporting and stale-ID
+                # self-heal handle it exactly like a normal broken run.
+                exit_code = 4
     finally:
         plugin.finalize()
     return exit_code, plugin
